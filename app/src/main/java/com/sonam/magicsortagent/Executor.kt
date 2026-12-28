@@ -334,7 +334,8 @@ class Executor(private val context: Context) {
                     if (f !in board.bottles.indices || t !in board.bottles.indices ||
                         !reading.bottles[f].tappable || !reading.bottles[t].tappable ||
                         board.bottles[f].isEmpty || board.bottles[t].locked ||
-                        board.bottles[f].isComplete || board.bottles[t].isComplete
+                        board.bottles[f].isComplete || board.bottles[t].isComplete ||
+                        board.bottles[f].sinkOnly // clay-base: pour-in only
                     ) {
                         AgentBus.log("Tap-pair override $f->$t invalid on current board — ignoring")
                         continue
@@ -392,8 +393,9 @@ class Executor(private val context: Context) {
                 // never tapped as source or destination, whatever the
                 // tag read says. Planner legalMoves already excludes
                 // them; this is belt-and-braces before any tap.
-                if (expectedSrc.isComplete || expectedDst.isComplete) {
-                    AgentBus.log("Plan $move touches a completed/corked bottle — replanning, no tap")
+                if (expectedSrc.isComplete || expectedDst.isComplete ||
+                    expectedSrc.sinkOnly) {
+                    AgentBus.log("Plan $move touches a completed/corked or clay-base source bottle — replanning, no tap")
                     continue
                 }
                 val expectedAfter = Solver.apply(planBoard, move)
@@ -435,9 +437,10 @@ class Executor(private val context: Context) {
                         break
                     }
                     if (srcObj.bottle?.isComplete == true ||
-                        dstObj.bottle?.isComplete == true) {
+                        dstObj.bottle?.isComplete == true ||
+                        srcObj.bottle?.sinkOnly == true) {
                         AgentBus.log("Fresh read: $move source/destination is " +
-                            "completed/corked — replanning, no tap")
+                            "completed/corked or clay-base source — replanning, no tap")
                         outcome = "identity"
                         break
                     }

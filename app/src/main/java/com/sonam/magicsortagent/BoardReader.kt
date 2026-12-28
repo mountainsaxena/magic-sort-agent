@@ -167,7 +167,8 @@ object Palette {
     fun describeBoard(board: Board): String = board.bottles.mapIndexed { i, b ->
         val tag = b.onlyColor?.let { " tag=${name(it)}" } ?: ""
         val lock = if (b.locked) " locked" else ""
-        "[$i] ${b.layers.joinToString(" ") { name(it) }.ifEmpty { "(empty)" }}$tag$lock"
+        val clay = if (b.sinkOnly) " clay(cap=${b.capacity},pour-in-only)" else ""
+        "[$i] ${b.layers.joinToString(" ") { name(it) }.ifEmpty { "(empty)" }}$tag$lock$clay"
     }.joinToString("\n")
 
     /** Hue in degrees 0..360, saturation/value 0..1. */
@@ -393,7 +394,7 @@ object BoardMatching {
     fun bottleCompatible(a: Bottle, b: Bottle): Boolean {
         if (a.locked && b.locked) return true
         if (a.locked != b.locked) return false
-        if (a.capacity != b.capacity) return false
+        if (a.capacity != b.capacity || a.sinkOnly != b.sinkOnly) return false
         if (a.onlyColor != null && b.onlyColor != null && a.onlyColor != b.onlyColor) return false
         if (a.layers.size != b.layers.size) return false
         return a.layers.zip(b.layers).all { (x, y) -> x == y || x == UNKNOWN || y == UNKNOWN || Palette.idsClose(x, y) }
@@ -401,7 +402,7 @@ object BoardMatching {
 
     fun exactBottle(a: Bottle, b: Bottle): Boolean =
         a.layers == b.layers && a.onlyColor == b.onlyColor &&
-            a.locked == b.locked && a.capacity == b.capacity
+            a.locked == b.locked && a.capacity == b.capacity && a.sinkOnly == b.sinkOnly
 
     /** Multiset match tolerant to UNKNOWN refinement (order may shift). */
     fun boardsMatchRefined(a: Board, b: Board): Boolean {
@@ -662,14 +663,15 @@ object BoardMatching {
      *  stuck handling is separate from divergence. */
     fun plausible(board: Board): Boolean {
         if (board.bottles.size !in 3..16) return false
-        if (board.bottles.any { it.layers.size > it.capacity || it.capacity !in 1..8 })
+        if (board.bottles.any { it.layers.size > it.capacity || it.capacity !in 1..20 })
             return false
         val counts = HashMap<Int, Int>()
         for (b in board.bottles) for (c in b.layers)
             if (c != UNKNOWN) counts[c] = (counts[c] ?: 0) + 1
-        // One color fills at most ~2 bottles in observed levels (phase
-        // boards reveal extra bottles; hidden layers add more later).
-        if (counts.values.any { it > 12 }) return false
+        // One color fills at most ~2 bottles in observed levels, but a
+        // tall clay bottle holds ~10 of one color (Level 176 pink x10
+        // across board) — cap at 20, not 12.
+        if (counts.values.any { it > 20 }) return false
         return true
     }
 
@@ -917,11 +919,17 @@ object BoardConsensus {
                 if (b == null) -1 else b.layers.zip(layers).count { it.first == it.second } +
                     if (b.onlyColor == tag) 2 else 0
             } ?: objs[0]
+            val sinkVotes = objs.count { it.bottle?.sinkOnly == true }
+            val sinkOnly = sinkVotes * 2 > n
+            val capacity = objs.mapNotNull { it.bottle?.capacity }
+                .groupingBy { it }.eachCount()
+                .maxByOrNull { it.value }?.key ?: 4
             bottles.add(rep.copy(
                 kind = if (!locked && kind == ObjectKind.COVERED_BOTTLE)
                     ObjectKind.LIQUID_BOTTLE else kind,
                 bottle = Bottle(layers.toMutableList(),
-                    rep.bottle?.capacity ?: 4, onlyColor = tag, locked = locked),
+                    capacity, onlyColor = tag, locked = locked,
+                    sinkOnly = sinkOnly),
                 note = (rep.note + " consensus$n").trim(),
                 lockConfidence = lockConfidence))
             layerConf.add(confs)
@@ -965,6 +973,12 @@ object BoardConsensus {
             // read has no sample); executor verifies by contents and
             // re-reads after the pour. High-confidence sacks stay
             // locked and are never tapped.
+            // Clay-base sink (v0.14): only the matching prefilled
+            // color may be poured in — pin onlyColor to the known
+            // top color so even an UNKNOWN-top misread cannot let a
+            // wrong color commit into the sink.
+            val sinkColor = if (b.sinkOnly)
+                layers.lastOrNull { it != UNKNOWN } else null
             val lockConf = reading.bottles.getOrNull(i)?.lockConfidence ?: -1.0
             if (b.locked && lockConf in 0.0..0.67) {
                 val sampled = if (layers.isEmpty() || layers.all { it == UNKNOWN } &&
@@ -972,8 +986,8 @@ object BoardConsensus {
                     reading.bottles[i].samples.map {
                         if (it.gray) UNKNOWN else it.colorId }
                 else layers
-                b.copy(layers = sampled, locked = false)
-            } else b.copy(layers = layers)
+                b.copy(layers = sampled, locked = false, onlyColor = sinkColor ?: b.onlyColor)
+            } else b.copy(layers = layers, onlyColor = sinkColor ?: b.onlyColor)
         })
     }
 }
@@ -1170,19 +1184,88 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             }
             val comp = Comp(minX * step, minY * step, (maxX + 1) * step, (maxY + 1) * step, area)
             val cw = comp.right - comp.left; val ch = comp.bottom - comp.top
-            if (cw in (w * 0.05).toInt()..(w * 0.40).toInt() &&
-                ch in (h * 0.05).toInt()..(h * 0.28).toInt() &&
+            // v0.14: tall clay bottles are ~2.3x normal height and
+            // merge with neighbours (stone bases/glow bridges) into
+            // one wide+tall component (Level 176: both tall bottles
+            // + bottom orange bottle = one 399x837 comp, excluded by
+            // the old 0.28h height cap, agent read 6 of 8 bottles and
+            // stuck with no legal move). Keep oversized comps for
+            // splitting below; booster panel is wider still.
+            if (cw in (w * 0.05).toInt()..(w * 0.48).toInt() &&
+                ch in (h * 0.05).toInt()..(h * 0.46).toInt() &&
                 area > 200
             ) comps.add(comp)
         }
         if (comps.isEmpty()) return emptyList()
 
-        // Reference bottle size from tall narrow components.
+        // Reference NORMAL bottle size: narrow comps of normal height
+        // (racks are wide, tall clay bottles are >1.45x normal height;
+        // neither may skew the reference).
+        val normalish = comps.filter {
+            (it.right - it.left) < w * 0.17 &&
+                (it.bottom - it.top) in (h * 0.11).toInt()..(h * 0.25).toInt() }
         val tall = comps.filter { (it.bottom - it.top) > h * 0.11 }
-        val medianH = tall.map { it.bottom - it.top }.sorted()
-            .let { if (it.isEmpty()) (h * 0.16).toInt() else it[it.size / 2] }
-        val narrowW = tall.map { it.right - it.left }.sorted()
+        val medianH = normalish.map { it.bottom - it.top }.sorted()
+            .let { if (it.isEmpty()) tall.map { c -> c.bottom - c.top }.sorted()
+                .let { t -> if (t.isEmpty()) (h * 0.16).toInt() else t[t.size / 2] }
+                else it[it.size / 2] }
+        val narrowW = normalish.map { it.right - it.left }.sorted()
             .let { if (it.isEmpty()) (w * 0.12).toInt() else it[it.size / 4] }
+
+        // Split merged oversized components (v0.14 tall clay bottles
+        // touching neighbours) into bottle-width vertical slices at
+        // foreground column minima near equal divisions, recomputing
+        // each slice's bbox from the mask. Racks (normal height,
+        // wide) are NOT split.
+        val splitComps = ArrayList<Comp>()
+        for (c in comps) {
+            val cw = c.right - c.left; val ch = c.bottom - c.top
+            if (ch > medianH * 1.45 && cw > narrowW * 1.7) {
+                val n = max(2, Math.round(cw.toDouble() / (narrowW * 1.18)).toInt())
+                val bounds = ArrayList<Int>(); bounds.add(c.left)
+                for (k in 1 until n) {
+                    val target = c.left + cw * k / n
+                    var bestX = target; var bestCount = Int.MAX_VALUE
+                    var x = target - narrowW / 3
+                    while (x <= target + narrowW / 3) {
+                        var cnt = 0
+                        var y = c.top
+                        while (y < c.bottom) {
+                            val gx = x / step; val gy = y / step
+                            if (gx in 0 until gw && gy in 0 until gh &&
+                                mask[gy * gw + gx]) cnt++
+                            y += step * 2
+                        }
+                        if (cnt < bestCount) { bestCount = cnt; bestX = x }
+                        x += step
+                    }
+                    bounds.add(bestX)
+                }
+                bounds.add(c.right)
+                for (k in 0 until n) {
+                    var minX = Int.MAX_VALUE; var maxX = 0
+                    var minY = Int.MAX_VALUE; var maxY = 0; var area = 0
+                    var gy = c.top / step
+                    while (gy * step < c.bottom && gy < gh) {
+                        var gx = bounds[k] / step
+                        while (gx * step < bounds[k + 1] && gx < gw) {
+                            if (mask[gy * gw + gx]) {
+                                area++
+                                if (gx * step < minX) minX = gx * step
+                                if ((gx + 1) * step > maxX) maxX = (gx + 1) * step
+                                if (gy * step < minY) minY = gy * step
+                                if ((gy + 1) * step > maxY) maxY = (gy + 1) * step
+                            }
+                            gx++
+                        }
+                        gy++
+                    }
+                    if (area > 200 && maxX > minX && maxY > minY)
+                        splitComps.add(Comp(minX, minY, maxX, maxY, area))
+                }
+            } else splitComps.add(c)
+        }
+        comps.clear(); comps.addAll(splitComps)
 
         var objects = comps.map { classify(it, w, h, px, medianH, narrowW, bg) }
         // Ad-count sanity (v0.12): the game shows ONE small ad/reward
@@ -1608,6 +1691,67 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 winner.key
             } else null
         } else null
+        // Tall bottle (v0.14, Level 176): ~2.3x normal height, often
+        // clay/stone base. Sonam rule: "when bottles have clay like
+        // structure below they can only be poured in" — clay-base
+        // bottles are DESTINATION-ONLY (sinkOnly, never a source),
+        // contents committed, only the matching prefilled color may
+        // be poured in. Capacity from interior height in normal
+        // layer units (Level 176: interior ~712px / ~72px = 10;
+        // prefilled 4 pink / 4 purple; pink needs exactly the 6
+        // visible pink elsewhere, purple 5 visible + 1 hidden —
+        // color counts reconcile only at capacity 10).
+        if (ch > medianH * 1.45) {
+            // Clay/stone base: cream/gray rocky pixels in bottom band.
+            var clayPx = 0; var clayTotal = 0
+            var cy2 = c.bottom - ch * 12 / 100
+            while (cy2 < c.bottom) {
+                var cx2 = c.left + cw / 10
+                while (cx2 < c.right - cw / 10) {
+                    val col = px(cx2, cy2)
+                    val r = (col shr 16) and 0xFF
+                    val g = (col shr 8) and 0xFF
+                    val b = col and 0xFF
+                    clayTotal++
+                    if (r > 150 && g > 130 && b > 105 &&
+                        saturation(r, g, b) < 0.42f) clayPx++
+                    cx2 += 3
+                }
+                cy2 += 3
+            }
+            val clayFrac = if (clayTotal == 0) 0.0
+                else clayPx.toDouble() / clayTotal
+            val clay = clayFrac > 0.06
+            val layerHNormal = max(1.0, medianH * 0.81 / cal.capacity)
+            val interiorTop = c.top + (medianH * 0.17).toInt()
+            // Stone/clay base wraps the OUTSIDE of the bottle bottom;
+            // liquid extends down into it (fixture liquid bottom
+            // y~1684 = comp bottom). Subtracting the base height
+            // undercounted capacity 9 vs true 10, prefilled 3 vs 4.
+            val interiorBottom = c.bottom - (medianH * 0.02).toInt()
+            val capacity = Math.round(
+                (interiorBottom - interiorTop) / layerHNormal)
+                .toInt().coerceIn(cal.capacity + 1, 20)
+            val tallSamples = if (liquidFrac < 0.05f) emptyList()
+                else sampleLayers(c, px, bg, tagged = false,
+                    capacity = capacity,
+                    interiorTopOverride = interiorTop,
+                    interiorBottomOverride = interiorBottom)
+            val tallLayers = tallSamples.map { UNKNOWN }.toMutableList()
+            // Matching-color-only is enforced by legalMoves' top-color
+            // rule (prefilled top = the color); onlyColor stays null
+            // because the resolved color is unknown until clustering.
+            return DetectedObject(
+                if (tallSamples.isEmpty()) ObjectKind.EMPTY_BOTTLE
+                else ObjectKind.LIQUID_BOTTLE,
+                c.left, c.top, c.right, c.bottom,
+                bottle = Bottle(tallLayers, capacity,
+                    onlyColor = null, sinkOnly = clay),
+                note = "tall bottle cap=$capacity clay=$clay " +
+                    "clayFrac=${"%.2f".format(clayFrac)} " +
+                    if (clay) "(pour-in only, matching color)" else "",
+                samples = tallSamples)
+        }
         // Empty dark bottle — but a rope/tag bottle emptied of wrong
         // colors keeps its tag (it still only accepts the tag color).
         if (liquidFrac < 0.12f) {
@@ -1659,7 +1803,10 @@ class BoardReader(private val cal: Calibration = Calibration()) {
      *  tagged bottles, and cream-tag pixels are masked out of every
      *  row sample (no liquid color is cream: yellow b~12, pink g~112). */
     private fun sampleLayers(c: Comp, px: (Int, Int) -> Int, bg: IntArray,
-                             tagged: Boolean = false): List<LayerSample> {
+                             tagged: Boolean = false,
+                             capacity: Int = cal.capacity,
+                             interiorTopOverride: Int? = null,
+                             interiorBottomOverride: Int? = null): List<LayerSample> {
         val cw = c.right - c.left; val ch = c.bottom - c.top
         val baseCols = if (tagged)
             listOf(0.16f, 0.21f, 0.26f, 0.31f, 0.36f, 0.41f)
@@ -1669,7 +1816,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val xs = colFracs.map { c.left + (cw * it).toInt() }
         data class RowInfo(val y: Int, val r: Int, val g: Int, val b: Int, val kind: Int) // 0 none 1 liquid 2 gray
         val rows = ArrayList<RowInfo>()
-        var y = c.top + ch * 16 / 100
+        var y = interiorTopOverride ?: (c.top + ch * 16 / 100)
         while (y < c.bottom - 4) {
             val rs = ArrayList<Int>(); val gs = ArrayList<Int>(); val bs = ArrayList<Int>()
             for (x in xs) {
@@ -1707,10 +1854,10 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         // A hidden dark bottom layer is invisible to extent (mid-level
         // ? bottle counted 3 layers, bottom ? merged away). Liquid fills
         // from interiorBottom up; layer count from topY position.
-        val interiorTop = c.top + ch * 17 / 100
-        val interiorBottom = c.bottom - ch * 2 / 100
-        val layerH = max(1, (interiorBottom - interiorTop) / cal.capacity)
-        val count = max(1, min(cal.capacity,
+        val interiorTop = interiorTopOverride ?: (c.top + ch * 17 / 100)
+        val interiorBottom = interiorBottomOverride ?: (c.bottom - ch * 2 / 100)
+        val layerH = max(1, (interiorBottom - interiorTop) / capacity)
+        val count = max(1, min(capacity,
             Math.round((interiorBottom - topY).toFloat() / layerH)))
         val samples = ArrayList<LayerSample>()
         for (i in 0 until count) {
@@ -1719,7 +1866,13 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             val bandTop = bandBottom - layerH
             val bandH = max(1, bandBottom - bandTop)
             val midTop = bandTop + bandH * 22 / 100
-            val midBottom = bandBottom - bandH * 22 / 100
+            // Tall clay bottle bottom band (v0.14): stone base wraps
+            // the lower part of the bottom layer (cream rows masked,
+            // shadow rows dark -> read "?"). Sample the upper slice
+            // of the bottom band, above the stone.
+            val midBottom = if (capacity > cal.capacity && i == 0)
+                bandTop + bandH * 55 / 100
+            else bandBottom - bandH * 22 / 100
             val band = liquidRows.filter { it.y in midTop..midBottom }
                 .ifEmpty { liquidRows.filter { it.y in bandTop..bandBottom } }
             if (band.isEmpty()) {

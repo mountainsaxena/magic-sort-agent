@@ -602,6 +602,50 @@ fun main() {
         check("13-bottle planner legal move within time budget",
             ppBig != null && ms < 1000, "ms=$ms move=${ppBig?.move}")
     }
+
+    // ---- v0.14 clay/stone-base tall bottle (Sonam rule) ----
+    run {
+        // Level 176 shape: tall cap-10 sink prefilled pink x4, normal
+        // bottles with pink/purple tops. Clay is destination-only:
+        // never a source, only matching color in, completion = full
+        // capacity single color.
+        val board = Board(listOf(
+            Bottle(listOf(6, 0, 6, 5)),                    // pink brown pink purple
+            Bottle(listOf(0, 6, 6, 5)),                    // brown pink pink purple
+            Bottle(listOf(6, 6, 6, 6), capacity = 10,
+                onlyColor = 6, sinkOnly = true),           // clay pink x4/10
+            Bottle(listOf(5, 5, 5, 5), capacity = 10,
+                onlyColor = 5, sinkOnly = true),           // clay purple x4/10
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, 3)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, 2))))
+        val legal = Solver.legalMoves(board)
+        check("clay bottles never sources",
+            legal.none { board.bottles[it.from].sinkOnly }, "legal=$legal")
+        check("only matching color into clay",
+            legal.filter { board.bottles[it.to].sinkOnly }.all {
+                it.color == board.bottles[it.to].onlyColor }, "legal=$legal")
+        check("purple into purple clay is legal",
+            legal.any { it.to == 3 && it.color == 5 }, "legal=$legal")
+        val pp = Solver.planProgress(board, setOf(6, 0, 5))
+        check("clay board planner moves (not stuck)",
+            pp != null && !board.bottles[pp.move.from].sinkOnly,
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move }}")
+        val full = Bottle(List(10) { 6 }, capacity = 10,
+            onlyColor = 6, sinkOnly = true)
+        check("clay complete only at full capacity single color",
+            full.isComplete &&
+                !Bottle(List(9) { 6 }, capacity = 10, sinkOnly = true).isComplete &&
+                !Bottle(List(4) { 6 }, capacity = 10, sinkOnly = true).isComplete)
+        // Whole-group fit against tall free space: group x4 fits cap10 x4.
+        val fit = Board(listOf(
+            Bottle(listOf(0, 6, 6, 6)),
+            Bottle(listOf(6, 6, 6, 6, 6, 6, 6), capacity = 10,
+                onlyColor = 6, sinkOnly = true)))
+        check("whole group fits tall free space",
+            Solver.legalMoves(fit).any { it.from == 0 && it.to == 1 && it.amount == 3 },
+            "legal=${Solver.legalMoves(fit)}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

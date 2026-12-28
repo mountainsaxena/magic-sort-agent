@@ -14,7 +14,12 @@ data class Bottle(
     val layers: List<Int> = emptyList(),      // bottom -> top
     val capacity: Int = 4,
     val onlyColor: Int? = null,               // tagged bottle: accepts only this color
-    val locked: Boolean = false               // covered / locked slot: unusable for now
+    val locked: Boolean = false,              // covered / locked slot: unusable for now
+    // Clay/stone-base bottle (v0.14, Sonam rule Dec 28 2026: "when
+    // bottles have clay like structure below they can only be poured
+    // in"): DESTINATION-ONLY, never a source. Contents are committed;
+    // only the matching prefilled color may be poured in (onlyColor).
+    val sinkOnly: Boolean = false
 ) {
     val isEmpty get() = layers.isEmpty()
     val free get() = capacity - layers.size
@@ -51,12 +56,13 @@ data class Board(val bottles: List<Bottle>) {
     fun isGoal(): Boolean = bottles.all { it.isEmpty || it.isComplete }
     /** Canonical form for visited-set: bottle order (and empty-bottle identity) ignored. */
     fun canonical(): String = bottles.map {
-        "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}"
+        "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}|${if (it.sinkOnly) 1 else 0}"
     }.sorted().joinToString(";")
     override fun toString(): String = bottles.mapIndexed { i, b ->
         val tag = b.onlyColor?.let { " tag=$it" } ?: ""
         val lock = if (b.locked) " locked" else ""
-        "[$i] ${b.layers.joinToString(" ") { if (it == UNKNOWN) "?" else it.toString() }.ifEmpty { "(empty)" }}$tag$lock"
+        val clay = if (b.sinkOnly) " clay(cap=${b.capacity})" else ""
+        "[$i] ${b.layers.joinToString(" ") { if (it == UNKNOWN) "?" else it.toString() }.ifEmpty { "(empty)" }}$tag$lock$clay"
     }.joinToString("\n")
 }
 
@@ -80,7 +86,7 @@ object Solver {
         val bs = board.bottles
         for (i in bs.indices) {
             val src = bs[i]
-            if (src.locked || src.isEmpty) continue
+            if (src.locked || src.isEmpty || src.sinkOnly) continue // clay-base: pour-in only, never source
             val color = src.top ?: continue
             if (color == UNKNOWN) continue            // cannot pour a hidden layer
             if (src.isComplete) continue              // corked: never a source, whatever the tag read
@@ -378,6 +384,13 @@ object Solver {
         val seals = dstAfter.free == 0 &&
             dstAfter.layers.any { it == UNKNOWN }
         var adj = 0.0
+        // Clay-base sink (v0.14): contents committed forever, so a
+        // matching pour in is real progress toward its only possible
+        // completion; pouring a first color into an EMPTY clay bottle
+        // commits that color irrevocably — avoid unless nothing else.
+        if (dstBefore.sinkOnly) {
+            adj += if (dstBefore.isEmpty) -350.0 else 140.0
+        }
         // Completing now beats completing later via an empty-bottle
         // detour (beam peak alone preferred 0->empty over 0->purple x3
         // completing the rack target on the low-lock fixture).
@@ -417,7 +430,9 @@ object Solver {
                 if (move.color in targetColors) " (rack target)" else " (may unlock sack)")
         if (before.bottles[move.to].isEmpty) r.add("uses an empty bottle")
         else r.add("consolidates color ${move.color} x${move.amount} onto matching top")
-        if (before.bottles[move.to].onlyColor == move.color)
+        if (before.bottles[move.to].sinkOnly)
+            r.add("into clay-base bottle ${move.to} (pour-in only, matching color, committed)")
+        else if (before.bottles[move.to].onlyColor == move.color)
             r.add("into its rope/tag bottle (only accepts this color)")
         if (before.bottles[move.from].onlyColor != null &&
             move.color != before.bottles[move.from].onlyColor)

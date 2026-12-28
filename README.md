@@ -819,3 +819,52 @@ persist, no consent prompt), Start, resume the same Level 175
 board — no restart needed, legal moves exist. Expect incomplete
 animation reads logged and settled through, never a partial-board
 stuck. Honest limit: v0.13 untested on-device.
+
+## v0.14: tall clay-base bottles (Dec 28, 2026)
+
+Level 175 beaten by v0.13 in 14 moves (relay 1063-1064; the
+known-total guard healed incomplete animation reads repeatedly).
+Level 176 stuck immediately (relay 1067-1083): agent read
+bottles=6 racks=2 ad=1 targets=pink,brown,purple, no legal move.
+Screenshot truth: 8 liquid bottles — two TALL bottles center
+(~2.3x normal height, clay/stone base, prefilled pink / purple)
+were missing from the model. They merge with a neighbour into one
+oversized component (stone bases/glow bridges) that the old
+0.28-frame-height component cap excluded entirely.
+
+**Clay rule (Sonam, Dec 28 2026): "when bottles have clay like
+structure below they can only be poured in."** Clay/stone-base
+bottles are DESTINATION-ONLY (`Bottle.sinkOnly`): `legalMoves`
+never sources from them, executor guards planned/override/fresh
+sources, contents are committed, and only the matching prefilled
+color may be poured in (pink->pink tall, purple->purple tall;
+planning board pins `onlyColor` to the prefilled top color).
+Pouring a first color into an EMPTY clay bottle is penalized
+(irrevocable commitment); matching pours in are rewarded.
+
+Capacity: interior height in normal layer units. Level 176 tall
+interior ~712px / ~72px = **capacity 10, prefilled 4** each.
+Color counts reconcile only at 10: pink needs exactly the 6
+visible pink elsewhere (4+6=10), purple 5 visible + 1 hidden
+(4+6=10), brown/red/orange 4 each via the 6 hidden layers.
+Stone base wraps the OUTSIDE of the bottle bottom — liquid
+extends down into it; subtracting base height undercounted
+capacity 9 / prefilled 3. Bottom-band sampling uses the upper
+slice of the bottom layer, above the stone shadow.
+
+Detection: oversized merged components (taller than 1.45x median
+AND wider than 1.7x narrow width; racks are normal-height and
+never split) are split into bottle-width vertical slices at
+foreground column minima. Reference bottle size comes from
+normal-height narrow components only, so tall bottles/racks do
+not skew it. Per-bottle capacity flows through solver/planner
+(whole-group fit, completion = full capacity single color),
+consensus (modal capacity, sinkOnly majority), plausibility
+(capacity <= 20, color count <= 20), and the known-total guard
+(tall bottles count in the total like any bottle).
+
+Fixture `board-level176.png` parses exactly: bottles=8 racks=2
+ad=1 targets=pink,brown,purple, tall cap=10 sinkOnly pink x4 +
+purple x4, planner legal move exists, clay never a source, only
+matching color into clay. Fixture suite 228 checks, solver suite
+60 checks, both PASS.

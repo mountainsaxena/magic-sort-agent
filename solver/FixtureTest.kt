@@ -1247,6 +1247,66 @@ fun main(args: Array<String>) {
         ColorRegistry.reset()
     }
 
+
+    // ---- v0.14: Level 176 tall clay-base bottles (relay 1067-1083) ----
+    // Agent read bottles=6 racks=2 ad=1 and stuck immediately: the two
+    // TALL bottles (stone/clay base, ~2.3x height, merged with the
+    // bottom orange bottle into one oversized component) were
+    // excluded. Sonam rule: clay-base bottles can only be poured IN
+    // (destination-only, matching prefilled color). Capacity 10 each,
+    // prefilled 4 pink / 4 purple (color counts reconcile: pink needs
+    // exactly the 6 visible pink, purple 5 visible + 1 hidden).
+    val r11 = readFixture("board-level176.png")
+    println("note: ${r11.note}")
+    r11.bottles.forEachIndexed { i, b ->
+        println("level176 bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
+            "layers=${b.bottle?.layers?.map { Palette.name(it) }} cap=${b.bottle?.capacity} " +
+            "sinkOnly=${b.bottle?.sinkOnly} onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} ${b.note}")
+    }
+    r11.obstacles.forEach { o ->
+        println("level176 obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
+    }
+    check("level176 bottles=8 racks=2 ad=1",
+        r11.bottles.size == 8 &&
+            r11.obstacles.count { it.kind == ObjectKind.RACK } == 2 &&
+            r11.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r11.note)
+    check("level176 rack targets pink/brown/purple",
+        r11.targetColors.toSet() == setOf(Palette.PINK, Palette.BROWN, Palette.PURPLE),
+        "targets=${r11.targetColors.map { Palette.name(it) }}")
+    val tallBottles = r11.bottles.filter { (it.bottle?.capacity ?: 4) > 4 }
+    check("level176 two tall clay bottles cap=10 sinkOnly prefilled x4",
+        tallBottles.size == 2 && tallBottles.all {
+            it.bottle?.capacity == 10 && it.bottle?.sinkOnly == true &&
+                it.bottle?.layers?.size == 4 &&
+                it.bottle?.layers?.distinct()?.size == 1 },
+        "tall=${tallBottles.map { it.bottle?.layers?.map { c -> Palette.name(c) } to it.bottle?.capacity }}")
+    check("level176 tall colors pink + purple",
+        tallBottles.mapNotNull { it.bottle?.top }.toSet() ==
+            setOf(Palette.PINK, Palette.PURPLE),
+        "tops=${tallBottles.map { it.bottle?.top?.let { c -> Palette.name(c) } }}")
+    run {
+        val planBoard = BoardConsensus.planningBoard(r11)
+        val legal = Solver.legalMoves(planBoard)
+        val pp = Solver.planProgress(planBoard, r11.targetColors.toSet())
+        println("level176 planner move=${pp?.move} legal=$legal")
+        println("level176 planBoard:\n${Palette.describeBoard(planBoard)}")
+        check("level176 planner legal move exists (not stuck)",
+            pp != null && legal.isNotEmpty(), "move=${pp?.move}")
+        check("level176 clay bottles never sources",
+            legal.none { planBoard.bottles[it.from].sinkOnly },
+            "legal=$legal")
+        check("level176 only matching color into clay",
+            legal.filter { planBoard.bottles[it.to].sinkOnly }.all {
+                it.color == planBoard.bottles[it.to].top },
+            "legal=$legal")
+        check("level176 planningBoard pins clay onlyColor",
+            planBoard.bottles.filter { it.sinkOnly }.all {
+                it.onlyColor != null && it.onlyColor == it.top },
+            "clay=${planBoard.bottles.filter { it.sinkOnly }}")
+        ColorRegistry.reset()
+    }
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
