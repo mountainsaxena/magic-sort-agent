@@ -1051,12 +1051,111 @@ object BoardTotalGuard {
         PHASE_INCREASE,         // explained increase: accept, raise total
         INCOMPLETE_DROP,        // count < known total: animation frame
         UNEXPLAINED_INCREASE,   // count > known, no rack/completion cause
+        PENDING_INCREASE,       // explained increase, awaiting confirmation
+        HEALED_DOWN,            // total was phantom-raised; healed to modal
         COMPLETED_REGRESSION    // a corked bottle vanished from the read
     }
 
     fun acceptable(v: Verdict): Boolean =
         v == Verdict.ESTABLISH || v == Verdict.FULL ||
-            v == Verdict.PHASE_INCREASE
+            v == Verdict.PHASE_INCREASE || v == Verdict.HEALED_DOWN
+
+    /** Stateful known-total tracker (v0.17). Live Level 177: the
+     *  wooden cabinets split into fake wood "bottles" during the
+     *  pour animation, one read showed bottles=10 racks=1 (was
+     *  8/2), the old guard called it a rack phase increase and
+     *  ratcheted the total to 10 — then every real 8-bottle read
+     *  was "incomplete 8/10", settle loops spun 7x per read, one
+     *  verify took 23s, and pause could not halt the loops.
+     *  Rules now:
+     *  - An increase is only PENDING on first sight; it raises the
+     *    total only when a SECOND consecutive read confirms the
+     *    same higher count with racks still dropped (or the pour
+     *    explained it). One animation/popup frame never raises.
+     *  - If complete reads then consistently show a lower count
+     *    with racks unchanged, the total heals DOWN to that modal
+     *    count after 3 consistent reads (phantom raise recovery).
+     *  Pure logic for JVM tests; Executor owns one instance. */
+    class Tracker {
+        var knownTotal = -1; private set
+        var knownCompleted = 0; private set
+        var knownRacks = -1; private set
+        private var pendingCount = -1
+        private var pendingReads = 0
+        private var lowerCount = -1
+        private var lowerReads = 0
+        private var racksBeforeIncrease = -1
+
+        fun reset() {
+            knownTotal = -1; knownCompleted = 0; knownRacks = -1
+            pendingCount = -1; pendingReads = 0
+            lowerCount = -1; lowerReads = 0
+            racksBeforeIncrease = -1
+        }
+
+        /** Feed one BOARD read; returns verdict. Acceptable
+         *  verdicts update the invariant; others change nothing
+         *  except pending/heal streaks. */
+        fun assess(count: Int, completed: Int, racksRead: Int,
+                   explainedIncrease: Boolean): Verdict {
+            if (knownTotal <= 0) {
+                // Establish also needs 2 consistent reads: a first
+                // mid-animation frame must not set the session total.
+                if (count == pendingCount) pendingReads++
+                else { pendingCount = count; pendingReads = 1 }
+                if (pendingReads < 2) return Verdict.PENDING_INCREASE
+                knownTotal = count; knownCompleted = completed
+                knownRacks = racksRead
+                pendingCount = -1; pendingReads = 0
+                return Verdict.ESTABLISH
+            }
+            if (count < knownTotal) {
+                pendingCount = -1; pendingReads = 0
+                // Heal-down: consistent lower count, racks unchanged
+                // from the accepted state => the raise was phantom
+                // (cabinet/animation split), real total is modal.
+                if (racksRead == knownRacks ||
+                    racksRead == racksBeforeIncrease) {
+                    if (count == lowerCount) lowerReads++
+                    else { lowerCount = count; lowerReads = 1 }
+                    if (lowerReads >= 3) {
+                        knownTotal = count
+                        knownRacks = racksRead
+                        racksBeforeIncrease = -1
+                        knownCompleted = minOf(knownCompleted, completed)
+                        lowerCount = -1; lowerReads = 0
+                        return Verdict.HEALED_DOWN
+                    }
+                } else { lowerCount = -1; lowerReads = 0 }
+                return Verdict.INCOMPLETE_DROP
+            }
+            lowerCount = -1; lowerReads = 0
+            if (completed < knownCompleted)
+                return Verdict.COMPLETED_REGRESSION
+            if (count == knownTotal) {
+                pendingCount = -1; pendingReads = 0
+                knownCompleted = maxOf(knownCompleted, completed)
+                knownRacks = racksRead
+                return Verdict.FULL
+            }
+            // count > knownTotal
+            val racksDropped = knownRacks >= 0 && racksRead < knownRacks
+            if (!(racksDropped || explainedIncrease) ||
+                count - knownTotal > 6) {
+                pendingCount = -1; pendingReads = 0
+                return Verdict.UNEXPLAINED_INCREASE
+            }
+            if (count == pendingCount) pendingReads++
+            else { pendingCount = count; pendingReads = 1 }
+            if (pendingReads < 2) return Verdict.PENDING_INCREASE
+            racksBeforeIncrease = knownRacks
+            knownTotal = count
+            knownCompleted = maxOf(knownCompleted, completed)
+            knownRacks = racksRead
+            pendingCount = -1; pendingReads = 0
+            return Verdict.PHASE_INCREASE
+        }
+    }
 
     fun assess(
         knownTotal: Int,
@@ -1158,7 +1257,13 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         }
         val greenLeft = frac(0f, 0.5f) { r, g, b -> g > 150 && r < 170 && b < 120 && g > r + 30 }
         val magentaRight = frac(0.5f, 1f) { r, g, b -> r > 150 && b > 120 && g < 130 }
-        return greenLeft > 0.08f && magentaRight > 0.08f
+        // v0.17 stricter: real popup measures 22%/21%; boards with
+        // wooden cabinets, clay bottles and the overlay's green
+        // RESTART / red STOP buttons measure <=4% magenta and ~0%
+        // green in this lower band. Both huge Play On buttons must
+        // be present at popup scale — cabinet wood/overlay colors
+        // alone never classify as the popup.
+        return greenLeft > 0.12f && magentaRight > 0.12f
     }
 
     /** Level-button center as fractions, for armed start-from-home only. */

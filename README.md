@@ -940,3 +940,40 @@ ad=1 targets=purple,pink, clay light-blue x5 + forest x5
 cap=10, key bottle [forest brown(key) light-blue brown],
 planner forest 3->clay reveal. Fixture suite 242 checks,
 solver suite 65 checks, both PASS.
+
+## v0.17: phantom total ratchet / prompt pause (Dec 28, 2026)
+
+Level 177 fresh layout (relay 1602-1678): first pour, the wooden
+cabinets split into fake wood "bottles" during animation — one
+read bottles=10 racks=1 raised the known total 8->10 as a "rack
+phase increase" though both cabinets stayed closed. Every real
+8-bottle read was then incomplete 8/10: settle loops 7x per read,
+one verify 23s, pause did not halt the read loops, and a merged
+POPUP_NO_MOVES false positive stopped a run.
+
+Fixes:
+- **Stateful total tracker** (`BoardTotalGuard.Tracker`): an
+  increase is only PENDING on first sight and raises the total
+  only on a second consecutive confirming read at the same count
+  with racks still dropped (or pour-explained). Establishing the
+  session total also needs 2 consistent reads. One animation /
+  popup / cabinet-split frame never raises the total.
+- **Heal-down**: if complete reads consistently show a lower
+  count with racks unchanged (or back to the pre-increase rack
+  count), the total heals down to that modal count after 3
+  consistent reads — phantom raises self-repair.
+- **Prompt pause**: paused is checked in settle/re-read, verify
+  poll, adaptive-consensus and heal loops and mid-pour (before
+  the destination tap); loops abort within ~1 frame, no taps or
+  read spinning while paused, resume replans from a fresh read.
+- **Popup stricter**: No-Available-Moves requires both Play On
+  buttons at popup scale (green-left and magenta-right each
+  >12% of the lower band; real popup measures 22%/21%, cabinet
+  boards with overlay buttons <=4%).
+
+Fixture `board-level177-v16stuck.png` (overlay visible) parses
+exactly: BOARD not popup, bottles=8 racks=2 ad=1
+targets=purple,pink, clay red x4 + light-blue x5 cap=10, key in
+slate layer; guard sequence 8->10 animation rejected, total
+stays 8, confirmed increase raises, heal-down to modal 8.
+Fixture suite PASS, solver suite PASS.

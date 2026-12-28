@@ -1420,6 +1420,65 @@ fun main(args: Array<String>) {
         ColorRegistry.reset()
     }
 
+    // ---- v0.17: Level 177 fresh layout (relay 1602-1678) ----
+    // Cabinets split into fake wood bottles during pour animation:
+    // one read bottles=10 racks=1 raised known total 8->10, then
+    // every real 8-bottle read was incomplete 8/10, settle loops
+    // 7x, verify 23s, pause didn't halt. Overlay RESUME/RESTART/
+    // STOP visible in fixture; screen must read BOARD not popup.
+    ColorRegistry.reset()
+    val r177b = readFixture("board-level177-v16stuck.png")
+    println("note: ${r177b.note}")
+    r177b.bottles.forEachIndexed { i, b ->
+        println("level177b bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "cap=${b.bottle?.capacity} sinkOnly=${b.bottle?.sinkOnly} keyLayer=${b.bottle?.keyLayer}")
+    }
+    check("level177b BOARD not popup (cabinets+overlay)",
+        r177b.screen == ScreenKind.BOARD, r177b.note)
+    check("level177b bottles=8 racks=2 ad=1 targets purple/pink",
+        r177b.bottles.size == 8 &&
+            r177b.obstacles.count { it.kind == ObjectKind.RACK } == 2 &&
+            r177b.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+            r177b.targetColors.toSet() == setOf(Palette.PURPLE, Palette.PINK),
+        r177b.note)
+    run {
+        val clay = r177b.bottles.filter { it.bottle?.sinkOnly == true }
+        check("level177b clay red/light-blue cap10",
+            clay.size == 2 && clay.all { it.bottle?.capacity == 10 } &&
+                clay.map { it.bottle?.top }.toSet() == setOf(Palette.RED, 8),
+            "clay=${clay.map { it.bottle?.layers?.map { c -> Palette.name(c) } }}")
+        check("level177b key in slate layer",
+            r177b.bottles.any { it.bottle?.keyLayer == 1 &&
+                it.bottle?.layers?.getOrNull(1) == 16 },
+            "bottles=${r177b.bottles.map { it.bottle?.layers?.map { c -> Palette.name(c) } to it.bottle?.keyLayer }}")
+        // Guard sequence: establish 8 (2 reads), animation split
+        // 10/racks1 pending only, real 8/racks2 full, total stays 8.
+        val g = BoardTotalGuard.Tracker()
+        check("guard establish needs 2 reads",
+            g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.ESTABLISH &&
+                g.knownTotal == 8)
+        check("guard cabinet-split 10/racks1 pending, total stays 8",
+            g.assess(10, 0, 1, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                g.knownTotal == 8)
+        check("guard real 8/racks2 full after split",
+            g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.FULL &&
+                g.knownTotal == 8)
+        // Real phase increase: 2 confirming reads raise.
+        check("guard confirmed phase increase raises",
+            g.assess(10, 0, 1, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                g.assess(10, 0, 1, false) == BoardTotalGuard.Verdict.PHASE_INCREASE &&
+                g.knownTotal == 10)
+        // Phantom raise heal: consistent 8/racks2 (pre-increase
+        // racks) heals down after 3 reads.
+        check("guard heal-down to modal 8",
+            g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.HEALED_DOWN &&
+                g.knownTotal == 8)
+        ColorRegistry.reset()
+    }
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

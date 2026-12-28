@@ -70,9 +70,12 @@ class Executor(private val context: Context) {
     // ever raised by an explained rack phase increase, NEVER
     // lowered by a short animation read), completed-bottle floor,
     // rack count at last accepted read, best full reading seen.
-    private var knownBottleTotal = -1
-    private var knownCompletedCount = 0
-    private var knownRackCount = -1
+    // v0.17: stateful tracker — increases need 2 confirming reads,
+    // phantom raises heal down to the modal complete count.
+    private val totalGuard = BoardTotalGuard.Tracker()
+    private val knownBottleTotal get() = totalGuard.knownTotal
+    private val knownCompletedCount get() = totalGuard.knownCompleted
+    private val knownRackCount get() = totalGuard.knownRacks
     private var lastFullReading: BoardReading? = null
     private var prevCompleted = -1
     private val stuckRecoveredStates = HashSet<String>()
@@ -102,9 +105,7 @@ class Executor(private val context: Context) {
         identityFailStreak = 0
         stuckRecoveredStates.clear()
         overrideMove = null
-        knownBottleTotal = -1
-        knownCompletedCount = 0
-        knownRackCount = -1
+        totalGuard.reset()
         lastFullReading = null
         pendingReading = null
     }
@@ -279,7 +280,7 @@ class Executor(private val context: Context) {
                 // settle/re-read, not a stop, until 3 consensus attempts.
                 var healAttempts = 0
                 while (reading.screen == ScreenKind.UNKNOWN_SCREEN && healAttempts < 2
-                    && !stopRequested) {
+                    && !stopRequested && !paused) {
                     healAttempts++
                     AgentBus.log("Unknown screen (${reading.note}) — settle + consensus re-read $healAttempts/2")
                     sleep(700)
@@ -292,7 +293,7 @@ class Executor(private val context: Context) {
                 // unreadable — not as "no legal move".
                 var incompleteAttempts = 0
                 while (reading.screen == ScreenKind.BOARD && !reading.complete &&
-                    incompleteAttempts < 3 && !stopRequested) {
+                    incompleteAttempts < 3 && !stopRequested && !paused) {
                     incompleteAttempts++
                     AgentBus.log("Incomplete read (${reading.bottles.size}/" +
                         "$knownBottleTotal bottles) — settle + consensus " +
@@ -300,6 +301,7 @@ class Executor(private val context: Context) {
                     sleep(700)
                     reading = captureAndReadAdaptive(forceConsensus = true) ?: break
                 }
+                if (paused) continue // waitIfPaused at loop top; fresh read on resume
                 if (reading.screen == ScreenKind.BOARD && !reading.complete) {
                     sendFrameForce("incomplete-board-read")
                     stop("board unreadable — could not restore full " +
@@ -532,6 +534,12 @@ class Executor(private val context: Context) {
                         stop("tap refused (game not foreground?)"); return
                     }
                     sleep(interTap)
+                    if (paused) {
+                        // Paused mid-pour: do not tap destination.
+                        // Selection may be stale on resume; replan.
+                        AgentBus.log("Paused mid-pour — destination tap withheld, replanning on resume")
+                        outcome = "identity"; break
+                    }
                     // v0.12 speed: no selection re-read after the
                     // source tap. It cost a screenshot-rate-limit
                     // wait (~650ms) and usually returned the cached
@@ -562,7 +570,7 @@ class Executor(private val context: Context) {
                     var decision: BoardMatching.AfterPour? = null
                     var reason = ""
                     var poll = 0
-                    while (poll < 6 && !stopRequested) {
+                    while (poll < 6 && !stopRequested && !paused) {
                         poll++
                         sleep(if (poll == 1) 650 else 700)
                         val candidate = captureAndReadSingle(
@@ -636,6 +644,7 @@ class Executor(private val context: Context) {
                         }
                     }
                     val verifyMs = System.currentTimeMillis() - verifyT0
+                    if (paused) { outcome = "identity"; break }
                     if (after == null) {
                         stop("board unreadable after $move after post-pour polls — stopping."); return
                     }
@@ -861,6 +870,7 @@ class Executor(private val context: Context) {
         forceConsensus: Boolean = false
     ): BoardReading? {
         val first = captureAndReadSingle() ?: return null
+        if (paused) return first
         if (!forceConsensus && first.screen == ScreenKind.BOARD &&
             first.complete && knownBottleTotal > 0 &&
             first.bottles.size == knownBottleTotal &&
@@ -871,6 +881,8 @@ class Executor(private val context: Context) {
         if (key(first) == key(second) && first.complete == second.complete)
             return BoardConsensus.merge(listOf(first, second))
                 .also { noteAcceptedReading(it) }
+        if (paused) return BoardConsensus.merge(listOf(first, second))
+            .also { noteAcceptedReading(it) }
         sleep(700)
         val third = captureAndReadSingle()
             ?: return BoardConsensus.merge(listOf(first, second))
@@ -890,15 +902,10 @@ class Executor(private val context: Context) {
     private fun noteAcceptedReading(r: BoardReading) {
         if (r.screen != ScreenKind.BOARD || r.board == null || !r.complete)
             return
-        if (knownBottleTotal <= 0 || r.bottles.size > knownBottleTotal) {
-            if (knownBottleTotal > 0)
-                AgentBus.log("Known bottle total $knownBottleTotal -> " +
-                    "${r.bottles.size} (rack phase increase)")
-            knownBottleTotal = r.bottles.size
-        }
-        val completed = r.board.bottles.count { !it.locked && it.isComplete }
-        if (completed > knownCompletedCount) knownCompletedCount = completed
-        knownRackCount = r.obstacles.count { it.kind == ObjectKind.RACK }
+        // v0.17: total/completed/racks are owned by totalGuard,
+        // updated only inside captureAndReadSingle's assess() —
+        // a merged/consensus reading here must never raise the
+        // total on its own (cabinet-split animation read did).
         lastFullReading = r
     }
 
@@ -939,7 +946,7 @@ class Executor(private val context: Context) {
         // switch to Magic Sort instead of dying on the agent's own UI.
         if (AgentBus.accessibility != null && AgentBus.capture == null) {
             var waited = 0L
-            while (!stopRequested && AgentBus.accessibility?.gameInForeground() != true &&
+            while (!stopRequested && !paused && AgentBus.accessibility?.gameInForeground() != true &&
                 waited < 20000) {
                 if (waited == 0L) AgentBus.log("Waiting for Magic Sort foreground\u2026")
                 sleep(500); waited += 500
@@ -953,6 +960,12 @@ class Executor(private val context: Context) {
         var bestIncomplete: BoardReading? = null
         var lastUnknown: BoardReading? = null
         repeat(7) { attempt ->
+            // v0.17 prompt pause: abort settle/re-read loops within
+            // one frame instead of spinning 7x while paused (live
+            // Level 177 pause during 8/10 loops did nothing for ~20s).
+            if (paused) return bestIncomplete ?: lastUnknown ?:
+                BoardReading(ScreenKind.UNKNOWN_SCREEN, null,
+                    emptyList(), emptyList(), "paused", complete = false)
             val frame = capture.grabFrame()
             if (frame != null) {
                 val reading = reader.read(frame)
@@ -970,18 +983,19 @@ class Executor(private val context: Context) {
                                 !it.locked && it.isComplete }
                             val racks = reading.obstacles.count {
                                 it.kind == ObjectKind.RACK }
-                            val verdict = BoardTotalGuard.assess(
-                                knownBottleTotal, knownCompletedCount,
+                            val prevTotal = knownBottleTotal
+                            val verdict = totalGuard.assess(
                                 reading.bottles.size, completed,
-                                knownRackCount, racks, acceptCountJump)
+                                racks, acceptCountJump)
                             if (BoardTotalGuard.acceptable(verdict)) {
                                 val full = reading.copy(complete = true)
-                                // ESTABLISH stays provisional until
-                                // adaptive consensus confirms it, so a
-                                // mid-animation first frame cannot set
-                                // a short total for the session.
-                                if (verdict != BoardTotalGuard.Verdict.ESTABLISH)
-                                    noteAcceptedReading(full)
+                                if (verdict == BoardTotalGuard.Verdict.PHASE_INCREASE)
+                                    AgentBus.log("Known bottle total $prevTotal -> " +
+                                        "${reading.bottles.size} (confirmed rack phase increase, 2 reads)")
+                                if (verdict == BoardTotalGuard.Verdict.HEALED_DOWN)
+                                    AgentBus.log("Known bottle total healed $prevTotal -> " +
+                                        "${reading.bottles.size} (phantom raise; modal complete count, racks unchanged)")
+                                noteAcceptedReading(full)
                                 return full
                             }
                             AgentBus.log("Incomplete read ${reading.bottles.size}/" +
