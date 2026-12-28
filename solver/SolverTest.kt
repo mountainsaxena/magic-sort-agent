@@ -487,6 +487,121 @@ fun main() {
             Solver.boardScore(board) >= Solver.boardScore(beforeSlate),
             "before=${Solver.boardScore(beforeSlate)} after=${Solver.boardScore(board)}")
     }
+    // 26. v0.12 exact fresh-board + stuck board (relay 589-644).
+    // v0.11 beat the previous level (level_complete 584), Sonam
+    // opened the next: 10 bottles all 3/4 full, no empty, five
+    // ??-bottles. Legal moves were three symmetric pairs
+    // (brown 2<->6, orange 3<->8, pink 5<->7). The planner poured
+    // INTO the ??-bottles every time (2->6, 2->5, 3->8), sealing
+    // unknowns under full bottles, and hit agent_stuck 644 with no
+    // whole-group move anywhere. Reveal moves (pour FROM a
+    // ??-bottle onto a fully-known bottle) must win instead.
+    run {
+        // Colors: brown0 yellow1 orange2 red3 blue4 purple5 pink6
+        // green7 light-blue8 slate16.
+        val fresh = Board(listOf(
+            Bottle(listOf(4, 16, 7)),          // blue slate green
+            Bottle(listOf(8, 3, 8)),           // light-blue red light-blue
+            Bottle(listOf(3, 6, 0)),           // red pink brown
+            Bottle(listOf(1, 6, 2)),           // yellow pink orange
+            Bottle(listOf(0, 4, 16)),          // brown blue slate
+            Bottle(listOf(UNKNOWN, UNKNOWN, 6)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 0)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 6)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 2)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 5))))
+        val pp = Solver.planProgress(fresh)
+        check("fresh ??-board planner reveals, never seals (6->2 or 8->3)",
+            pp != null && ((pp.move.from == 6 && pp.move.to == 2) ||
+                (pp.move.from == 8 && pp.move.to == 3)),
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("fresh ??-board chosen move uncovers a hidden layer",
+            pp != null &&
+                Solver.apply(fresh, pp.move).bottles[pp.move.from].top == UNKNOWN &&
+                fresh.bottles[pp.move.to].layers.none { it == UNKNOWN },
+            "move=${pp?.move}")
+        check("sealing moves flagged in reasons",
+            pp != null && pp.alternatives.filter {
+                it.move.from == 2 || it.move.from == 3
+            }.all { alt -> alt.reasons.any { it.contains("seals") } },
+            "alts=${pp?.alternatives?.map { it.move to it.reasons }}")
+        // Exact stuck board (relay 633): full ??brown-brown and
+        // ??orange-orange, no empty, no whole-group move. The fix
+        // is never entering it; planner must still report stuck
+        // honestly rather than invent a partial pour.
+        val stuck = Board(listOf(
+            Bottle(listOf(4, 16, 7, 7)), Bottle(listOf(8, 3, 8)),
+            Bottle(listOf(3)), Bottle(listOf(1, 6, 6, 6)),
+            Bottle(listOf(0, 4, 16)), Bottle(listOf(1)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 0, 0)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 6)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 2, 2)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 5))))
+        check("relay633 stuck board: no legal whole-group move",
+            Solver.legalMoves(stuck).isEmpty(),
+            "moves=${Solver.legalMoves(stuck)}")
+        check("relay633 stuck board: planner reports stuck",
+            Solver.planProgress(stuck) == null)
+        // Sealed unknowns score far below the same bottle unsealed,
+        // and a reveal-pending unknown top beats burying it deeper.
+        val sealed = Board(listOf(
+            Bottle(listOf(UNKNOWN, UNKNOWN, 0, 0)), Bottle(listOf(0))))
+        val unsealed = Board(listOf(
+            Bottle(listOf(UNKNOWN, UNKNOWN, 0)), Bottle(listOf(0, 0))))
+        check("sealed unknowns penalized vs unsealed",
+            Solver.boardScore(sealed) < Solver.boardScore(unsealed) - 300.0,
+            "sealed=${Solver.boardScore(sealed)} unsealed=${Solver.boardScore(unsealed)}")
+    }
+
+    // 27. v0.12 no-empty transition weighting + planner speed.
+    // Reveal/freeing pours beat filling the last partial space
+    // with a non-revealing consolidation; sealing unknowns under
+    // a full bottle is heavily penalized at any empty count.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(3)),                              // red, frees if poured
+            Bottle(listOf(UNKNOWN, UNKNOWN, 3)),            // ?? red
+            Bottle(listOf(UNKNOWN, UNKNOWN, 5)),            // ?? purple
+            Bottle(listOf(8, 2, 4, 5)),                     // ... purple top
+            Bottle(listOf(1, 6, 6, 6))))                    // yellow pink x3
+        val pp = Solver.planProgress(board)
+        check("no-empty planner frees or reveals first",
+            pp != null && run {
+                val after = Solver.apply(board, pp.move)
+                after.bottles[pp.move.from].isEmpty ||
+                    (after.bottles[pp.move.from].top == UNKNOWN &&
+                        board.bottles[pp.move.to].layers.none { it == UNKNOWN })
+            },
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        val sealMove = Move(3, 2, 1, 5) // purple onto ??purple fills/seals
+        val revealMove = Move(2, 3, 1, 5)
+        check("transition adjustment: reveal >> seal on no-empty board",
+            Solver.transitionAdjustment(board, revealMove,
+                Solver.apply(board, revealMove)) >
+                Solver.transitionAdjustment(board, sealMove,
+                    Solver.apply(board, sealMove)) + 800.0,
+            "reveal=${Solver.transitionAdjustment(board, revealMove, Solver.apply(board, revealMove))} " +
+                "seal=${Solver.transitionAdjustment(board, sealMove, Solver.apply(board, sealMove))}")
+        // Planner timing on a 13-bottle no-empty board (Level 175 shape).
+        val big = Board(listOf(
+            Bottle(listOf(4, 16, 7, 7)), Bottle(listOf(8, 3, 8)),
+            Bottle(listOf(3)), Bottle(listOf(1, 6, 6, 6)),
+            Bottle(listOf(0, 4, 16)), Bottle(listOf(1)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 0, 0)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 6)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 2, 2)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 5)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 3)),
+            Bottle(listOf(8, 2, 4, 5)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, 5))))
+        Solver.planProgress(big) // warm
+        val t0 = System.currentTimeMillis()
+        val ppBig = Solver.planProgress(big)
+        val ms = System.currentTimeMillis() - t0
+        println("13-bottle planProgress ms=$ms move=${ppBig?.move}")
+        check("13-bottle planner legal move within time budget",
+            ppBig != null && ms < 1000, "ms=$ms move=${ppBig?.move}")
+    }
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

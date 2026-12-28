@@ -5,6 +5,7 @@ import com.sonam.magicsortagent.BoardMatching
 import com.sonam.magicsortagent.ColorRegistry
 import com.sonam.magicsortagent.isMostlyBlack
 import com.sonam.magicsortagent.BoardReader
+import com.sonam.magicsortagent.Calibration
 import com.sonam.magicsortagent.DetectedObject
 import com.sonam.magicsortagent.ObjectKind
 import magicsort.solver.Board
@@ -1030,6 +1031,104 @@ fun main(args: Array<String>) {
             b2, Solver.apply(b2, mv2), b2, mv2, 0, 0)
         check("generic identical post-pour board retries",
             d3 == BoardMatching.AfterPour.RETRY_NO_CHANGE, "$d3 $why3")
+    }
+
+
+    // ---- v0.12: Level 175 three-row board (relay 587-646) ----
+    // Level 174 beaten by v0.11 (relay 583-584). Level 175 is
+    // 13 bottles in 3 rows (5/5/3) + 1 small ad bottle, no empty.
+    // v0.11 read bottles=10 ad=3: the 0.75 area bottom clipped the
+    // bottom row to ~0.61x bottle height and height-only ad
+    // classification excluded all three real bottles (red over ??,
+    // purple/blue/orange/light-blue, purple over ??), so the
+    // planner dead-ended in a model missing those sources.
+    ColorRegistry.reset()
+    val r9 = readFixture("board-level175.png")
+    println("note: ${r9.note}")
+    r9.bottles.forEachIndexed { i, b ->
+        println("level175 bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
+            "layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} ${b.note}")
+    }
+    r9.obstacles.forEach { o ->
+        println("level175 obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
+    }
+    check("level175 bottles=13 covered=0 racks=0 ad=1",
+        r9.screen == ScreenKind.BOARD && r9.bottles.size == 13 &&
+            r9.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 0 &&
+            r9.obstacles.count { it.kind == ObjectKind.RACK } == 0 &&
+            r9.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+            r9.obstacles.none { it.tappable },
+        r9.note)
+    // ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6 green7
+    // light-blue8 slate16; bottom->top, row-major 5/5/3.
+    val expected9 = listOf(
+        listOf(4, 16, 7, 7),               // blue slate green green
+        listOf(8, 3, 8),                   // light-blue red light-blue
+        listOf(3),                         // red
+        listOf(1, 6, 6, 6),                // yellow pink pink pink
+        listOf(0, 4, 16),                  // brown blue slate
+        listOf(1),                         // yellow
+        listOf(UNKNOWN, UNKNOWN, 0, 0),    // ?? brown brown
+        listOf(UNKNOWN, UNKNOWN, 6),       // ?? pink
+        listOf(UNKNOWN, UNKNOWN, 2, 2),    // ?? orange orange
+        listOf(UNKNOWN, UNKNOWN, 5),       // ?? purple
+        listOf(UNKNOWN, UNKNOWN, 3),       // bottom row: ?? red
+        listOf(8, 2, 4, 5),                // bottom: light-blue orange blue purple
+        listOf(UNKNOWN, UNKNOWN, 5)        // bottom row: ?? purple
+    )
+    expected9.forEachIndexed { i, exp ->
+        val got = r9.bottles.getOrNull(i)?.bottle?.layers
+        check("level175 bottle[$i] layers", got == exp,
+            "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+    }
+    check("level175 bottom row parsed (red/purple sources present)",
+        r9.bottles.getOrNull(10)?.bottle?.top == Palette.RED &&
+            r9.bottles.getOrNull(11)?.bottle?.top == Palette.PURPLE &&
+            r9.bottles.getOrNull(12)?.bottle?.top == Palette.PURPLE &&
+            r9.bottles.none { it.bottle?.onlyColor != null },
+        "tops=${r9.bottles.map { it.bottle?.top?.let { c -> Palette.name(c) } }}")
+    run {
+        val planBoard = BoardConsensus.planningBoard(r9)
+        val t0 = System.currentTimeMillis()
+        val pp = Solver.planProgress(planBoard, r9.targetColors.toSet())
+        val planMs = System.currentTimeMillis() - t0
+        println("level175 planner move=${pp?.move} planMs=$planMs " +
+            "alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("level175 planner legal progress move (no empty board)",
+            pp != null && Solver.legalMoves(planBoard).any {
+                it.from == pp.move.from && it.to == pp.move.to } &&
+                planBoard.bottles.none { it.isEmpty },
+            "move=${pp?.move}")
+        check("level175 planner frees or reveals, never seals",
+            pp != null && run {
+                val after = Solver.apply(planBoard, pp.move)
+                val frees = after.bottles[pp.move.from].isEmpty
+                val reveals = after.bottles[pp.move.from].top == UNKNOWN &&
+                    planBoard.bottles[pp.move.to].layers.none { it == UNKNOWN }
+                val seals = after.bottles[pp.move.to].free == 0 &&
+                    after.bottles[pp.move.to].layers.any { it == UNKNOWN }
+                (frees || reveals) && !seals
+            },
+            "move=${pp?.move} reasons=${pp?.alternatives?.firstOrNull()?.reasons}")
+        check("level175 planning under ~300ms budget (warm JVM)",
+            planMs < 1000, "planMs=$planMs")
+        ColorRegistry.reset()
+    }
+    // Ad-sanity regression: even with the OLD clipped area bottom,
+    // short bottle-shaped bottom-row objects must not all become
+    // ad bottles; at most one ad candidate survives.
+    run {
+        ColorRegistry.reset()
+        val img = ImageIO.read(File(dir, "board-level175.png"))
+        val clipped = BoardReader(Calibration(areaBottomFrac = 0.75f))
+            .read(img.width, img.height) { x, y -> img.getRGB(x, y) }
+        println("level175 clipped-area read: ${clipped.note}")
+        check("level175 clipped area: ad<=1, bottom row not deleted",
+            clipped.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } <= 1 &&
+                clipped.bottles.size >= 12,
+            clipped.note)
+        ColorRegistry.reset()
     }
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")

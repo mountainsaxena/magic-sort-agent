@@ -212,7 +212,11 @@ object Solver {
 
     /** Heuristic board quality. Higher is better. Locked bottles and
      *  unknown layers are neutral (unknown future), not penalized. */
-    fun boardScore(board: Board, targetColors: Set<Int> = emptySet()): Double {
+    fun boardScore(board: Board, targetColors: Set<Int> = emptySet()): Double =
+        boardScore(board, targetColors, null)
+
+    private fun boardScore(board: Board, targetColors: Set<Int>,
+                           precomputedMoves: List<Move>?): Double {
         var score = 0.0
         val unlocked = board.bottles.filter { !it.locked }
         val completed = unlocked.count { it.isComplete }
@@ -267,35 +271,141 @@ object Solver {
             if (unknowns > 0) {
                 // Uncover-before-commit: each revealed layer is information.
                 score -= unknowns * 8.0
-                // Reveal-safest-first: a buried unknown under a visible
-                // top is one pour from reveal; fewest unknowns = safest.
-                if (b.top != UNKNOWN) score += 60.0 / unknowns
+                // Burial depth (v0.12, relay 589-644): every known layer
+                // poured ON TOP of a hidden layer makes that layer
+                // harder to ever reveal. The old score only counted
+                // unknowns, so consolidating INTO a "?" bottle scored
+                // better than pouring OUT of it: on the fresh 10-bottle
+                // board (all 3/4 full, five ??-bottles) the planner
+                // filled ??-bottles (2->6 brown, 3->8 orange, 2->5
+                // pink), sealing their unknowns under full bottles,
+                // and reached a board with no whole-group move at all
+                // (agent_stuck 644) while reveal moves (6->2, 8->3)
+                // sat unused. Penalize burial per layer above each
+                // unknown so the gradient always favors uncovering.
+                for (i in b.layers.indices) {
+                    if (b.layers[i] == UNKNOWN)
+                        score -= (b.layers.size - 1 - i) * 45.0
+                }
+                if (b.top == UNKNOWN) {
+                    // Reveal-pending: the executor re-reads the real
+                    // color before the next pour, so an unknown top is
+                    // information about to arrive, not a defect. The
+                    // old score gave it nothing (and removed the
+                    // reveal-safest bonus below), taxing every reveal
+                    // ~30 points vs sealing the same bottle.
+                    score += 90.0
+                } else {
+                    // Reveal-safest-first: a buried unknown under a
+                    // visible top is one pour from reveal; fewest
+                    // unknowns = safest.
+                    score += 60.0 / unknowns
+                }
+                // Sealed unknowns: a FULL bottle containing hidden
+                // layers can only reopen if its whole top group fits
+                // a matching destination — under the whole-group rule
+                // that often never happens (relay 633: ??brown-brown
+                // and ??orange-orange full, no legal move anywhere).
+                // Near-fatal, but below a completion (1000) so a line
+                // that seals to finish a color can still win.
+                if (b.free == 0) score -= unknowns * 220.0
             }
         }
         val empties = unlocked.count { it.isEmpty }
         val unfinished = unlocked.any { !it.isEmpty && !it.isComplete }
+        // One legalMoves call feeds dead-end + mobility (v0.12 speed:
+        // boardScore runs per beam state; it used to call it twice).
+        val moves = if (!unfinished) emptyList()
+            else precomputedMoves ?: legalMoves(board)
         if (unfinished) {
-            score += minOf(empties, 2) * 45.0
-            if (empties == 0) score -= 320.0  // no working space: danger
-            // Free-layer accounting: with no empty bottle, the free
-            // layers in half-filled bottles ARE the working space.
-            val freeLayers = unlocked.filter { !it.isComplete }.sumOf { it.free }
-            score += minOf(freeLayers, 8) * 6.0
-            if (freeLayers <= 2) score -= 150.0
+            score += minOf(empties, 2) * 70.0
+            // No-empty boards (v0.12, Level 175): working space is
+            // only the free layers in partial bottles, and the
+            // whole-group rule makes every pour near-irreversible.
+            // Price that danger properly so reveal/freeing lines
+            // beat pretty consolidations that strand the board.
+            if (empties == 0) score -= 520.0
+            val partials = unlocked.filter { !it.isComplete && !it.isEmpty }
+            val freeLayers = partials.sumOf { it.free }
+            score += minOf(freeLayers, 8) * 10.0
+            // A bottle with >=2 free layers can accept a whole group
+            // and still leave room; single-free-layer bottles are
+            // traps that fill and seal.
+            score += partials.count { it.free >= 2 } * 55.0
+            score -= partials.count { it.free == 1 } * 35.0
+            if (freeLayers <= 2) score -= 250.0
         }
         // Dead end only if no legal move AND no reveal pending: a bottle
         // with UNKNOWN top will change when read again (v0.4 sim found
         // the planner refusing to pour the layer covering a "?").
-        if (unfinished && legalMoves(board).isEmpty() &&
+        if (unfinished && moves.isEmpty() &&
             unlocked.none { it.top == UNKNOWN }) score -= 10000.0
         // Mobility: few legal moves = fragile (whole-group rule makes
         // space scarce); prefer sequences keeping options open.
+        // Stronger when no empty bottle (v0.12).
         if (unfinished) {
-            val mobility = legalMoves(board).size
-            if (mobility == 1) score -= 120.0
-            else if (mobility == 2) score -= 40.0
+            val mobility = moves.size
+            val w = if (empties == 0) 2.2 else 1.0
+            score -= when (mobility) {
+                0 -> 0.0 // dead-end term above (or reveal pending)
+                1 -> 300.0 * w
+                2 -> 130.0 * w
+                3 -> 45.0 * w
+                else -> 0.0
+            }
         }
         return score
+    }
+
+    /** Transition adjustment (v0.12): value of the POUR ITSELF beyond
+     *  the resulting board score, accumulated along beam lines.
+     *  No-empty boards: reveal-first (pour off a "?" bottle onto a
+     *  known top) and freeing a bottle are the only ways to gain
+     *  information/space; filling the last partial space with a
+     *  non-revealing consolidation seals unknowns and strands the
+     *  board (Level 175 relay 589-644). Sealing hidden layers under
+     *  a full bottle is near-fatal at any empty count. */
+    fun transitionAdjustment(before: Board, move: Move, after: Board): Double {
+        val srcBefore = before.bottles[move.from]
+        val dstBefore = before.bottles[move.to]
+        val srcAfter = after.bottles[move.from]
+        val dstAfter = after.bottles[move.to]
+        val emptiesBefore = before.bottles.count { !it.locked && it.isEmpty }
+        val reveals = srcAfter.top == UNKNOWN &&
+            dstBefore.layers.none { it == UNKNOWN }
+        val frees = srcAfter.isEmpty && !srcBefore.isEmpty
+        val completes = dstAfter.isComplete && !dstBefore.isComplete
+        val seals = dstAfter.free == 0 &&
+            dstAfter.layers.any { it == UNKNOWN }
+        var adj = 0.0
+        // Completing now beats completing later via an empty-bottle
+        // detour (beam peak alone preferred 0->empty over 0->purple x3
+        // completing the rack target on the low-lock fixture).
+        if (completes) adj += 400.0
+        if (seals && !completes) {
+            adj -= 1150.0
+            // Sealing on a no-empty board is worse: no working space
+            // to reopen the sealed bottle (Level 175: red into
+            // ??red frees a bottle but seals two unknowns; pouring
+            // ??red onto red reveals first and must win).
+            if (emptiesBefore == 0) adj -= 650.0
+        }
+        else if (dstBefore.layers.any { it == UNKNOWN } && !reveals)
+            adj -= 180.0 // pours onto buried unknowns, burying deeper
+        if (emptiesBefore == 0) {
+            if (reveals) adj += 280.0
+            if (frees) adj += 320.0
+            if (!reveals && !frees && !completes) {
+                adj -= 140.0 // non-revealing consolidation, no space gained
+                if (dstAfter.free == 0) adj -= 240.0 // fills last partial space
+                else if (dstAfter.free == 1) adj -= 120.0
+            }
+        } else {
+            if (reveals) adj += 160.0
+            val emptiesAfter = after.bottles.count { !it.locked && it.isEmpty }
+            if (emptiesAfter == 0 && !completes && !reveals) adj -= 180.0
+        }
+        return adj
     }
 
     private fun moveReasons(before: Board, move: Move, after: Board,
@@ -319,10 +429,21 @@ object Solver {
         }
         if (after.bottles[move.from].isEmpty && !before.bottles[move.from].isEmpty)
             r.add("frees bottle ${move.from}")
+        if (before.bottles.none { !it.locked && it.isEmpty } &&
+            after.bottles[move.from].top == UNKNOWN &&
+            before.bottles[move.to].layers.none { it == UNKNOWN })
+            r.add("reveal-first on no-empty board")
         if (move.color in targetColors) r.add("rack target color")
         if (after.bottles.count { !it.locked && it.isEmpty } == 0 &&
             after.bottles.any { !it.locked && !it.isEmpty && !it.isComplete })
             r.add("WARNING: leaves no empty bottle")
+        // v0.12: filling a bottle that still contains hidden layers
+        // seals them under a full bottle (relay 644 stuck board).
+        val sealedUnknowns = dstAfter.layers.count { it == UNKNOWN }
+        if (dstAfter.free == 0 && sealedUnknowns > 0)
+            r.add("WARNING: seals $sealedUnknowns hidden layer(s) in full bottle ${move.to}")
+        else if (sealedUnknowns > 0)
+            r.add("pours onto buried hidden layer(s) in bottle ${move.to}")
         return r
     }
 
@@ -338,14 +459,17 @@ object Solver {
         history: Set<String> = emptySet(),
         maxDepth: Int = 8,
         beamWidth: Int = 300,
-        maxMillis: Long = 3500
+        maxMillis: Long = 400
     ): PartialPlan? {
         val t0 = System.currentTimeMillis()
-        // 12+ bottle boards (rack phase transition reveals extras):
-        // narrower/shallower beam + hard time cap keep planning snappy;
-        // executor replans after every pour anyway.
-        val effDepth = if (board.bottles.size > 10) minOf(maxDepth, 7) else maxDepth
-        val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 200) else beamWidth
+        // Speed (v0.12, Sonam: "make it faster"): planning budget
+        // ~300ms typical. 12+ bottle boards (3 rows / rack phase
+        // transition) get a narrower, shallower beam; the executor
+        // replans after every pour, so horizon beyond ~6 mostly
+        // re-derives the same first move. Time cap is checked inside
+        // expansion too, not just between depths.
+        val effDepth = minOf(maxDepth, 8)
+        val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 100) else minOf(beamWidth, 140)
         val firstMoves = legalMoves(board)
         if (firstMoves.isEmpty()) return null
         val before = boardScore(board, targetColors)
@@ -372,12 +496,17 @@ object Solver {
         if (viable.isEmpty()) return null
 
         data class State(val board: Board, val first: Move, val depth: Int,
-                         val score: Double, val prev: Move?)
-        fun stateScore(b: Board, depth: Int): Double {
+                         val score: Double, val prev: Move?, val key: String,
+                         val moves: List<Move>)
+        fun stateScore(b: Board, depth: Int, key: String, transitionBonus: Double,
+                       moves: List<Move>): Double {
             // Depth discount (v0.10): completing sooner / preserving
             // mobility now beats the same peak reached later.
-            var s = boardScore(b, targetColors) - depth * 15.0
-            if (b.canonical() in history) s -= 600.0
+            // Transition bonus (v0.12) accumulates reveal/free/seal
+            // value along the line; canonical key is cached in the
+            // state instead of recomputed for history + dedup.
+            var s = boardScore(b, targetColors, moves) - depth * 15.0 + transitionBonus
+            if (key in history) s -= 600.0
             return s
         }
         // Survival-aware scoring (v0.10, watcher brute-force at relay
@@ -399,25 +528,44 @@ object Solver {
                     ?: Double.NEGATIVE_INFINITY))
                 bestSurvivingByFirst[state.first] = state.score
         }
+        val transitionBonus = java.util.IdentityHashMap<State, Double>()
         var frontier = viable.map { m ->
             val after = apply(board, m)
-            State(after, m, 1, stateScore(after, 1), m)
+            val key = after.canonical()
+            val moves = legalMoves(after)
+            State(after, m, 1,
+                stateScore(after, 1, key, transitionAdjustment(board, m, after), moves),
+                m, key, moves)
         }
-        for (s in frontier) record(s, survivingTerminal(s.board) || effDepth <= 1)
+        for (s in frontier) {
+            transitionBonus[s] = transitionAdjustment(board, s.first, s.board)
+            record(s, survivingTerminal(s.board) || effDepth <= 1)
+        }
         var depth = 1
         while (depth < effDepth && frontier.isNotEmpty() &&
                 System.currentTimeMillis() - t0 < maxMillis) {
             val next = ArrayList<State>()
             for (s in frontier) {
+                if (System.currentTimeMillis() - t0 >= maxMillis) break
                 var expanded = false
-                for (m in legalMoves(s.board)) {
+                for (m in s.moves) {
                     val prev = s.prev
                     if (prev != null && m.from == prev.to && m.to == prev.from) continue
                     if (immediateDeadEnd(s.board, m)) continue
                     expanded = true
                     val after = apply(s.board, m)
+                    val key = after.canonical()
+                    val childMoves = legalMoves(after)
+                    val adj = transitionAdjustment(s.board, m, after)
+                    // Positive transition value decays with depth so
+                    // lines cannot farm reveal/free bonuses by
+                    // emptying/refilling; seal penalties stay full.
+                    val bonus = (transitionBonus[s] ?: 0.0) +
+                        if (adj > 0) adj / (depth + 1) else adj
                     val child = State(after, s.first, depth + 1,
-                        stateScore(after, depth + 1), m)
+                        stateScore(after, depth + 1, key, bonus, childMoves),
+                        m, key, childMoves)
+                    transitionBonus[child] = bonus
                     next.add(child)
                     record(child, survivingTerminal(after) || depth + 1 >= effDepth)
                 }
@@ -432,7 +580,7 @@ object Solver {
             // peak states.
             val seen = HashSet<String>()
             val sorted = next.sortedByDescending { it.score }
-                .filter { seen.add(it.board.canonical()) }
+                .filter { seen.add(it.key) }
             val kept = ArrayList<State>()
             val keptFirsts = HashSet<Move>()
             for (st in sorted) {
@@ -449,12 +597,16 @@ object Solver {
         // proven dead: surviving credit at its (discounted) score.
         if (depth >= effDepth || System.currentTimeMillis() - t0 >= maxMillis) {
             for (s in frontier) {
-                if (survivingTerminal(s.board) || legalMoves(s.board).isNotEmpty())
+                if (survivingTerminal(s.board) || s.moves.isNotEmpty())
                     record(s, true)
             }
         }
         val alternatives = viable.map { m ->
-            val peak = bestPeakByFirst[m] ?: stateScore(apply(board, m), 1)
+            val peak = bestPeakByFirst[m] ?: run {
+                val after = apply(board, m)
+                stateScore(after, 1, after.canonical(),
+                    transitionAdjustment(board, m, after), legalMoves(after))
+            }
             val surviving = bestSurvivingByFirst[m]
             // All lines die inside horizon: heavy penalty vs any
             // surviving alternative; among dying lines, peak (with

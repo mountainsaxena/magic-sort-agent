@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.10)
+# Magic Sort Agent (v0.12)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -682,3 +682,83 @@ Retest: install `magicsortagent11.apk` over v0.10 (grants persist,
 no consent prompt), Start — resume the same board; first move
 should be a yellow reveal (3->10), completed bottles untouched.
 Watcher tails relay. Honest limit: v0.11 untested on-device.
+
+
+
+## v0.12: three-row boards, reveal never seal, faster (Dec 28, 2026)
+
+**Level 174 beaten** by v0.11 (relay 583-584, five moves from the
+v0.10 stuck board). Sonam opened Level 175: **13 bottles in 3 rows
+(5/5/3) + 1 small ad bottle, no empty**, five `??`-bottles in the
+middle row and two more in the bottom row. v0.11 read
+`bottles=10 ad=3` and stuck after 5 moves (relay 587-646).
+
+Root causes, three strands merged in this build:
+
+1. **Bottom row deleted as "ad bottles"**: detection area bottom
+   was 0.75 of frame height; the third row sits at y~0.64..0.82,
+   so it was clipped to ~0.61x bottle height and height-only ad
+   classification excluded all three real bottles (red over `??`,
+   light-blue/orange/blue/purple, purple over `??`). The planner
+   dead-ended in a 10-bottle model missing those sources. Fixes:
+   area bottom 0.85 (booster panel below is one wide component,
+   size-filtered); ad classification now needs positive evidence
+   (magenta video-play icon, squat aspect ~1.4 vs real ~2.9,
+   short/dark — evidence logged); ad-count sanity keeps exactly
+   one best-evidence ad and reclassifies tallest extra candidates
+   as liquid, so one misclassification cannot delete a row again.
+   Fixture `board-level175.png` parses exactly: bottles=13
+   covered=0 racks=0 ad=1, bottom row included; even with the old
+   clipped area, ad<=1 and >=12 bottles survive.
+2. **Sealing hidden layers** (watcher burial scoring): on the
+   misread 10-bottle board the planner poured INTO `??`-bottles
+   (2->6, 2->5, 3->8), sealing unknowns under full bottles until
+   no whole-group move existed (relay 633/644). `boardScore` now
+   penalizes burial (-45 per known layer above each hidden layer),
+   rewards reveal-pending unknown tops (+90), penalizes sealed
+   unknowns in full bottles (-220/unknown), and reasons log
+   "WARNING: seals N hidden layer(s)". No-empty transition
+   weighting (`transitionAdjustment`, accumulated with depth
+   decay): reveal-first +280, freeing a bottle +320, completing
+   +400, sealing -1150 (-650 more with no empty), non-revealing
+   consolidation filling the last partial space penalized;
+   no-empty board/mobility penalties strengthened. Level 175
+   first move is now red 10->2 (reveals `??`red), never a seal.
+   **The stuck Level 175 board from relay 644 is dead under the
+   whole-group rule** — restart the level in-game, then Start.
+3. **Speed** (Sonam: "make it faster"): adaptive consensus —
+   single frame when high-quality and consistent, 2nd/3rd frame
+   only on low quality / non-board screen / disagreement /
+   divergence confirmation; verified post-pour reading reused as
+   next main-loop reading; inter-tap 750ms -> 400ms (retry
+   escalates, tap duration unchanged); selection re-read removed
+   (destination identity already verified, layout static while
+   selected); post-pour poll at screenshot rate limit (~650ms)
+   accepting as soon as the pour verifies instead of fixed
+   1400ms sleep + consensus; animation settle only on bottle-
+   count jumps (accepted immediately when a completion/rack
+   target explains it); planner beam 100-140 / ~400ms cap with
+   cached legal moves + canonical keys (13-bottle planning
+   ~120-290ms warm JVM); exact solver capped 400ms with partial-
+   planner fallback; per-pixel palette matching removed from
+   liquid-fraction stats; debug PNG dumps only for interesting
+   reads; no forced relay frame per state change. Per-move
+   `move_timing` relay events log read/plan/tap/verify/polls/
+   total ms. Expected pace ~2.5-3.5s/move vs v0.11 ~6-7s/move
+   (screenshot rate limit ~650ms is now the floor); timing logs
+   will show the real bottleneck next run.
+
+Tests: fixture suite PASS (191 checks) incl. Level 175 exact
+13-bottle parse + bottom row + reveal-first planner + clipped-
+area ad sanity. Solver suite ALL PASS (54 checks) incl. relay-589
+fresh `??`-board reveal-never-seal, relay-633 stuck board honest
+null, sealed-vs-unsealed, no-empty transition weighting,
+13-bottle planner timing.
+
+Retest: install `magicsortagent12.apk` over v0.11 (grants persist,
+no consent prompt), **restart Level 175 in-game first** (stuck
+board is dead; layout may shift on restart and the agent reads
+fresh), then Start. First move should pour FROM a `??`-bottle to
+reveal it, bottom row visible to the planner, pace visibly
+faster with `move_timing` in relay. Honest limit: v0.12
+untested on-device.

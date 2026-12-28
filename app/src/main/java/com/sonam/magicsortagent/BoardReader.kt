@@ -63,7 +63,11 @@ data class DetectedObject(
      *  revealed so one sack misclassification cannot stall a move. */
     val lockConfidence: Double = -1.0,
     /** Sack-evidence breakdown for relay/debug logs (v0.10). */
-    val sackEvidence: String = ""
+    val sackEvidence: String = "",
+    /** Ad-bottle evidence 0..1 (v0.12; -1 = n/a): play-icon magenta +
+     *  short/dark shape. Used to keep exactly one ad candidate when
+     *  several short objects are detected. */
+    val adEvidence: Double = -1.0
 ) {
     val centerX get() = (left + right) / 2f
     val centerY get() = (top + bottom) / 2f
@@ -315,7 +319,13 @@ fun isMostlyBlack(width: Int, height: Int, getPixel: (Int, Int) -> Int): Boolean
 
 data class Calibration(
     val areaTopFrac: Float = 0.25f,       // below header/banner
-    val areaBottomFrac: Float = 0.75f,    // above boosters/nav
+    // v0.12: 3-row boards (Level 175, 5/5/3) put the bottom row at
+    // y~0.64..0.82 of the frame. The old 0.75 bottom clipped that row
+    // to ~0.61x bottle height, so all three real bottles classified
+    // as ad bottles and vanished from the solver model. 0.85 covers
+    // the bottom row + ad bottle; the booster panel below is one wide
+    // connected component and is size-filtered out.
+    val areaBottomFrac: Float = 0.85f,    // bottom row + ad, above booster buttons
     val capacity: Int = 4,
     val minBottles: Int = 3,
     val maxBottles: Int = 16,
@@ -333,7 +343,7 @@ object LiveCalibration {
     @Volatile var paletteMaxScore: Double = 85.0
     @Volatile var sampleShiftFrac: Float = 0.0f
     @Volatile var clusterMergeScore: Double = 55.0
-    @Volatile var interTapMs: Long = 750
+    @Volatile var interTapMs: Long = 400
     @Volatile var tapDurationMs: Long = 95
     @Volatile var frameEverySec: Long = 15
 
@@ -1110,7 +1120,26 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val narrowW = tall.map { it.right - it.left }.sorted()
             .let { if (it.isEmpty()) (w * 0.12).toInt() else it[it.size / 4] }
 
-        val objects = comps.map { classify(it, w, h, px, medianH, narrowW, bg) }
+        var objects = comps.map { classify(it, w, h, px, medianH, narrowW, bg) }
+        // Ad-count sanity (v0.12): the game shows ONE small ad/reward
+        // bottle. More than one ad candidate means real bottles were
+        // clipped/short (3-row board bottom row) or mis-shaped: keep
+        // the best-evidence ad (play icon, shortest, rightmost) and
+        // reclassify the tallest remaining candidates as liquid
+        // bottles. One misclassification must not delete a whole row
+        // from the solver model again.
+        while (objects.count { it.kind == ObjectKind.AD_BOTTLE } > 1) {
+            val ads = objects.indices.filter { objects[it].kind == ObjectKind.AD_BOTTLE }
+            val keeper = ads.maxWithOrNull(compareBy<Int>(
+                { objects[it].adEvidence }, { -objects[it].height },
+                { objects[it].centerX }))!!
+            val tallest = ads.filter { it != keeper }
+                .maxByOrNull { objects[it].height }!!
+            val reclassified = classify(comps[tallest], w, h, px, medianH,
+                narrowW, bg, forceLiquid = true)
+            objects = objects.mapIndexed { i, o -> if (i == tallest) reclassified else o }
+        }
+        objects = objects
             .filter { it.kind != ObjectKind.OTHER || it.height > medianH * 0.5 }
 
         resolveColors(objects)
@@ -1234,7 +1263,8 @@ class BoardReader(private val cal: Calibration = Calibration()) {
     }
 
     private fun classify(c: Comp, w: Int, h: Int, px: (Int, Int) -> Int,
-                         medianH: Int, narrowW: Int, bg: IntArray): DetectedObject {
+                         medianH: Int, narrowW: Int, bg: IntArray,
+                         forceLiquid: Boolean = false): DetectedObject {
         val cw = c.right - c.left; val ch = c.bottom - c.top
         // Rack: much wider than a bottle.
         if (cw > narrowW * 1.7 && cw > w * 0.17) {
@@ -1243,10 +1273,51 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 note = "rack/medallions targets=${targets.joinToString(",") { Palette.name(it) }}: never tap",
                 targetColors = targets)
         }
-        // Ad/reward mini bottle: much shorter than a real bottle.
-        if (ch < medianH * 0.62) {
-            return DetectedObject(ObjectKind.AD_BOTTLE, c.left, c.top, c.right, c.bottom,
-                note = "small ad/reward bottle: NEVER tap")
+        // Ad/reward mini bottle (v0.12 positive evidence): much
+        // shorter than a real bottle AND squat (aspect ~1.4 vs real
+        // ~2.9) with a magenta video-play icon on a dark body,
+        // usually alone at bottom-right. Height alone is NOT enough:
+        // a clipped bottom row of a 3-row board reads ~0.61x median
+        // height at full bottle width/aspect ~1.9 with liquid layers
+        // and no play icon — those are real bottles (Level 175:
+        // entire bottom row was excluded as "ad=3", planner dead-
+        // ended in a 10-bottle model missing red/purple sources).
+        if (!forceLiquid && ch < medianH * 0.62) {
+            var play = 0; var darkPx = 0; var sampled = 0
+            var yy = c.top + ch / 5
+            while (yy < c.bottom - ch / 10) {
+                var xx = c.left + cw / 5
+                while (xx < c.right - cw / 5) {
+                    val col = px(xx, yy)
+                    val r = (col shr 16) and 0xFF
+                    val g = (col shr 8) and 0xFF
+                    val b = col and 0xFF
+                    sampled++
+                    // Magenta play disc: vivid pink/purple, low green.
+                    if (r > 140 && b > 110 && g < 130 && r > g + 50) play++
+                    if (maxOf(r, g, b) < 80) darkPx++
+                    xx += 3
+                }
+                yy += 3
+            }
+            val playFrac = if (sampled == 0) 0.0 else play.toDouble() / sampled
+            val darkFracAd = if (sampled == 0) 0.0 else darkPx.toDouble() / sampled
+            val aspect = ch.toDouble() / maxOf(1, cw)
+            val shortness = 1.0 - ch.toDouble() / maxOf(1, medianH)
+            val evidence = (playFrac * 4.0).coerceAtMost(0.55) +
+                shortness.coerceIn(0.0, 0.6) * 0.45 +
+                if (aspect < 1.65) 0.18 else 0.0 +
+                if (darkFracAd > 0.35) 0.10 else 0.0
+            val isAd = playFrac > 0.025 || (aspect < 1.65 && ch < medianH * 0.52)
+            if (isAd) {
+                return DetectedObject(ObjectKind.AD_BOTTLE, c.left, c.top, c.right, c.bottom,
+                    note = "small ad/reward bottle: NEVER tap " +
+                        "[adEvidence=${"%.2f".format(evidence)} play=${"%.3f".format(playFrac)} " +
+                        "aspect=${"%.2f".format(aspect)} h=$ch medianH=$medianH]",
+                    adEvidence = evidence)
+            }
+            // Short but bottle-shaped with no play icon: fall through
+            // to liquid classification (clipped real bottle).
         }
         if (cw > narrowW * 1.7) {
             return DetectedObject(ObjectKind.OTHER, c.left, c.top, c.right, c.bottom, note = "wide object")
@@ -1293,8 +1364,13 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 if (hue in 32.0..58.0 && sat > 0.50 && r > 115) {
                     gold++; thirdGold[third]++ // yellow/gold tag or medallion
                 }
-                if (Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55 &&
-                    Palette.match(r, g, b, cal.paletteMaxScore).score <= cal.paletteMaxScore) liquid++
+                // Liquid-ish pixel (v0.12 speed): saturated + far from
+                // background. The old per-pixel Palette.match over
+                // every interior sample was a major read cost and
+                // only fed this empty-vs-liquid fraction; exact color
+                // identity still comes from layer sampling/clustering.
+                if (sat > 0.30 && maxOf(r, g, b) > 55 &&
+                    Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55) liquid++
                 x += 4
             }
             y += 4
