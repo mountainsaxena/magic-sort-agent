@@ -166,8 +166,18 @@ class Executor(private val context: Context) {
             while (!stopRequested && movesMade < 200) {
                 while (paused && !stopRequested) sleep(300)
                 if (stopRequested) break
-                val reading = captureAndRead() ?: run {
-                    stop("screen not recognized — popup/ad/calibration? Debug dump saved."); return
+                var reading = captureAndReadConsensus() ?: run {
+                    stop("board unreadable — no frame/screen not recognized after consensus reads. Debug dump saved."); return
+                }
+                // Self-healing re-read (v0.9): unknown screen is a
+                // settle/re-read, not a stop, until 3 consensus attempts.
+                var healAttempts = 0
+                while (reading.screen == ScreenKind.UNKNOWN_SCREEN && healAttempts < 2
+                    && !stopRequested) {
+                    healAttempts++
+                    AgentBus.log("Unknown screen (${reading.note}) — settle + consensus re-read $healAttempts/2")
+                    sleep(900)
+                    reading = captureAndReadConsensus() ?: break
                 }
                 when (reading.screen) {
                     ScreenKind.HOME -> {
@@ -223,7 +233,13 @@ class Executor(private val context: Context) {
                     stop("stuck: same board state seen $visits times — loop; frame sent to relay")
                     return
                 }
-                val scoreNow = Solver.boardScore(board, reading.targetColors.toSet())
+                // Confidence-aware planning (v0.9): low-confidence
+                // consensus layers plan as UNKNOWN, not hard facts.
+                val planBoard = BoardConsensus.planningBoard(reading)
+                if (planBoard.hasUnknown && !board.hasUnknown)
+                    AgentBus.log("Low-confidence layers treated as unknown for planning " +
+                        "(read conf=${"%.2f".format(reading.confidence)})")
+                val scoreNow = Solver.boardScore(planBoard, reading.targetColors.toSet())
                 if (scoreNow > bestScore + 1.0) { bestScore = scoreNow; movesSinceBest = 0 }
                 else if (movesMade > 0) movesSinceBest++
                 if (movesSinceBest > 30) {
@@ -259,26 +275,26 @@ class Executor(private val context: Context) {
                         continue
                     }
                     listOf(Move(f, t, amount, board.bottles[f].top ?: -1))
-                } else if (!board.hasUnknown && board.bottles.none { it.locked }) {
+                } else if (!planBoard.hasUnknown && planBoard.bottles.none { it.locked }) {
                     // Fully known board: exact solver first. If it cannot
                     // prove a solution (misread / cap), fall back to the
                     // partial planner instead of doing nothing — acting
                     // and re-reading resolves uncertainty.
-                    when (val r = Solver.solve(board)) {
+                    when (val r = Solver.solve(planBoard)) {
                         is SolveResult.Solved -> {
                             AgentBus.log("Solution: ${r.moves.size} moves (${r.expansions} expansions, ${r.millis}ms)")
                             r.moves
                         }
                         else -> {
                             AgentBus.log("Full solve unavailable ($r) — partial planner instead")
-                            partialPlan(board, reading)
+                            partialPlan(planBoard, reading)
                         }
                     }
                 } else {
                     // Uncertainty (covered sacks / hidden layers): v0.3
                     // partial planner. One progress move, re-read, replan.
                     // Never demands proof of full solvability.
-                    partialPlan(board, reading)
+                    partialPlan(planBoard, reading)
                 }
                 if (plan == null) {
                     // Stuck recovery: fresh-frame re-read once per state
@@ -305,23 +321,24 @@ class Executor(private val context: Context) {
                     attempt++
                     val interTap = LiveCalibration.interTapMs + (attempt - 1) * 350L
                     sleep(250)
-                    val fresh = captureAndRead() ?: run { stop("board lost before tap"); return }
+                    val fresh = captureAndReadSingle() ?: run { stop("board unreadable before tap"); return }
                     if (fresh.screen == ScreenKind.POPUP_NO_MOVES) {
                         stopNoMoves("before tap attempt $attempt"); return
                     }
                     if (fresh.screen != ScreenKind.BOARD || fresh.board == null) {
-                        stop("screen changed before tap: ${fresh.screen}"); return
+                        AgentBus.log("Screen changed before tap (${fresh.screen}: ${fresh.note}) — replanning")
+                        outcome = "identity"
+                        break
                     }
                     val srcObj = BoardMatching.findByContents(fresh, expectedSrc, reading.bottles[move.from])
                     val dstObj = BoardMatching.findByContents(fresh, expectedDst, reading.bottles[move.to])
                     if (srcObj == null || dstObj == null || srcObj === dstObj) {
+                        // v0.9: identity mismatch = re-read/replan from
+                        // fresh consensus board, never a stop. Repeated
+                        // identical state is caught by the loop guard.
                         identityFailStreak++
                         AgentBus.log("Identity check failed for $move (attempt $attempt, " +
-                            "streak $identityFailStreak) — ${if (identityFailStreak >= 3) "stopping" else "replanning"}")
-                        if (identityFailStreak >= 3) {
-                            stop("identity check failed 3x — misread/layout; debug dump saved")
-                            return
-                        }
+                            "streak $identityFailStreak) — replanning from fresh read")
                         outcome = "identity"
                         break
                     }
@@ -345,7 +362,7 @@ class Executor(private val context: Context) {
                     // before tapping destination over it. (Lifted-bottle
                     // highlight is not reliably detectable; contents
                     // identity of destination is re-verified instead.)
-                    val fresh2 = captureAndRead()
+                    val fresh2 = captureAndReadSingle()
                     if (fresh2?.screen == ScreenKind.POPUP_NO_MOVES) {
                         stopNoMoves("after source tap attempt $attempt"); return
                     }
@@ -363,8 +380,16 @@ class Executor(private val context: Context) {
                     if (!freshFrame) AgentBus.log(
                         "Warning: no new capture frame after pour (static screen?) — verifying on latest")
 
-                    val after = captureAndRead() ?: run {
-                        stop("board lost after $move — popup/ad/level-complete? Stopping."); return
+                    var after = captureAndReadConsensus()
+                    var afterHeal = 0
+                    while (after == null && afterHeal < 2 && !stopRequested) {
+                        afterHeal++
+                        AgentBus.log("No board read after $move — settle + consensus re-read $afterHeal/2")
+                        sleep(900)
+                        after = captureAndReadConsensus()
+                    }
+                    if (after == null) {
+                        stop("board unreadable after $move after consensus re-reads — stopping."); return
                     }
                     if (after.screen == ScreenKind.POPUP_NO_MOVES) {
                         stopNoMoves("after pour attempt $attempt"); return
@@ -374,108 +399,58 @@ class Executor(private val context: Context) {
                         return
                     }
                     if (after.screen != ScreenKind.BOARD || after.board == null) {
-                        stop("unknown screen after $move: ${after.note}"); return
+                        // v0.9: unknown post-pour screen -> replan from
+                        // fresh consensus read (main loop self-heals),
+                        // not a stop. Popup/home handled above.
+                        AgentBus.log("Unknown screen after $move (${after.note}) — replanning")
+                        outcome = "identity"
+                        break
                     }
-                    when {
-                        BoardMatching.boardsMatchRefined(expectedAfter, after.board) -> {
-                            movesMade++; AgentBus.log("Verified $move (move $movesMade, attempt $attempt)")
+                    // Divergence policy inversion (v0.9): mismatch is
+                    // information, not a stop. assessAfterPour decides
+                    // verified / refinement-accepted / retry-no-change /
+                    // stop-unreadable. Popup handled above; repeated
+                    // identical stuck state is the loop guard's job.
+                    val (decision, reason) = BoardMatching.assessAfterPour(
+                        board, expectedAfter, after.board, move,
+                        reading.obstacles.count { it.kind == ObjectKind.RACK },
+                        after.obstacles.count { it.kind == ObjectKind.RACK })
+                    when (decision) {
+                        BoardMatching.AfterPour.VERIFIED,
+                        BoardMatching.AfterPour.REFINEMENT -> {
+                            movesMade++
+                            AgentBus.log(
+                                if (decision == BoardMatching.AfterPour.VERIFIED)
+                                    "Verified $move (move $movesMade, attempt $attempt): $reason"
+                                else "Refinement accepted after $move " +
+                                    "(move $movesMade, attempt $attempt): $reason\n" +
+                                    "Expected:\n${Palette.describeBoard(expectedAfter)}\n" +
+                                    "Read (new truth):\n${Palette.describeBoard(after.board)}")
                             sendStateEvent(after)
                             if (after.board.isGoal()) {
-                                AgentBus.log("Level solved 🎉 ($movesMade moves)")
+                                AgentBus.log("Level solved \uD83C\uDF89 ($movesMade moves)")
                                 RelayClient.event("level_complete", "level solved in $movesMade moves")
                                 return
                             }
                             outcome = "verified"
                         }
-                        BoardMatching.boardsMatchRefined(board, after.board) ||
-                        BoardMatching.pourUnchanged(board, after.board, move) -> {
-                            // Exactly the pre-pour board: tap pair didn't
-                            // register (or frame stale). Retry, don't die.
-                            AgentBus.log("No change after $move (attempt $attempt/3) — " +
+                        BoardMatching.AfterPour.RETRY_NO_CHANGE -> {
+                            AgentBus.log("No change after $move (attempt $attempt/3): $reason — " +
                                 "tap may not have registered; retrying with longer waits")
                             if (attempt >= 3) {
                                 sendFrameForce("no-change-after-3-attempts")
-                                stop("pour had no effect after 3 attempts — tap timing/coords? Debug dump saved")
+                                stop("stuck: pour had no effect after 3 attempts (repeated identical state) — frame sent to relay")
                                 return
                             }
                             sleep(600)
                         }
-                        else -> {
-                            // Benign rename (v0.4): pour verified, only
-                            // color names flipped (light-blue<->teal).
-                            // Continue replanning instead of stopping.
-                            val rename = BoardMatching.renameMatch(expectedAfter, after.board)
-                            val renameNoChange = if (rename == null)
-                                BoardMatching.renameMatch(board, after.board) else null
-                            if (rename != null) {
-                                movesMade++
-                                AgentBus.log("Benign color rename after $move " +
-                                    "(${rename.entries.joinToString { "${Palette.name(it.key)}->${Palette.name(it.value)}" }})" +
-                                    " — pour verified, replanning")
-                                sendStateEvent(after)
-                                if (after.board.isGoal()) {
-                                    AgentBus.log("Level solved 🎉 ($movesMade moves)")
-                                    RelayClient.event("level_complete", "level solved in $movesMade moves")
-                                    return
-                                }
-                                outcome = "verified"
-                            } else if (renameNoChange != null) {
-                                AgentBus.log("No change after $move except color rename " +
-                                    "(attempt $attempt/3) — retrying with longer waits")
-                                if (attempt >= 3) {
-                                    sendFrameForce("no-change-after-3-attempts")
-                                    stop("pour had no effect after 3 attempts — tap timing/coords? Debug dump saved")
-                                    return
-                                }
-                                sleep(600)
-                            } else if (BoardMatching.phaseTransition(
-                                    expectedAfter, after.board,
-                                    reading.obstacles.count { it.kind == ObjectKind.RACK },
-                                    after.obstacles.count { it.kind == ObjectKind.RACK }
-                                ) != null) {
-                                // v0.5 phase transition: completing rack
-                                // targets removed racks and revealed extra
-                                // bottles (live: 8->12 bottles, racks 2->0).
-                                // Every expected bottle is present in the
-                                // read board; extras explain the rest.
-                                val phase = BoardMatching.phaseTransition(
-                                    expectedAfter, after.board,
-                                    reading.obstacles.count { it.kind == ObjectKind.RACK },
-                                    after.obstacles.count { it.kind == ObjectKind.RACK })!!
-                                movesMade++
-                                AgentBus.log("Board phase transition: bottles " +
-                                    "${expectedAfter.bottles.size}->${after.board.bottles.size}, racks " +
-                                    "${reading.obstacles.count { it.kind == ObjectKind.RACK }}->" +
-                                    "${after.obstacles.count { it.kind == ObjectKind.RACK }} " +
-                                    "(extras=${phase.extras} revealedLocked=${phase.revealedLocked}" +
-                                    (if (phase.rename.isNotEmpty()) " rename=${phase.rename}" else "") +
-                                    ") — replanning")
-                                sendStateEvent(after)
-                                if (after.board.isGoal()) {
-                                    AgentBus.log("Level solved 🎉 ($movesMade moves)")
-                                    RelayClient.event("level_complete", "level solved in $movesMade moves")
-                                    return
-                                }
-                                outcome = "verified"
-                            } else {
-                            val unlockLike = after.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } <
-                                reading.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } ||
-                                after.board.bottles.sumOf { b -> b.layers.count { it < 0 } } <
-                                board.bottles.sumOf { b -> b.layers.count { it < 0 } }
-                            if (unlockLike) {
-                                movesMade++
-                                AgentBus.log("Unlock/reveal detected after $move — replanning from fresh state")
-                                outcome = "unlock"
-                            } else {
-                                AgentBus.log("Divergence after $move.\nExpected:\n" +
-                                    "${Palette.describeBoard(expectedAfter)}\nRead:\n" +
-                                    Palette.describeBoard(after.board))
-                                sendStateEvent(after)
-                                sendFrameForce("divergence")
-                                stop("contents diverged from expectation — stopping instead of tapping blind")
-                                return
-                            }
-                            }
+                        BoardMatching.AfterPour.STOP_UNREADABLE -> {
+                            AgentBus.log("Unreadable board after $move: $reason\n" +
+                                "Read:\n${Palette.describeBoard(after.board)}")
+                            sendStateEvent(after)
+                            sendFrameForce("unreadable")
+                            stop("board unreadable after $move — stopping instead of tapping blind")
+                            return
                         }
                     }
                 }
@@ -585,7 +560,28 @@ class Executor(private val context: Context) {
 
     // ---------- capture / debug ----------
 
-    private fun captureAndRead(): BoardReading? {
+    /** Multi-frame consensus read (v0.9): 2 frames, third only if the
+     *  first two disagree (screen or canonical board). Per-layer
+     *  majority + confidence via BoardConsensus; single-frame outliers
+     *  don't stop execution. Used for the main-loop board and
+     *  post-pour verification; before-tap identity reads stay single
+     *  (contents-tolerant, replan on mismatch). */
+    private fun captureAndReadConsensus(): BoardReading? {
+        val first = captureAndReadSingle() ?: return null
+        sleep(350)
+        val second = captureAndReadSingle() ?: return first
+        fun key(r: BoardReading) = r.screen to r.board?.canonical()
+        if (key(first) == key(second)) return BoardConsensus.merge(listOf(first, second))
+        sleep(350)
+        val third = captureAndReadSingle()
+            ?: return BoardConsensus.merge(listOf(first, second))
+        val merged = BoardConsensus.merge(listOf(first, second, third))
+        AgentBus.log("Consensus read: frames disagreed, merged 3 " +
+            "(screen=${merged.screen} conf=${"%.2f".format(merged.confidence)})")
+        return merged
+    }
+
+    private fun captureAndReadSingle(): BoardReading? {
         // Accessibility screenshots are taken only while the game is
         // foreground (never other apps). After Start, give Sonam time to
         // switch to Magic Sort instead of dying on the agent's own UI.

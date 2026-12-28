@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.7)
+# Magic Sort Agent (v0.9)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -508,3 +508,81 @@ Retest: Sonam likely needs to dismiss the popup / restart the level
 himself (agent will not tap Play On). Install `magicsortagent07.apk`
 over v0.6 (grants persist, no capture consent), Start on a fresh
 board; HAL tails relay live.
+
+
+## Reading philosophy (v0.9): flexible vs stalling
+
+Sonam, Dec 28: "This reading part needs to be a lot more flexible
+vs stalling. We are at v9 now." Versions v0.1-v0.8 each stopped on a
+new reading surprise (rename flip, rack phase transition, tag
+misread, whole-group rule, tag-cream sample). The pattern: the game
+keeps teaching rules, and a stop-on-divergence executor turns every
+lesson into a dead run. v0.9 inverts the policy:
+
+- **A mismatch is information, not a stop condition.** If the pour
+  verified (source lost the group / destination gained it) OR the
+  latest board is structurally plausible, the latest read is
+  accepted as truth, the refinement is logged with expected-vs-read,
+  and the agent replans and continues. Unknown/refined/renamed
+  layers never stop execution.
+- **Multi-frame consensus**: main-loop and post-pour reads take 2
+  frames (3rd if they disagree), per-bottle/per-layer majority with
+  confidence. Single-frame outliers lose the vote. A popup needs a
+  majority — one corrupted frame can't stop the run; a real popup
+  persists across frames and stops before any tap.
+- **Confidence-aware planning**: layers consensus didn't agree on
+  (<=2/3) are handed to the planner as UNKNOWN — uncertainty to
+  reveal or re-read, not hard facts blocking legal moves.
+- **Self-healing re-read**: unknown screen / lost board / identity
+  mismatch settle and re-read (consensus) and replan. Never stop on
+  first mismatch.
+- **Stops are now only**: popup/no-moves screen (never tap Play
+  On/coins/ad), board unreadable after consensus re-reads
+  (impossible bottle count / implausible board), repeated identical
+  stuck state (state-loop guard, no-progress guard, pour no-effect
+  after 3 attempts, move cap), user STOP (local latch wins).
+- Guardrails unchanged: only inside `com.grandgames.magicsort`,
+  never coins/boosters/ad/racks/sacks, whole-group pour rule,
+  tag-only-accepts, relay whitelist.
+
+## v0.9: tolerant reading + tag-cream fix (Dec 28, 2026)
+
+v0.7 fresh-board run (relay 214-228): move 0->2 green succeeded,
+then divergence stop — tagged bottle[4] top layer expected brown,
+read green. Screenshot shows bottle[4] is brown/red/green/green with
+a BROWN rope/tag: the pre-pour top sample rgb(207,165,128) was cream
+tag pixels contaminating the top band, and the tag read slate
+(brown was excluded from tag voting as "rope/shadow" in v0.6).
+
+- **Layer sampling**: tagged bottles sample left-shifted columns
+  (bottle interior, clear of the tag/rope icon region at upper
+  right); cream-tag pixels masked out of every row sample.
+- **Brown tag**: brown votes allowed, with a dominance rule — brown
+  only wins when comparable to slate glass noise and >=3x any other
+  saturated color (fresh: brown 65.0 vs slate 65.7, others <=1.1;
+  shadow brown on red tag 35.0 vs red 18.3/slate 61.0 and on slate
+  tag 3.2 vs slate 115.9 correctly loses). Fresh fixture parses
+  exactly incl. tag=brown, targets blue/purple/green.
+- **Benign tag refinement**: single tagged-bottle top-layer
+  refinement with pour otherwise verified continues (now one case
+  of the general policy below).
+- **Consensus + policy inversion** as above
+  (`BoardConsensus.merge/planningBoard`,
+  `BoardMatching.assessAfterPour/plausible/pourVerified`).
+  Identity-check failure and unknown post-pour screen now replan
+  instead of stopping.
+
+Tests: fixture suite PASS (133 checks) incl. fresh exact parse,
+consensus outlier/modal-count/popup-majority, planning-board
+low-confidence UNKNOWN, and simulated relay divergence sequences
+v0.3 rename / v0.5 phase transition / v0.7 popup-corrupted read /
+v0.8 tag contamination / generic plausible divergence — all
+continue; no-change retries; implausible board stops. Solver suite
+ALL PASS.
+
+Retest: install `magicsortagent09.apk` over v0.7 (grants persist,
+accessibility-screenshot capture, no consent prompt), Start —
+resume the same board (green already poured into bottle[2]); HAL
+tails relay live. Expect: no divergence stops; refinements logged
+and replanned through. Honest limit: v0.9 untested on-device;
+consensus adds ~0.7-1.4s per main/post-pour read.

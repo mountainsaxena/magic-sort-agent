@@ -73,7 +73,13 @@ data class BoardReading(
     val obstacles: List<DetectedObject>,  // racks / ad bottle / other: never tap
     val note: String,
     /** Rack medallion colors (planner targets), empty if unreadable. */
-    val targetColors: List<Int> = emptyList()
+    val targetColors: List<Int> = emptyList(),
+    /** Per-bottle per-layer confidence 0..1 (v0.9 consensus agreement;
+     *  empty = single-frame read, treat as confident). Low-confidence
+     *  layers are handed to the planner as UNKNOWN, not hard facts. */
+    val layerConfidence: List<List<Double>> = emptyList(),
+    /** Overall read confidence 0..1 (mean layer agreement). */
+    val confidence: Double = 1.0
 )
 
 /** Named palette calibrated from the Level 174 fixture. Ids are stable so
@@ -121,6 +127,7 @@ object Palette {
     // points of BOTH palette entries, so the name flipped light-blue<->
     // teal between frames and the executor stopped on a benign rename.
     private val matchable = (0..11).filter { it != 9 } + 16
+    const val BROWN = 0
     const val RED = 3
     const val PURPLE = 5
     const val YELLOW = 1
@@ -553,6 +560,147 @@ object BoardMatching {
         return true
     }
 
+    /** Benign tagged-bottle top-layer refinement (v0.8): [read] equals
+     *  [expected] except ONE bottle — neither pour source nor
+     *  destination — differs only in its TOP layer, and that bottle is
+     *  rope/tagged (cream tag contaminating the top-band sample, live
+     *  fresh board: expected brown, read green, pour itself verified).
+     *  Returns "bottle[i] top expected->read" description or null on
+     *  any real change (two bottles, non-top layer, untagged bottle,
+     *  src/dst top, layer-count/tag change). Executor replans instead
+     *  of stopping; the fresh read becomes the new truth. */
+    fun benignTagRefinement(expected: Board, read: Board, move: Move): String? {
+        if (expected.bottles.size != read.bottles.size) return null
+        val used = BooleanArray(read.bottles.size)
+        // Returns refinement description ("" = none yet) or null = fail.
+        fun assign(i: Int, refined: String?): String? {
+            if (i == expected.bottles.size) return refined
+            val e = expected.bottles[i]
+            for (j in read.bottles.indices) {
+                if (used[j]) continue
+                val r = read.bottles[j]
+                if (bottleCompatible(e, r)) {
+                    used[j] = true
+                    val res = assign(i + 1, refined)
+                    if (res != null) return res
+                    used[j] = false
+                    continue
+                }
+                // Candidate refinement pair: strict shape checks.
+                if (refined != null) continue
+                if (i == move.from || i == move.to) continue
+                if (e.locked || r.locked || e.capacity != r.capacity) continue
+                if (e.onlyColor == null && r.onlyColor == null) continue
+                if (e.onlyColor != null && r.onlyColor != null &&
+                    e.onlyColor != r.onlyColor &&
+                    !Palette.idsClose(e.onlyColor, r.onlyColor)) continue
+                if (e.layers.size != r.layers.size || e.layers.isEmpty()) continue
+                val lowerOk = e.layers.dropLast(1).zip(r.layers.dropLast(1))
+                    .all { (x, y) -> x == y || x == UNKNOWN || y == UNKNOWN ||
+                        Palette.idsClose(x, y) }
+                if (!lowerOk) continue
+                val et = e.layers.last(); val rt = r.layers.last()
+                if (et == rt || et == UNKNOWN || rt == UNKNOWN) continue
+                used[j] = true
+                val res = assign(i + 1,
+                    "bottle[$i] top ${Palette.name(et)}->${Palette.name(rt)}")
+                if (res != null) return res
+                used[j] = false
+            }
+            return null
+        }
+        val res = assign(0, null) ?: return null
+        return res.ifEmpty { null }
+    }
+
+    /** Structural plausibility (v0.9): a read board that could be a
+     *  real game state. Bottle count in range, layers within capacity,
+     *  no color absurdly over-represented. Dead boards are plausible;
+     *  stuck handling is separate from divergence. */
+    fun plausible(board: Board): Boolean {
+        if (board.bottles.size !in 3..16) return false
+        if (board.bottles.any { it.layers.size > it.capacity || it.capacity !in 1..8 })
+            return false
+        val counts = HashMap<Int, Int>()
+        for (b in board.bottles) for (c in b.layers)
+            if (c != UNKNOWN) counts[c] = (counts[c] ?: 0) + 1
+        // One color fills at most ~2 bottles in observed levels (phase
+        // boards reveal extra bottles; hidden layers add more later).
+        if (counts.values.any { it > 12 }) return false
+        return true
+    }
+
+    /** Pour verified in [read]: expected post-pour source AND
+     *  destination bottles are both present (contents multiset,
+     *  refinement-tolerant), whatever else changed/misread. */
+    fun pourVerified(expectedAfter: Board, read: Board, move: Move): Boolean {
+        val used = BooleanArray(read.bottles.size)
+        for (idx in listOf(move.from, move.to)) {
+            val want = expectedAfter.bottles.getOrNull(idx) ?: return false
+            val j = read.bottles.indices.firstOrNull {
+                !used[it] && bottleCompatible(want, read.bottles[it]) } ?: return false
+            used[j] = true
+        }
+        return true
+    }
+
+    enum class AfterPour {
+        VERIFIED,           // exact/refined/rename/tag/phase: continue
+        REFINEMENT,         // divergence tolerated: accept read as truth
+        RETRY_NO_CHANGE,    // pour didn't take: retry tap pair
+        STOP_UNREADABLE     // implausible board: stop
+    }
+
+    /** Divergence policy inversion (v0.9, Sonam: "reading needs to be
+     *  a lot more flexible vs stalling"). A mismatch is information,
+     *  not a stop condition: if the pour verified OR the latest board
+     *  is plausible, accept the latest read as truth, log the
+     *  refinement, replan, continue. Unknown/refined/renamed layers
+     *  never stop. Stops live elsewhere: popup/no-moves screen,
+     *  unreadable board (impossible bottle count -> UNKNOWN_SCREEN /
+     *  implausible here), repeated identical stuck state, user STOP.
+     *  Returns decision to human-readable reason. */
+    fun assessAfterPour(
+        before: Board, expectedAfter: Board, read: Board, move: Move,
+        racksBefore: Int, racksAfter: Int
+    ): Pair<AfterPour, String> {
+        if (boardsMatchRefined(expectedAfter, read))
+            return AfterPour.VERIFIED to "verified"
+        if (boardsMatchRefined(before, read) || pourUnchanged(before, read, move))
+            return AfterPour.RETRY_NO_CHANGE to "no change after pour"
+        renameMatch(expectedAfter, read)?.let { rename ->
+            return AfterPour.VERIFIED to "benign color rename (" +
+                rename.entries.joinToString {
+                    "${Palette.name(it.key)}->${Palette.name(it.value)}" } + ")"
+        }
+        if (renameMatch(before, read) != null)
+            return AfterPour.RETRY_NO_CHANGE to "no change except color rename"
+        benignTagRefinement(expectedAfter, read, move)?.let {
+            return AfterPour.VERIFIED to "benign tagged-bottle top-layer refinement ($it)"
+        }
+        phaseTransition(expectedAfter, read, racksBefore, racksAfter)?.let { phase ->
+            return AfterPour.VERIFIED to "board phase transition " +
+                "(bottles ${expectedAfter.bottles.size}->${read.bottles.size}, " +
+                "racks $racksBefore->$racksAfter, extras=${phase.extras} " +
+                "revealedLocked=${phase.revealedLocked})"
+        }
+        // Unlock/reveal: covered or hidden count dropped.
+        val unlockLike = read.bottles.count { it.locked } <
+            before.bottles.count { it.locked } ||
+            read.bottles.sumOf { b -> b.layers.count { it == UNKNOWN } } <
+            before.bottles.sumOf { b -> b.layers.count { it == UNKNOWN } }
+        if (unlockLike)
+            return AfterPour.VERIFIED to "unlock/reveal detected"
+        if (pourVerified(expectedAfter, read, move))
+            return AfterPour.REFINEMENT to
+                "pour verified; other bottles refined/misread — accepting latest read as truth"
+        if (plausible(read))
+            return AfterPour.REFINEMENT to
+                "read diverged from expectation but board is plausible — " +
+                "accepting latest read as truth and replanning"
+        return AfterPour.STOP_UNREADABLE to "board implausible/unreadable"
+    }
+
     /** Greedy nearest-neighbor assignment prev->fresh by position, with a
      *  large penalty for content-incompatible pairs. Stable identity even
      *  when row-major indices shuffle between frames. */
@@ -615,6 +763,113 @@ object BoardMatching {
         }
         return rows.indices.sortedBy { anchors[it] }
             .flatMap { r -> rows[r].sortedBy { it.centerX } }
+    }
+}
+
+/** Multi-frame consensus (v0.9): merge 2-3 readings of (nominally) the
+ *  same board into one, per-bottle/per-layer majority with confidence.
+ *  Single-frame outliers (tag cream in a sample, animation transient,
+ *  rename flip) lose the vote instead of stopping execution. Screen
+ *  kind by majority — a popup needs a majority, so one corrupted
+ *  frame can't stop the run, and a real popup (persistent) wins 2-3
+ *  frames and stops before any tap. Bottle identity by row-major
+ *  index within the modal bottle count (layout is stable across a
+ *  settle window; count changes are phase transitions handled by
+ *  re-reading, not merging across counts). */
+object BoardConsensus {
+
+    fun merge(readings: List<BoardReading>): BoardReading {
+        require(readings.isNotEmpty()) { "consensus needs >=1 reading" }
+        if (readings.size == 1) return readings[0]
+        val screenVotes = readings.groupingBy { it.screen }.eachCount()
+        val screen = screenVotes.maxByOrNull { it.value }!!.key
+        if (screen != ScreenKind.BOARD) {
+            // Majority non-board screen (popup/home/unknown): return a
+            // representative reading of that kind.
+            return readings.first { it.screen == screen }
+        }
+        val boardReadings = readings.filter {
+            it.screen == ScreenKind.BOARD && it.board != null }
+        if (boardReadings.isEmpty()) return readings.first()
+        if (boardReadings.size == 1) return boardReadings[0]
+        // Modal bottle count; merge only readings with that count.
+        val modalCount = boardReadings.groupingBy { it.bottles.size }
+            .eachCount().maxByOrNull { it.value }!!.key
+        val group = boardReadings.filter { it.bottles.size == modalCount }
+        if (group.size == 1) return group[0]
+        val n = group.size
+        val bottles = ArrayList<DetectedObject>()
+        val layerConf = ArrayList<List<Double>>()
+        for (i in 0 until modalCount) {
+            val objs = group.map { it.bottles[i] }
+            val kind = objs.groupingBy { it.kind }.eachCount()
+                .maxByOrNull { it.value }!!.key
+            val locked = objs.count { it.bottle?.locked == true } * 2 > n
+            // Tag: majority non-null color if at least half saw a tag.
+            val tagVotes = objs.mapNotNull { it.bottle?.onlyColor }
+                .groupingBy { it }.eachCount()
+            val tag = tagVotes.maxByOrNull { it.value }
+                ?.takeIf { it.value * 2 >= n }?.key
+            val layerCount = objs.map { it.bottle?.layers?.size ?: 0 }
+                .groupingBy { it }.eachCount()
+                .maxByOrNull { it.value }!!.key
+            val layers = ArrayList<Int>()
+            val confs = ArrayList<Double>()
+            for (j in 0 until layerCount) {
+                val votes = objs.mapNotNull {
+                    it.bottle?.layers?.getOrNull(j) }
+                if (votes.isEmpty()) { layers.add(UNKNOWN); confs.add(0.0); continue }
+                val winner = votes.groupingBy { it }.eachCount()
+                    .maxByOrNull { it.value }!!
+                layers.add(winner.key)
+                confs.add(winner.value.toDouble() / n)
+            }
+            // Representative object (bbox/samples) = reading whose bottle
+            // best matches consensus; contents replaced by consensus.
+            val rep = objs.maxByOrNull { o ->
+                val b = o.bottle
+                if (b == null) -1 else b.layers.zip(layers).count { it.first == it.second } +
+                    if (b.onlyColor == tag) 2 else 0
+            } ?: objs[0]
+            bottles.add(rep.copy(
+                kind = kind,
+                bottle = Bottle(layers.toMutableList(),
+                    rep.bottle?.capacity ?: 4, onlyColor = tag, locked = locked),
+                note = (rep.note + " consensus$n").trim()))
+            layerConf.add(confs)
+        }
+        val targets = group.flatMap { it.targetColors }
+            .groupingBy { it }.eachCount()
+            .filter { it.value * 2 >= n }.keys.toList()
+        val obstacles = group.maxByOrNull { it.obstacles.size }!!.obstacles
+        val allConf = layerConf.flatten()
+        val confidence = if (allConf.isEmpty()) 1.0 else allConf.average()
+        val board = Board(bottles.map { it.bottle!! })
+        val note = "consensus of $n frames conf=${"%.2f".format(confidence)} " +
+            "bottles=$modalCount covered=${bottles.count { it.kind == ObjectKind.COVERED_BOTTLE }} " +
+            "empty=${bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE }} " +
+            "racks=${obstacles.count { it.kind == ObjectKind.RACK }} " +
+            "ad=${obstacles.count { it.kind == ObjectKind.AD_BOTTLE }}" +
+            if (targets.isNotEmpty())
+                " targets=${targets.joinToString(",") { Palette.name(it) }}" else ""
+        return BoardReading(ScreenKind.BOARD, board, bottles, obstacles,
+            note, targets, layerConf, confidence)
+    }
+
+    /** Confidence-aware planning board (v0.9): layers the consensus
+     *  didn't agree on (confidence <= 2/3) become UNKNOWN for the
+     *  planner — uncertainty to reveal/re-read, not hard facts that
+     *  block legal moves or force wrong pours. Identity/expected
+     *  boards keep the consensus colors. */
+    fun planningBoard(reading: BoardReading): Board {
+        val board = reading.board ?: return Board(emptyList())
+        if (reading.layerConfidence.isEmpty()) return board
+        return Board(board.bottles.mapIndexed { i, b ->
+            val confs = reading.layerConfidence.getOrNull(i) ?: return@mapIndexed b
+            b.copy(layers = b.layers.mapIndexed { j, c ->
+                if ((confs.getOrNull(j) ?: 1.0) <= 0.67) UNKNOWN else c
+            })
+        })
     }
 }
 
@@ -1010,9 +1265,14 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 val sat = saturation(r, g, b)
                 if (maxOf(r, g, b) <= 70 || sat <= 0.30f) return
                 val m = Palette.match(r, g, b, 70.0)
-                // Exclude brown (rope/shadow), blue + light-blue (neck
-                // glass), gold (tag trim) artifacts.
-                if (m.id >= 100 || m.id == 0 || m.id == 4 || m.id == 8 || m.id == 12) return
+                // Exclude blue + light-blue (neck glass), gold (tag
+                // trim) artifacts. Brown is ALLOWED (v0.8): brown
+                // rope/tag is a real tag color (live fresh board
+                // bottle[4]); v0.6 excluded it as rope/shadow, so the
+                // brown tag read slate from neck-glass votes. Saturation
+                // weighting keeps shadow pixels from outvoting a vivid
+                // icon/rope of another color.
+                if (m.id >= 100 || m.id == 4 || m.id == 8 || m.id == 12) return
                 if (m.score > 70.0) return
                 val w = weight * sat * (1.0 - m.score / 140.0)
                 votes[m.id] = (votes[m.id] ?: 0.0) + w
@@ -1050,7 +1310,25 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             val total = votes.values.sum()
             tagVotes = ranked.joinToString(",") {
                 "${Palette.name(it.key)}=${"%.1f".format(it.value)}" }
-            val saturated = ranked.filter { it.key != 16 } // not slate
+            // Brown dominance rule (v0.9): allowing brown votes (real
+            // brown rope/tag, fresh board brown=65.0 vs slate glass
+            // noise 65.7, other saturated <=1.1) also let shadow brown
+            // win red/slate tags (stuck board: red tag brown=35.0 vs
+            // red=18.3/slate=61.0; slate tag brown=3.2 vs slate=115.9).
+            // Brown only counts as a tag candidate when it dominates:
+            // comparable to slate noise AND >=3x any other saturated
+            // color. Otherwise it's shadow and excluded from winning.
+            val slateVotes = votes[16] ?: 0.0
+            val brownVotes = votes[Palette.BROWN] ?: 0.0
+            val bestOtherSaturated = ranked
+                .filter { it.key != 16 && it.key != Palette.BROWN }
+                .maxOfOrNull { it.value } ?: 0.0
+            val brownDominant = brownVotes >= 20.0 &&
+                brownVotes >= 0.75 * slateVotes &&
+                brownVotes >= 3.0 * bestOtherSaturated
+            val saturated = ranked.filter {
+                it.key != 16 && (it.key != Palette.BROWN || brownDominant)
+            }
             val winner = when {
                 saturated.isNotEmpty() && saturated[0].value >= 2.0 -> saturated[0]
                 ranked.isNotEmpty() && ranked[0].value >= 2.0 -> ranked[0]
@@ -1071,7 +1349,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                     " votes=[$tagVotes]" else "empty",
                 tagConfidence = tagConfidence, tagVotes = tagVotes)
         }
-        val samples = sampleLayers(c, px, bg)
+        val samples = sampleLayers(c, px, bg, tagged)
         // Layers list is mutable and filled by resolveColors after adaptive
         // clustering across the whole frame.
         val layers = samples.map { UNKNOWN }.toMutableList()
@@ -1086,10 +1364,24 @@ class BoardReader(private val cal: Calibration = Calibration()) {
 
     /** Sample layer colors bottom-to-top. Multiple columns avoiding the
      *  glossy highlight stripe (right side) and glass edges; per-row median,
-     *  then band-middle median (avoids layer boundaries/gradients). */
-    private fun sampleLayers(c: Comp, px: (Int, Int) -> Int, bg: IntArray): List<LayerSample> {
+     *  then band-middle median (avoids layer boundaries/gradients).
+     *
+     *  v0.8 tagged bottles: the cream tag hangs at the upper-right of
+     *  the neck and widens the component bbox, so the standard columns
+     *  (up to 0.58 of bbox) sampled cream tag pixels in the top band —
+     *  live fresh board bottle[4] top layer read rgb(207,165,128)
+     *  "brown" (tag cream) instead of green, and the executor stopped
+     *  on divergence after a successful pour. Fixes: sample columns
+     *  shift left (bottle interior, clear of tag/rope icon region) for
+     *  tagged bottles, and cream-tag pixels are masked out of every
+     *  row sample (no liquid color is cream: yellow b~12, pink g~112). */
+    private fun sampleLayers(c: Comp, px: (Int, Int) -> Int, bg: IntArray,
+                             tagged: Boolean = false): List<LayerSample> {
         val cw = c.right - c.left; val ch = c.bottom - c.top
-        val colFracs = listOf(0.28f, 0.34f, 0.40f, 0.46f, 0.52f, 0.58f)
+        val baseCols = if (tagged)
+            listOf(0.16f, 0.21f, 0.26f, 0.31f, 0.36f, 0.41f)
+        else listOf(0.28f, 0.34f, 0.40f, 0.46f, 0.52f, 0.58f)
+        val colFracs = baseCols
             .map { (it + cal.sampleShiftFrac).coerceIn(0.12f, 0.88f) }
         val xs = colFracs.map { c.left + (cw * it).toInt() }
         data class RowInfo(val y: Int, val r: Int, val g: Int, val b: Int, val kind: Int) // 0 none 1 liquid 2 gray
@@ -1099,8 +1391,14 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             val rs = ArrayList<Int>(); val gs = ArrayList<Int>(); val bs = ArrayList<Int>()
             for (x in xs) {
                 val col = px(x, y)
-                rs.add((col shr 16) and 0xFF); gs.add((col shr 8) and 0xFF); bs.add(col and 0xFF)
+                val pr = (col shr 16) and 0xFF
+                val pg = (col shr 8) and 0xFF
+                val pb = col and 0xFF
+                // Mask cream tag pixels (tag card + medallion discs).
+                if (pr > 195 && pg > 170 && pb > 130) continue
+                rs.add(pr); gs.add(pg); bs.add(pb)
             }
+            if (rs.size < 2) { y += 3; continue }
             rs.sort(); gs.sort(); bs.sort()
             val r = rs[rs.size / 2]; val g = gs[gs.size / 2]; val b = bs[bs.size / 2]
             val sat = saturation(r, g, b); val v = maxOf(r, g, b)

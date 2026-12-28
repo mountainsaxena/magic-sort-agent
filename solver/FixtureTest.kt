@@ -1,5 +1,6 @@
 package magicsort.solver
 
+import com.sonam.magicsortagent.BoardConsensus
 import com.sonam.magicsortagent.BoardMatching
 import com.sonam.magicsortagent.ColorRegistry
 import com.sonam.magicsortagent.isMostlyBlack
@@ -543,6 +544,274 @@ fun main(args: Array<String>) {
             Bottle(listOf(3,3), onlyColor = 3), Bottle(listOf(7,7))))
         check("successful pour not unchanged",
             !BoardMatching.pourUnchanged(before, poured, magicsort.solver.Move(0,1,1,0)))
+    }
+
+    // ---- v0.8: fresh board after green pour (v0.7 stopped here) ----
+    // Tagged bottle[4] top layer read rgb(207,165,128) "brown" from
+    // cream tag pixels (actual top green), tag read slate (actual
+    // brown rope/tag). Screenshot is post-move: green in bottle[2].
+    ColorRegistry.reset()
+    val r6 = readFixture("board-level174-fresh.png")
+    println("note: ${r6.note}")
+    r6.bottles.forEachIndexed { i, b ->
+        println("fresh bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} locked=${b.bottle?.locked} " +
+            "tagConf=${"%.2f".format(b.tagConfidence)} votes=[${b.tagVotes}] " +
+            "samples=${b.samples.map { it.describe() }}")
+    }
+    r6.obstacles.forEach { o ->
+        println("fresh obstacle ${o.kind} targets=${o.targetColors.map { Palette.name(it) }} ${o.note}")
+    }
+    check("fresh bottles=8 covered=2 empty=1 racks=2 ad=1",
+        r6.screen == ScreenKind.BOARD && r6.bottles.size == 8 &&
+            r6.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 2 &&
+            r6.bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE } == 1 &&
+            r6.obstacles.count { it.kind == ObjectKind.RACK } == 2 &&
+            r6.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+            r6.obstacles.none { it.tappable },
+        r6.note)
+    // ids: brown0 red3 blue4 purple5 green7 orange2; bottom->top
+    val expected6 = listOf(
+        listOf(2, 5, 4),                   // orange purple blue
+        listOf(4, 4, 4, 3),                // blue blue blue red
+        listOf(7),                         // green (poured 0->2)
+        null,                              // covered sack
+        listOf(0, 3, 7, 7),                // brown red green green, brown-tagged
+        listOf(3, 7, 3, 5),                // red green red purple
+        emptyList(),
+        null                               // covered sack
+    )
+    expected6.forEachIndexed { i, exp ->
+        if (exp != null) {
+            val got = r6.bottles.getOrNull(i)?.bottle?.layers
+            check("fresh bottle[$i] layers", got == exp,
+                "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+        }
+    }
+    check("fresh tagged top is green not tag-cream brown",
+        r6.bottles.getOrNull(4)?.bottle?.layers?.lastOrNull() == Palette.GREEN,
+        "layers=${r6.bottles.getOrNull(4)?.bottle?.layers?.map { Palette.name(it) }} " +
+            "samples=${r6.bottles.getOrNull(4)?.samples?.map { it.describe() }}")
+    check("fresh tag=brown, no false tags",
+        r6.bottles.getOrNull(4)?.bottle?.onlyColor == Palette.BROWN &&
+            r6.bottles.filterIndexed { i, _ -> i != 4 }
+                .all { it.bottle?.onlyColor == null },
+        "onlyColors=${r6.bottles.map { it.bottle?.onlyColor }} " +
+            "conf4=${r6.bottles.getOrNull(4)?.tagConfidence} votes4=[${r6.bottles.getOrNull(4)?.tagVotes}]")
+    check("fresh rack targets blue/purple/green",
+        r6.targetColors.toSet() == setOf(4, Palette.PURPLE, Palette.GREEN),
+        "targets=${r6.targetColors.map { Palette.name(it) }}")
+    run {
+        val pp = Solver.planProgress(r6.board!!, r6.targetColors.toSet())
+        check("fresh parsed board planner moves (resume same board)", pp != null,
+            "move=${pp?.move} color=${pp?.move?.color?.let { Palette.name(it) }}")
+        ColorRegistry.reset()
+    }
+
+    // Benign tagged top-layer refinement divergence tolerance.
+    run {
+        // Live v0.7 case: expected bottle[4] top brown, read green;
+        // pour 0->2 green verified in both.
+        val expected = Board(listOf(
+            Bottle(listOf(2, 5, 4)), Bottle(listOf(4, 4, 4, 3)),
+            Bottle(listOf(7)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN), locked = true),
+            Bottle(listOf(0, 3, 7, 0), onlyColor = 16),
+            Bottle(listOf(3, 7, 3, 5)), Bottle(emptyList()),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN), locked = true)))
+        val read = Board(listOf(
+            Bottle(listOf(2, 5, 4)), Bottle(listOf(4, 4, 4, 3)),
+            Bottle(listOf(7)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN), locked = true),
+            Bottle(listOf(0, 3, 7, 7), onlyColor = 16),
+            Bottle(listOf(3, 7, 3, 5)), Bottle(emptyList()),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN), locked = true)))
+        val refine = BoardMatching.benignTagRefinement(
+            expected, read, magicsort.solver.Move(0, 2, 1, 7))
+        check("benign tag top refinement accepted (brown->green)",
+            refine != null && refine.contains("brown->green"), "refine=$refine")
+        // Two bottles differing = real change.
+        val twoDiff = Board(read.bottles.mapIndexed { i, b ->
+            if (i == 5) Bottle(listOf(3, 7, 3, 4)) else b })
+        check("benign refinement two-bottle change rejected",
+            BoardMatching.benignTagRefinement(
+                expected, twoDiff, magicsort.solver.Move(0, 2, 1, 7)) == null)
+        // Non-top layer differing in tagged bottle = real change.
+        val lowerDiff = Board(read.bottles.mapIndexed { i, b ->
+            if (i == 4) Bottle(listOf(0, 4, 7, 7), onlyColor = 16) else b })
+        check("benign refinement lower-layer change rejected",
+            BoardMatching.benignTagRefinement(
+                expected, lowerDiff, magicsort.solver.Move(0, 2, 1, 7)) == null)
+        // Untagged bottle top differing = real change.
+        val untagged = Board(expected.bottles.mapIndexed { i, b ->
+            if (i == 4) Bottle(b.layers) else b })
+        check("benign refinement untagged top change rejected",
+            BoardMatching.benignTagRefinement(
+                untagged, Board(read.bottles.mapIndexed { i, b ->
+                    if (i == 4) Bottle(b.layers) else b }),
+                magicsort.solver.Move(0, 2, 1, 7)) == null)
+        // Destination top differing = pour not verified, rejected.
+        val dstDiff = Board(read.bottles.mapIndexed { i, b ->
+            if (i == 2) Bottle(listOf(4)) else b })
+        check("benign refinement dst-top change rejected",
+            BoardMatching.benignTagRefinement(
+                expected, dstDiff, magicsort.solver.Move(0, 2, 1, 7)) == null)
+    }
+
+    // ---- v0.9: multi-frame consensus + divergence policy inversion ----
+    // Simulate relay divergence sequences v0.3-v0.8: executor must
+    // CONTINUE through rename, phase transition, tag contamination,
+    // popup-corrupted read, generic plausible divergence; stop only
+    // on popup screen / implausible board / no-change retries.
+    run {
+        fun readingOf(board: Board, screen: ScreenKind = ScreenKind.BOARD) =
+            com.sonam.magicsortagent.BoardReading(screen,
+                if (screen == ScreenKind.BOARD) board else null,
+                board.bottles.mapIndexed { i, b ->
+                    DetectedObject(
+                        if (b.locked) ObjectKind.COVERED_BOTTLE
+                        else if (b.isEmpty) ObjectKind.EMPTY_BOTTLE
+                        else ObjectKind.LIQUID_BOTTLE,
+                        i * 120, 0, i * 120 + 100, 340, bottle = b)
+                }, emptyList(), "sim")
+        // Consensus: one outlier frame (tag-cream brown top) loses vote.
+        val truth = Board(listOf(
+            Bottle(listOf(2, 5, 4)), Bottle(listOf(0, 3, 7, 7), onlyColor = 0),
+            Bottle(listOf(7)), Bottle(emptyList())))
+        val outlier = Board(listOf(
+            Bottle(listOf(2, 5, 4)), Bottle(listOf(0, 3, 7, 0), onlyColor = 16),
+            Bottle(listOf(7)), Bottle(emptyList())))
+        val merged = BoardConsensus.merge(
+            listOf(readingOf(truth), readingOf(outlier), readingOf(truth)))
+        check("consensus outlier loses (top green, tag brown)",
+            merged.board?.bottles?.get(1)?.layers == listOf(0, 3, 7, 7) &&
+                merged.board?.bottles?.get(1)?.onlyColor == 0,
+            "merged=${merged.board?.bottles?.map { it.layers to it.onlyColor }} conf=${merged.confidence}")
+        check("consensus layer confidence recorded",
+            merged.layerConfidence.getOrNull(1)?.getOrNull(3) == 2.0 / 3.0,
+            "layerConf=${merged.layerConfidence}")
+        // Low-confidence layer plans as UNKNOWN.
+        val planBoard = BoardConsensus.planningBoard(merged)
+        check("planning board low-conf layer is UNKNOWN",
+            planBoard.bottles[1].layers[3] == UNKNOWN &&
+                planBoard.bottles[1].layers[2] == 7,
+            "plan=${planBoard.bottles.map { it.layers }}")
+        // Popup needs majority: 1 popup + 2 board -> board; 2 popup -> popup.
+        val popup = readingOf(truth, ScreenKind.POPUP_NO_MOVES)
+        check("consensus single popup frame outvoted",
+            BoardConsensus.merge(listOf(popup, readingOf(truth), readingOf(truth)))
+                .screen == ScreenKind.BOARD)
+        check("consensus popup majority stops",
+            BoardConsensus.merge(listOf(popup, popup, readingOf(truth)))
+                .screen == ScreenKind.POPUP_NO_MOVES)
+        // Bottle-count outlier (animation transient) excluded by modal count.
+        val transient = Board(truth.bottles + Bottle(listOf(1)))
+        check("consensus modal bottle count",
+            BoardConsensus.merge(listOf(readingOf(truth), readingOf(transient),
+                readingOf(truth))).bottles.size == 4)
+
+        fun assess(before: Board, move: magicsort.solver.Move, read: Board,
+                   racksBefore: Int = 0, racksAfter: Int = 0) =
+            BoardMatching.assessAfterPour(
+                before, Solver.apply(before, move), read, move, racksBefore, racksAfter)
+        // v0.3 rename light-blue->teal: continue verified.
+        run {
+            val before = Board(listOf(
+                Bottle(listOf(2, 7, 4, 4, 8).take(4)), Bottle(listOf(8)),
+                Bottle(listOf(UNKNOWN, 8, UNKNOWN, 8)), Bottle(emptyList())))
+            val mv = magicsort.solver.Move(0, 3, 2, 4)
+            val read = Board(listOf(
+                Bottle(listOf(2, 7)), Bottle(listOf(8)),
+                Bottle(listOf(UNKNOWN, 9, UNKNOWN, 9)), Bottle(listOf(4, 4))))
+            val (d, why) = assess(before, mv, read)
+            check("policy v0.3 rename continues", d == BoardMatching.AfterPour.VERIFIED, "$d $why")
+        }
+        // v0.5 phase transition 8->12 racks 2->0: continue verified.
+        run {
+            val before = Board(listOf(
+                Bottle(listOf(2, 7, 4, 4)), Bottle(listOf(4, 4, 5)),
+                Bottle(listOf(6, 6, 6, 6)), Bottle(listOf(1))))
+            val mv = magicsort.solver.Move(0, 1, 2, 4)
+            val read = Board(listOf(
+                Bottle(listOf(2, 7)), Bottle(listOf(4, 4, 5, 4)),
+                Bottle(listOf(6, 6, 6, 6)), Bottle(listOf(1)),
+                Bottle(listOf(UNKNOWN, 3, UNKNOWN, 2)),
+                Bottle(listOf(16, 8, 0, 2), onlyColor = 16)))
+            // expectedAfter dst has 5 layers in model apply (amount 2
+            // onto 3) — use amount 1 variant instead for realism.
+            val mv1 = magicsort.solver.Move(0, 1, 1, 4)
+            val read1 = Board(read.bottles.mapIndexed { i, b ->
+                if (i == 0) Bottle(listOf(2, 7, 4))
+                else if (i == 1) Bottle(listOf(4, 4, 5, 4)) else b })
+            val (d, why) = assess(before, mv1, read1, racksBefore = 2, racksAfter = 0)
+            check("policy v0.5 phase transition continues",
+                d == BoardMatching.AfterPour.VERIFIED, "$d $why")
+        }
+        // v0.7 popup-corrupted read (tags lost, phantom ? layers):
+        // pour src/dst present -> refinement continue. (Real popup
+        // screen itself stops in executor before assess.)
+        run {
+            val before = Board(listOf(
+                Bottle(listOf(UNKNOWN, 3, 0, 0)), Bottle(listOf(UNKNOWN, 16, 0)),
+                Bottle(listOf(3, 3), onlyColor = 3), Bottle(listOf(7, 7))))
+            val mv = magicsort.solver.Move(0, 1, 1, 0)
+            val corrupted = Board(listOf(
+                Bottle(listOf(UNKNOWN, 3, 0)), Bottle(listOf(UNKNOWN, 16, 0, 0)),
+                Bottle(listOf(3, 3)), Bottle(listOf(7, 7, UNKNOWN, UNKNOWN))))
+            val (d, why) = assess(before, mv, corrupted)
+            check("policy v0.7 popup-corrupted read continues",
+                d == BoardMatching.AfterPour.REFINEMENT ||
+                    d == BoardMatching.AfterPour.VERIFIED, "$d $why")
+        }
+        // v0.8 tag contamination top brown->green: continue verified.
+        run {
+            val before = Board(listOf(
+                Bottle(listOf(2, 5, 4, 7)), Bottle(listOf(4, 4, 4, 3)),
+                Bottle(emptyList()), Bottle(listOf(0, 3, 7, 0), onlyColor = 16),
+                Bottle(listOf(3, 7, 3, 5)), Bottle(emptyList())))
+            val mv = magicsort.solver.Move(0, 2, 1, 7)
+            val read = Board(listOf(
+                Bottle(listOf(2, 5, 4)), Bottle(listOf(4, 4, 4, 3)),
+                Bottle(listOf(7)), Bottle(listOf(0, 3, 7, 7), onlyColor = 16),
+                Bottle(listOf(3, 7, 3, 5)), Bottle(emptyList())))
+            val (d, why) = assess(before, mv, read)
+            check("policy v0.8 tag contamination continues",
+                d == BoardMatching.AfterPour.VERIFIED, "$d $why")
+        }
+        // Generic plausible divergence (two bottles refined): continue.
+        run {
+            val before = Board(listOf(
+                Bottle(listOf(2, 5, 4, 7)), Bottle(listOf(4, 4, 4, 3)),
+                Bottle(emptyList()), Bottle(listOf(0, 3, 7, 7), onlyColor = 0)))
+            val mv = magicsort.solver.Move(0, 2, 1, 7)
+            val read = Board(listOf(
+                Bottle(listOf(2, 5, 4)), Bottle(listOf(4, 4, 4, 2)),
+                Bottle(listOf(7)), Bottle(listOf(0, 3, 7, 3), onlyColor = 0)))
+            val (d, why) = assess(before, mv, read)
+            check("policy plausible divergence accepted as truth",
+                d == BoardMatching.AfterPour.REFINEMENT, "$d $why")
+        }
+        // No-change: retry, not stop (executor stops after 3 attempts).
+        run {
+            val before = Board(listOf(
+                Bottle(listOf(2, 5, 4, 7)), Bottle(emptyList()),
+                Bottle(listOf(3, 7, 3, 5))))
+            val mv = magicsort.solver.Move(0, 1, 1, 7)
+            val (d, why) = assess(before, mv, before)
+            check("policy no-change retries",
+                d == BoardMatching.AfterPour.RETRY_NO_CHANGE, "$d $why")
+        }
+        // Implausible board: stop unreadable.
+        run {
+            val before = Board(listOf(
+                Bottle(listOf(2, 5, 4, 7)), Bottle(emptyList()),
+                Bottle(listOf(3, 7, 3, 5))))
+            val mv = magicsort.solver.Move(0, 1, 1, 7)
+            val implausible = Board(listOf(Bottle(listOf(1)), Bottle(listOf(1))))
+            val (d, why) = assess(before, mv, implausible)
+            check("policy implausible board stops",
+                d == BoardMatching.AfterPour.STOP_UNREADABLE, "$d $why")
+        }
     }
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
