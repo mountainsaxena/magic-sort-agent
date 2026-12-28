@@ -552,6 +552,28 @@ object Solver {
         }
         else if (dstBefore.layers.any { it == UNKNOWN } && !reveals)
             adj -= 180.0 // pours onto buried unknowns, burying deeper
+        // v0.23 expected reveal value: probability the revealed
+        // color (color-count pool) matches a usable top / anchor
+        // with free space, vs strands as a distinct top. Analytic
+        // one-step Monte Carlo over the hidden pool.
+        if (reveals) {
+            val acct = colorAccounting(before)
+            var matchP = 0.0
+            for ((c, p) in acct.distribution) {
+                if (c == NEW_COLOR) continue
+                val usable = after.bottles.indices.any { i ->
+                    i != move.from && !after.bottles[i].locked &&
+                        !after.bottles[i].isComplete &&
+                        after.bottles[i].free > 0 &&
+                        (after.bottles[i].top == c ||
+                            after.bottles[i].isEmpty) &&
+                        (after.bottles[i].onlyColor == null ||
+                            after.bottles[i].onlyColor == c)
+                }
+                if (usable) matchP += p
+            }
+            adj += (matchP - 0.45) * 700.0
+        }
         if (emptiesBefore == 0) {
             if (reveals) adj += 280.0 + 160.0 * hiddenEntropy(before)
             if (frees) adj += 320.0
@@ -661,8 +683,13 @@ object Solver {
         // replans after every pour, so horizon beyond ~6 mostly
         // re-derives the same first move. Time cap is checked inside
         // expansion too, not just between depths.
-        val effDepth = minOf(maxDepth, 8)
-        val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 100) else minOf(beamWidth, 140)
+        // v0.23: plan time was 1-24ms live (verify dominates at
+        // 2-3.3s/move) — spend it. Deeper horizon when racks/key
+        // transitions are in play, wider beam on small boards.
+        val effDepth = minOf(maxDepth,
+            if (racks > 0 || board.bottles.any { it.hasKey }) 12 else 10)
+        val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 140)
+            else minOf(beamWidth, 220)
         // Suspect-source exclusion (v0.20): a source whose pour
         // had no effect twice (wood remnant/unreadable) is
         // excluded for one cycle — hard exclusion, unlike
@@ -705,16 +732,33 @@ object Solver {
         //  - spending the LAST empty requires >=2 legal moves left;
         //  - exact 3-ply mobility: all lines dead within 3 plies
         //    loses to any alternative surviving 3 plies.
-        fun exempt(m: Move): Boolean {
-            if (completes(board, m)) return true
+        // v0.23 post-mortem (relay 4584-4722, v0.22 death): unlock
+        // transitions were EXEMPT from mobility, but they are the
+        // most dangerous moves on the board — pouring the key
+        // layer triggered the rack reveal (7->9 bottles) onto a
+        // NO-EMPTY board because green->empty (key expose) had
+        // consumed the last empty, exempt. Reveal lands full
+        // bottles; without an empty or a pending completion to
+        // free space, the board death-spirals (game_no_moves
+        // 4720). Exemption now requires the transition to leave
+        // an empty bottle (or free the source).
+        fun poursKey(m: Move): Boolean {
             val src = board.bottles[m.from]
-            if (src.hasKey && src.keyLayer >= src.layers.size - m.amount)
-                return true // pours the key layer: cabinet unlock
+            return src.hasKey && src.keyLayer >= src.layers.size - m.amount
+        }
+        fun exposesKey(m: Move): Boolean {
+            val src = board.bottles[m.from]
             val afterSrc = apply(board, m).bottles[m.from]
-            if (afterSrc.hasKey &&
+            return afterSrc.hasKey &&
                 afterSrc.keyLayer == afterSrc.layers.size - 1 &&
-                src.keyLayer < src.layers.size - 1) return true // exposes key
-            return false
+                src.keyLayer < src.layers.size - 1
+        }
+        fun triggersTransition(m: Move): Boolean =
+            completes(board, m) || poursKey(m) || exposesKey(m)
+        fun exempt(m: Move): Boolean {
+            if (!triggersTransition(m)) return false
+            val after = apply(board, m)
+            return after.bottles.any { it.isEmpty && !it.locked }
         }
         fun legalAfter(b: Board, m: Move): List<Move> =
             legalMoves(apply(b, m), allowSwap).filter {
@@ -735,6 +779,13 @@ object Solver {
             val spendsLastEmpty = board.bottles[m.to].isEmpty &&
                 after.bottles.none { it.isEmpty && !it.locked }
             if (spendsLastEmpty && legal.size < 2) return false
+            // v0.23: a transition (key expose/pour, completion)
+            // landing on a no-empty board with racks remaining is
+            // unsafe unless mobility is rich (>=3 known moves):
+            // the reveal adds full bottles, not space.
+            if (racks > 0 && triggersTransition(m) &&
+                after.bottles.none { it.isEmpty && !it.locked } &&
+                legal.size < 3) return false
             // Reveal-pending exemption: a pour exposing a "?" top
             // changes the real board on re-read; exact-ply model
             // death (unknown tops unpourable in-model) must not
@@ -922,9 +973,20 @@ object Solver {
             for (st in sorted) {
                 if (keptFirsts.add(st.first)) kept.add(st)
             }
+            // v0.23 diversity: cap states per first move so one
+            // greedy line cannot crowd out structurally different
+            // lines (key-first vs complete-first) before the
+            // horizon where they pay off.
+            val perFirstCap = maxOf(12, effBeam / maxOf(1, viable.size))
+            val perFirst = HashMap<Move, Int>()
+            for (st in kept) perFirst[st.first] = 1
             for (st in sorted) {
                 if (kept.size >= effBeam) break
-                if (st !in kept) kept.add(st)
+                if (st in kept) continue
+                val n = perFirst[st.first] ?: 0
+                if (n >= perFirstCap) continue
+                perFirst[st.first] = n + 1
+                kept.add(st)
             }
             frontier = kept
             depth++
@@ -993,11 +1055,30 @@ object Solver {
             // (racksPenalty 4000 + mobility), preserving v0.21.
             val swapPenalty = if (!isEmptySwap(m)) 0.0
                 else if (allDie || surviving == null) 3000.0 else 1500.0
+            // v0.23 key-first sequencing (relay 4584-4722): with
+            // racks remaining and a key still buried, completions
+            // are post-reveal escape hatches — spending pink+purple
+            // completions BEFORE the key reveal left nothing to
+            // free space when the rack landed. Dig the key first
+            // while completions remain; defer completions until
+            // after the reveal (unless they free/leave an empty).
+            val keyPending = board.bottles.any { it.hasKey && !it.isComplete }
+            val keySeqBonus = if (racks > 0 && keyPending) {
+                (if (exposesKey(m) || poursKey(m)) 1800.0 else 0.0) -
+                (if (completes(board, m) &&
+                    afterM.bottles.none { it.isEmpty && !it.locked })
+                    900.0 else 0.0)
+            } else 0.0
+            // v0.23 transition-into-no-empty penalty (see exempt):
+            val transitionPenalty = if (racks > 0 &&
+                triggersTransition(m) &&
+                afterM.bottles.none { it.isEmpty && !it.locked } &&
+                legalCnt < 3) 2500.0 else 0.0
             val score = (surviving ?:
                 if (completes(board, m)) peak else (peak - 1500.0)) +
                 (if (allDie) transitionAdjustment(board, m, apply(board, m)) * 2.0
                 else 0.0) - mobilityPenalty - sealPenalty - racksPenalty -
-                swapPenalty
+                swapPenalty + keySeqBonus - transitionPenalty
             ScoredMove(m, score,
                 moveReasons(board, m, apply(board, m), targetColors) +
                     (if (surviving == null && !completes(board, m))

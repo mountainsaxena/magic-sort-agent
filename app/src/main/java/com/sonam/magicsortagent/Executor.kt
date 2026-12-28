@@ -838,6 +838,9 @@ class Executor(private val context: Context) {
         if (excluded.isNotEmpty())
             AgentBus.log("Planning excluding suspect source(s) $excluded")
         val pp = Solver.planProgress(board, effectiveTargets(reading), history,
+            // v0.23: plan was 1-24ms live vs 2-3.3s verify; give
+            // the deeper/diverse beam a real budget.
+            maxDepth = 12, beamWidth = 300, maxMillis = 600,
             forbidden = recentCycleMoves(), excludedSources = excluded,
             racks = reading.obstacles.count { it.kind == ObjectKind.RACK },
             // v0.22: last executed move — planner must not reverse

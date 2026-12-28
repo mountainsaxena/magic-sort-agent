@@ -1208,3 +1208,76 @@ Retest: install over v0.21, Start (restart level only if
 board is dead). Expect no repeated empty shuffles; a swap
 may happen once before a rack reveal, then real progress.
 Untested on-device.
+
+### v0.23: post-mortem + research + transition sequencing
+
+Sonam Dec 28, 2026: v0.22 also failed, life timer 20-30 min;
+use the time to research and improve overall gameplay.
+
+**Post-mortem (relay retained window 4527-4726 + version
+history 174-180).** Failure classes: no-moves deaths (4304,
+4442, 4720 — all reveal landing on no-empty boards), loops
+(4491-4503 swap ping-pong, 4527/4573 same-state x4), sealing
+(4681 green seals "?" — forced, only legal move), reveal
+gambles priced since v0.18, reading (18 incomplete reads in
+window, 1 pour-physics reject; phantom key on completed
+purple bottle 4616), speed (13 moves avg 2.98s, plan only
+1-24ms, verify 1.7-3.4s dominates). "All lines die" warned
+11x in window: with rack contents outside the model the
+exact solver returns NoSolution in 1-11ms and every line is
+model-dead, so ranking degenerates to greedy peak score.
+Top systemic weaknesses: (1) unlock transitions exempt from
+mobility — the reveal itself is the danger; (2) completions
+spent before reveals, leaving no post-reveal escape;
+(3) beam crowding by one greedy first-move line; (4) reveal
+value ignoring match probability; (5) plan budget unused.
+
+v0.22 death sequence (4584-4720): pink+purple completed,
+light-blue consolidated, green->empty exposed key consuming
+last empty (exempt), brown key pour triggered rack reveal
+7->9 bottles empty=0, then mostly forced moves, sealed "?",
+game_no_moves 4720. Analysis: key-first was NOT available
+(green first = zero legal moves, brown cannot pour onto
+light-blue); pink sequence was forced. The lesson is
+transition pricing + sequencing where choice exists, not
+that this board was winnable as read.
+
+**Research takeaways** (guides/forums, paraphrased):
+read triggers before colors (key->rack, completion->sack/
+curtain counters, tag/clay final colors); prepare landing
+space before triggering reveals; count free layers not just
+empties, anchors (partial single-color/tag/clay) are
+quasi-empties; spend last empty only for completion/key/
+trigger; reveal shallow across bottles, keep buffer; clay/
+giant sinks are commitments; determinization/Monte Carlo
+over hidden colors consistent with counts, replan after
+each reveal. Sources: game-kitchen.com/magic-sort,
+aimagicsortsolver.com guides, Apple editorial on Magic
+Sort, zhukovskyi.space water-sort solver, iqpuzzlegames
+hidden-layer solver. Note source conflict on tag parking
+(Sonam's in-game rule wins: tag accepts only tag color) and
+whole-group rule (live evidence wins over generic guides).
+
+**Changes:**
+- Unlock-transition mobility: key expose/pour and
+  completions no longer exempt unless they leave an empty;
+  transition into no-empty with racks remaining and <3
+  legal moves is mobility-unsafe + -2500 penalty.
+- Key-first sequencing: racks>0 + key pending: expose/pour
+  key +1800, completion leaving no empty -900 (completions
+  are post-reveal escapes, don't spend them first).
+- Expected reveal value: analytic match probability from
+  color-count pool vs usable tops/anchors, (p-0.45)*700.
+- Beam diversity: per-first-move cap in beam; depth 12 with
+  racks/key (10 otherwise), beam 220 small boards; Executor
+  plan budget 600ms (was effectively ~250ms, used 1-24ms).
+- Tests: death-board regression (no zero-mobility key
+  expose), synthetic key-first, hidden-layer self-play sim
+  24/24 solved avg 8 moves (planner-only, masked scrambles;
+  sim reveal simplification noted in test). Solver 101
+  checks PASS, Fixture 278 PASS.
+
+Honest limits: rack/sack contents still outside model, so
+all-die ranking remains heuristic; verify time unchanged
+(dominant cost); this level as read may need the reveal to
+land differently — restart fresh and watch first reveal.

@@ -1009,6 +1009,98 @@ fun main() {
         }
     }
 
+    // v0.23 relay 4584 v0.22 death board (cap 4, racks=3, key on
+    // brown layer of bottle 2): v0.22 completed pink+purple first,
+    // then green->empty exposed key consuming last empty, brown
+    // key pour revealed rack onto no-empty board, died 4720.
+    // Key-first: first move must dig toward key (green out of 2)
+    // while completions remain as post-reveal escapes.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(5, 5, 5, 6)),              // purple x3 pink
+            Bottle(emptyList()),
+            Bottle(listOf(0, 16, 0, 7), keyLayer = 2), // brown slate brown(key) green
+            Bottle(listOf(2, 3, 2)),                 // orange red orange
+            Bottle(listOf(5)),                       // purple
+            Bottle(listOf(8, 6, 6, 6)),              // light-blue pink x3
+            Bottle(listOf(1, 0, 8, 8))))             // yellow brown light-blue x2
+        val pp = Solver.planProgress(board, setOf(6, 8, 2, 5), racks = 3,
+            maxDepth = 12, beamWidth = 300, maxMillis = 600)
+        // Analysis: green->empty first leaves zero legal moves
+        // (brown key cannot pour onto light-blue top), so pink
+        // completion sequence is forced first; planner must not
+        // take the zero-mobility key expose.
+        check("v23 death board: no zero-mobility key expose first",
+            pp != null && pp.move.from != 2,
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        // Synthetic key-first: key dig legal with mobility and a
+        // completion available — dig key first under racks.
+        val kb = Board(listOf(
+            Bottle(listOf(5, 5, 5, 6)),
+            Bottle(emptyList()),
+            Bottle(listOf(0, 0, 7), keyLayer = 1),
+            Bottle(listOf(6, 6, 6)),
+            Bottle(listOf(7, 7)),
+            Bottle(listOf(2, 3, 2))))
+        val kpp = Solver.planProgress(kb, setOf(6), racks = 2,
+            maxDepth = 12, beamWidth = 300, maxMillis = 600)
+        check("v23 key-first synthetic: digs key before completion",
+            kpp != null && kpp.move.from == 2,
+            "move=${kpp?.move} alts=${kpp?.alternatives?.map { it.move to it.score }}")
+    }
+    // v0.23 self-play sim: hidden-layer scrambles, planner only
+    // (no exact solver), reveal = replace UNKNOWN top with true
+    // color on re-read. Reports solve rate; asserts floor.
+    run {
+        var solved = 0; var totalMoves = 0; val games = 24
+        for (seed in 1..games) {
+            val truth = scramble(6, 1, 36, seed = seed * 31)
+            // Hide bottom layer of 3 non-empty bottles.
+            var hidden = 0
+            val masked = Board(truth.bottles.map { b ->
+                if (hidden < 3 && b.layers.size >= 3) {
+                    hidden++
+                    b.copy(layers = listOf(UNKNOWN) + b.layers.drop(1))
+                } else b
+            })
+            var board = masked
+            val trueLayers = truth.bottles.map { it.layers }
+            // Map masked bottle identity by index (no shuffling in sim).
+            val history = HashSet<String>()
+            var moves = 0
+            while (!board.isGoal() && moves < 80) {
+                // Reveal unknown tops from truth by matching multiset:
+                // sim simplification — unknown top becomes the color
+                // that keeps per-color totals at 4.
+                if (board.bottles.any { it.top == UNKNOWN }) {
+                    val counts = HashMap<Int, Int>()
+                    for (b in board.bottles) for (c in b.layers)
+                        if (c != UNKNOWN) counts[c] = (counts[c] ?: 0) + 1
+                    val missing = (0 until 6).filter { (counts[it] ?: 0) < 4 }
+                    var mi = 0
+                    board = Board(board.bottles.map { b ->
+                        if (b.top == UNKNOWN && mi < missing.size)
+                            b.copy(layers = b.layers.dropLast(1) +
+                                missing[mi++])
+                        else b
+                    })
+                    if (board.bottles.any { it.top == UNKNOWN }) break
+                }
+                history.add(board.canonical())
+                val pp = Solver.planProgress(board, history = history,
+                    maxDepth = 12, beamWidth = 300, maxMillis = 600)
+                    ?: break
+                board = Solver.apply(board, pp.move)
+                moves++
+            }
+            if (board.isGoal()) { solved++; totalMoves += moves }
+        }
+        println("v23 self-play hidden sim: solved $solved/$games" +
+            if (solved > 0) " avgMoves=${totalMoves / solved}" else "")
+        check("v23 self-play sim solve rate >= 50%", solved * 2 >= games,
+            "solved=$solved/$games")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
