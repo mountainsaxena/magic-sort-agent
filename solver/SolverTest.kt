@@ -646,6 +646,35 @@ fun main() {
             "legal=${Solver.legalMoves(fit)}")
     }
 
+    // ---- v0.16 key layer (Level 177) ----
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(17, 0, 8, 0), keyLayer = 1), // dark-green brown(key) LB brown
+            Bottle(listOf(0, 0, 0)),
+            Bottle(listOf(8, 8)),
+            Bottle(emptyList())))
+        // Pouring brown top off exposes LB; key stays at layer1.
+        val after1 = Solver.apply(board, Move(0, 1, 1, 0))
+        check("key stays when layer above poured",
+            after1.bottles[0].keyLayer == 1 && !after1.bottles[1].hasKey)
+        // Pouring LB off exposes key layer on top.
+        val after2 = Solver.apply(after1, Move(0, 2, 1, 8))
+        check("key exposed on top after pours above it",
+            after2.bottles[0].keyLayer == 1 &&
+                after2.bottles[0].keyLayer == after2.bottles[0].layers.size - 1)
+        // Pouring the key layer moves the key to destination.
+        val after3 = Solver.apply(after2, Move(0, 1, 1, 0))
+        check("key travels with its layer",
+            !after3.bottles[0].hasKey && after3.bottles[1].hasKey &&
+                after3.bottles[1].layers[after3.bottles[1].keyLayer] == 0,
+            "after3=$after3")
+        check("key transition bonus for pouring key layer",
+            Solver.transitionAdjustment(after2, Move(0, 1, 1, 0), after3) >= 500.0)
+        val pp = Solver.planProgress(board)
+        check("key board planner moves toward exposure",
+            pp != null && pp.move.from == 0, "move=${pp?.move}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

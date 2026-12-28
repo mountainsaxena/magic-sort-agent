@@ -40,7 +40,9 @@ data class LayerSample(
     val r: Int, val g: Int, val b: Int,
     val gray: Boolean,
     var colorId: Int = UNKNOWN,
-    var matchScore: Double = -1.0
+    var matchScore: Double = -1.0,
+    /** Key glyph detected inside this layer (v0.16, Level 177). */
+    val hasKey: Boolean = false
 ) {
     fun describe(): String =
         "rgb($r,$g,$b)" + if (gray) " gray?" else " -> ${Palette.name(colorId)} score=${"%.0f".format(matchScore)}"
@@ -118,7 +120,7 @@ object Palette {
     val names = listOf(
         "brown", "yellow", "orange", "red", "blue", "purple",
         "pink", "green", "light-blue", "teal", "lime", "magenta", "gold",
-        "gray", "white", "black", "slate"
+        "gray", "white", "black", "slate", "forest"
     )
     private val rgb = listOf(
         intArrayOf(113, 50, 43),   // 0 brown
@@ -137,7 +139,10 @@ object Palette {
         intArrayOf(140, 140, 145), // 13 gray (named only)
         intArrayOf(245, 245, 245), // 14 white (named only)
         intArrayOf(25, 25, 30),    // 15 black (named only)
-        intArrayOf(95, 100, 160)   // 16 slate (v0.4: real liquid, mid-level bottle[7])
+        intArrayOf(95, 100, 160),  // 16 slate (v0.4: real liquid, mid-level bottle[7])
+        intArrayOf(11, 61, 2)      // 17 forest (dark-green) (v0.16, Level 177 clay + layers;
+                                   // v=61, far in chromaticity from lime-green 7,
+                                   // read hue120/unknown and clay read all-?)
     )
     // Gold (12) also named-only: it steals desaturated yellow/orange
     // cluster centroids (fixture desat variant) and gold is trim/tag
@@ -146,13 +151,14 @@ object Palette {
     // Live run: the game's light-blue (~rgb 2,153,216) scored within ~5
     // points of BOTH palette entries, so the name flipped light-blue<->
     // teal between frames and the executor stopped on a benign rename.
-    private val matchable = (0..11).filter { it != 9 } + 16
+    private val matchable = (0..11).filter { it != 9 } + 16 + 17
     const val BROWN = 0
     const val RED = 3
     const val PURPLE = 5
     const val YELLOW = 1
     const val PINK = 6
     const val GREEN = 7
+    const val DARK_GREEN = 17
 
     /** Canonical id: aliases collapse to one identity everywhere. */
     fun canonical(id: Int): Int = if (id == 9) 8 else id
@@ -168,7 +174,8 @@ object Palette {
         val tag = b.onlyColor?.let { " tag=${name(it)}" } ?: ""
         val lock = if (b.locked) " locked" else ""
         val clay = if (b.sinkOnly) " clay(cap=${b.capacity},pour-in-only)" else ""
-        "[$i] ${b.layers.joinToString(" ") { name(it) }.ifEmpty { "(empty)" }}$tag$lock$clay"
+        val key = if (b.hasKey) " key@layer${b.keyLayer}" else ""
+        "[$i] ${b.layers.joinToString(" ") { name(it) }.ifEmpty { "(empty)" }}$tag$lock$clay$key"
     }.joinToString("\n")
 
     /** Hue in degrees 0..360, saturation/value 0..1. */
@@ -951,7 +958,12 @@ object BoardConsensus {
                 bottle = Bottle(
                     LayerSanitizer.sanitize(layers, sinkOnly).toMutableList(),
                     capacity, onlyColor = tag, locked = locked,
-                    sinkOnly = sinkOnly),
+                    sinkOnly = sinkOnly,
+                    keyLayer = objs.mapNotNull {
+                        it.bottle?.keyLayer?.takeIf { k -> k >= 0 } }
+                        .groupingBy { it }.eachCount()
+                        .maxByOrNull { it.value }
+                        ?.takeIf { it.value * 2 >= n }?.key ?: -1),
                 note = (rep.note + " consensus$n").trim(),
                 lockConfidence = lockConfidence))
             layerConf.add(confs)
@@ -1435,6 +1447,34 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             val best = votes.maxByOrNull { it.value }
             if (best != null && best.value >= 18) targets.add(best.key)
         }
+        if (targets.isEmpty()) {
+            // Padlocked wooden cabinet (v0.16, Level 177): no cream
+            // medallion; a colored padlock (purple/pink) hangs center.
+            // Vote by hue over the cabinet interior: purple padlock
+            // hue ~255-295, pink ~300-345; wood/gold are hue <60.
+            var purpleVotes = 0; var pinkVotes = 0
+            var yy = c.top + (c.bottom - c.top) / 4
+            while (yy < c.bottom - (c.bottom - c.top) / 8) {
+                var xx = c.left + (c.right - c.left) / 5
+                while (xx < c.right - (c.right - c.left) / 5) {
+                    val col = px(xx, yy)
+                    val r = (col shr 16) and 0xFF
+                    val g = (col shr 8) and 0xFF
+                    val b = col and 0xFF
+                    val (hue, sat, _) = Palette.hsv(r, g, b)
+                    if (sat > 0.35 && maxOf(r, g, b) > 80) {
+                        if (hue in 250.0..298.0 && b > r) purpleVotes++
+                        else if (hue in 300.0..348.0 && r > g + 30) pinkVotes++
+                    }
+                    xx += 3
+                }
+                yy += 3
+            }
+            if (purpleVotes > 120 && purpleVotes > pinkVotes * 1.4)
+                targets.add(Palette.PURPLE)
+            else if (pinkVotes > 120 && pinkVotes > purpleVotes * 1.4)
+                targets.add(Palette.PINK)
+        }
         return targets.distinct()
     }
 
@@ -1800,14 +1840,16 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             // locked with LOW confidence — planningBoard treats it as
             // revealed so it cannot stall a completion move.
             return DetectedObject(ObjectKind.COVERED_BOTTLE, c.left, c.top, c.right, c.bottom,
-                bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor, locked = true),
+                bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor, locked = true,
+                    keyLayer = samples.indexOfFirst { it.hasKey }),
                 note = "ambiguous sack (low lock confidence, plans as revealed) [$sackEvidence]",
                 samples = samples,
                 tagConfidence = tagConfidence, tagVotes = tagVotes,
                 lockConfidence = 0.45, sackEvidence = sackEvidence)
         }
         return DetectedObject(ObjectKind.LIQUID_BOTTLE, c.left, c.top, c.right, c.bottom,
-            bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor),
+            bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor,
+                keyLayer = samples.indexOfFirst { it.hasKey }),
             note = (if (tagged) "tagged bottle onlyColor=${Palette.name(onlyColor ?: UNKNOWN)}" +
                 " tagConf=${"%.2f".format(tagConfidence)} votes=[$tagVotes]" else "") +
                 if (sackCandidate) " revealed-not-sack [$sackEvidence]" else "",
@@ -1843,11 +1885,14 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val colFracs = baseCols
             .map { (it + cal.sampleShiftFrac).coerceIn(0.12f, 0.88f) }
         val xs = colFracs.map { c.left + (cw * it).toInt() }
-        data class RowInfo(val y: Int, val r: Int, val g: Int, val b: Int, val kind: Int) // 0 none 1 liquid 2 gray
+        data class RowInfo(val y: Int, val r: Int, val g: Int, val b: Int, val kind: Int,
+                           val keyPx: Int = 0,
+                           val liquidFrac: Float = 0f) // 0 none 1 liquid 2 gray
         val rows = ArrayList<RowInfo>()
         var y = interiorTopOverride ?: (c.top + ch * 16 / 100)
         while (y < c.bottom - 4) {
-            val rs = ArrayList<Int>(); val gs = ArrayList<Int>(); val bs = ArrayList<Int>()
+            val pixels = ArrayList<Triple<Int, Int, Int>>()
+            var keyPx = 0
             for (x in xs) {
                 val col = px(x, y)
                 val pr = (col shr 16) and 0xFF
@@ -1855,12 +1900,47 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 val pb = col and 0xFF
                 // Mask cream tag pixels (tag card + medallion discs).
                 if (pr > 195 && pg > 170 && pb > 130) continue
-                rs.add(pr); gs.add(pg); bs.add(pb)
+                // Mask key-glyph pixels (v0.16, Level 177): light
+                // purple key inside a brown layer (rgb ~138,109,215;
+                // purple LIQUID is rgb 94,30,142, g<=45). Unmasked,
+                // the key contaminated the layer sample to slate.
+                val (kh, ksat, _) = Palette.hsv(pr, pg, pb)
+                if (kh in 245.0..305.0 && ksat > 0.25 && pg > 55 && pb > 150 && pg > pr * 0.6) {
+                    keyPx++; continue
+                }
+                pixels.add(Triple(pr, pg, pb))
             }
-            if (rs.size < 2) { y += 3; continue }
-            rs.sort(); gs.sort(); bs.sort()
+            if (pixels.size < 2) {
+                if (keyPx > 0) rows.add(RowInfo(y, 0, 0, 0, 0, keyPx))
+                y += 3; continue
+            }
+            // Column clustering (v0.16): largest color cluster wins,
+            // so minority contaminated columns (highlight, overlay
+            // icon, neighbour glow — live orange top read greenish
+            // rgb 93,160,99) cannot drag the median off the liquid.
+            val colClusters = ArrayList<MutableList<Triple<Int, Int, Int>>>()
+            for (pxl in pixels) {
+                val cl = colClusters.firstOrNull {
+                    Palette.colorScore(pxl.first, pxl.second, pxl.third,
+                        it[0].first, it[0].second, it[0].third) <= 45 }
+                if (cl != null) cl.add(pxl) else colClusters.add(mutableListOf(pxl))
+            }
+            val mainCols = colClusters.maxByOrNull { it.size } ?: pixels
+            val rs = mainCols.map { it.first }.sorted()
+            val gs = mainCols.map { it.second }.sorted()
+            val bs = mainCols.map { it.third }.sorted()
             val r = rs[rs.size / 2]; val g = gs[gs.size / 2]; val b = bs[bs.size / 2]
             val sat = saturation(r, g, b); val v = maxOf(r, g, b)
+            // Glass tint above the surface (rgb ~5,10,48) is
+            // saturated and palette-matches blue/slate, so value
+            // must clear 90 — except dark-green liquid (11,61,2).
+            val liquidCols = pixels.count { (pr, pg, pb) ->
+                saturation(pr, pg, pb) > 0.30f &&
+                    (maxOf(pr, pg, pb) > 90 ||
+                        (pg > 45 && pg > pr * 2 && pg > pb * 2)) &&
+                    Palette.match(pr, pg, pb, 100.0).score <= 100.0 }
+            val rowLiquidFrac = if (pixels.isEmpty()) 0f
+                else liquidCols.toFloat() / pixels.size
             val kind = when {
                 sat > 0.30f && v > 55 &&
                     Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55 &&
@@ -1873,12 +1953,26 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                     Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 40 -> 2
                 else -> 0
             }
-            rows.add(RowInfo(y, r, g, b, kind))
+            rows.add(RowInfo(y, r, g, b, kind, keyPx, rowLiquidFrac))
             y += 3
         }
         val liquidRows = rows.filter { it.kind != 0 }
         if (liquidRows.isEmpty()) return emptyList()
-        val topY = liquidRows.first().y
+        // Fill-height layer count (v0.16): surface = first row
+        // where most sample columns are liquid, sustained over the
+        // next rows. Phantom rows above the surface (dark glass
+        // matching slate, cabinet glow matching orange — live
+        // Level 177 2-layer [brown pink] read 4 layers) have only
+        // a minority of liquid columns. Hidden "?" bands below the
+        // surface don't matter: count comes from surface height.
+        var topY = liquidRows.first().y
+        run {
+            val cand = rows.indices.firstOrNull { i ->
+                rows[i].liquidFrac >= 0.5f &&
+                    rows.drop(i).take(6).count { it.liquidFrac >= 0.5f } >= 4
+            }
+            if (cand != null) topY = rows[cand].y
+        }
         // v0.4: band geometry from bottle INTERIOR, not visible extent.
         // A hidden dark bottom layer is invisible to extent (mid-level
         // ? bottle counted 3 layers, bottom ? merged away). Liquid fills
@@ -1917,7 +2011,16 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             val darkFrac = if (allBand.isEmpty()) 0f
                 else allBand.count { maxOf(it.r, it.g, it.b) < 60 }.toFloat() / allBand.size
             val hidden = darkFrac > 0.45f
-            val liquidBand = band.filter { it.kind == 1 }.ifEmpty { band }
+            // Key band (v0.16): dark purple key outline rows remain
+            // after light-key masking and outvote the brown liquid;
+            // if a key glyph is in this band, purple rows are the
+            // key, not the liquid.
+            val bandHasKey = rows.filter { it.y in midTop..midBottom }
+                .count { it.keyPx >= 1 } >= 2
+            val liquidBand0 = band.filter { it.kind == 1 }.ifEmpty { band }
+            val liquidBand = if (bandHasKey) liquidBand0.filter {
+                Palette.hsv(it.r, it.g, it.b).first !in 245.0..305.0
+            }.ifEmpty { liquidBand0 } else liquidBand0
             val rowClusters = ArrayList<MutableList<RowInfo>>()
             for (row in liquidBand) {
                 val cl = rowClusters.firstOrNull {
@@ -1927,9 +2030,14 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             }
             val main = rowClusters.maxByOrNull { it.size } ?: liquidBand
             val rs = main.map { it.r }.sorted(); val gs = main.map { it.g }.sorted(); val bs = main.map { it.b }.sorted()
+            // Key glyph in this band (v0.16): key pixels in a
+            // meaningful share of band rows.
+            val keyRows = allBand.count { it.keyPx >= 1 }
             samples.add(LayerSample(
                 rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2],
-                gray = hidden || grayFrac > 0.6f))
+                gray = hidden || grayFrac > 0.6f,
+                hasKey = allBand.isNotEmpty() &&
+                    keyRows.toFloat() / allBand.size > 0.25f))
         }
         return samples
     }

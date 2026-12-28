@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.15)
+# Magic Sort Agent (v0.16)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -904,3 +904,39 @@ color, not a phantom band.) Fixture `board-level176-v14stuck.png`
 parses exactly: bottles=8 racks=2 ad=1, clay pink x9 + purple
 x9 cap=10, bottle[2] [purple brown pink], planner pink 2->clay.
 Fixture suite 236 checks, solver suite 60 checks, both PASS.
+
+## v0.16: Level 177 forest/key/cabinets (Dec 28, 2026)
+
+Level 176 beaten by v0.15 in 22 moves (relay 1538-1539);
+pause/resume overlay used successfully (relay 1540-1544).
+Level 177 (relay 1542-1601): wooden cabinets with purple/pink
+padlocks, a purple KEY glyph inside a brown layer, clay
+light-blue + dark forest-green. Stuck after 4 wrong pours.
+Misreads: orange top sampled greenish (rgb 93,160,99), 2-layer
+[brown pink] read 4 layers (phantom slate/orange above surface),
+key layer read slate (key pixels contaminate brown), forest
+(rgb 11,61,2) read hue120 then all-unknown in clay.
+
+Fixes:
+- **Forest palette color** (id 17, rgb 11,61,2), distinct from
+  lime-green; clay sampling stable across bands.
+- **Fill-height layer count**: surface = first row where most
+  sample columns are liquid (value>90, or forest-shaped),
+  sustained over next rows; glass tint above the surface
+  (rgb ~5,10,48) no longer creates phantom layers. Column
+  clustering per row: largest color cluster wins, so minority
+  contaminated columns cannot drag the median (orange top).
+- **Key layer**: light-purple key pixels (g/r>0.6; purple liquid
+  g/r~0.3, gamma-brightened ~0.45) masked from sampling, purple
+  rows excluded in key bands, layer reads brown with
+  `keyLayer` marked. Solver: key travels with its layer,
+  board score penalizes layers above the key, transition bonus
+  for exposing (+300) / pouring (+500) the key layer.
+- **Padlock targets**: cabinets without cream medallions vote
+  padlock hue (purple 250-298 / pink 300-348) as rack targets.
+
+Fixture `board-level177.png` parses exactly: bottles=8 racks=2
+ad=1 targets=purple,pink, clay light-blue x5 + forest x5
+cap=10, key bottle [forest brown(key) light-blue brown],
+planner forest 3->clay reveal. Fixture suite 242 checks,
+solver suite 65 checks, both PASS.

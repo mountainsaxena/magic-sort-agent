@@ -19,8 +19,13 @@ data class Bottle(
     // bottles have clay like structure below they can only be poured
     // in"): DESTINATION-ONLY, never a source. Contents are committed;
     // only the matching prefilled color may be poured in (onlyColor).
-    val sinkOnly: Boolean = false
+    val sinkOnly: Boolean = false,
+    // Key layer (v0.16, Level 177): a key glyph sits inside one
+    // layer; pouring that layer out presumably unlocks a padlocked
+    // cabinet. keyLayer = index from bottom, -1 = no key read.
+    val keyLayer: Int = -1
 ) {
+    val hasKey get() = keyLayer in layers.indices
     val isEmpty get() = layers.isEmpty()
     val free get() = capacity - layers.size
     val top: Int? get() = layers.lastOrNull()
@@ -56,7 +61,7 @@ data class Board(val bottles: List<Bottle>) {
     fun isGoal(): Boolean = bottles.all { it.isEmpty || it.isComplete }
     /** Canonical form for visited-set: bottle order (and empty-bottle identity) ignored. */
     fun canonical(): String = bottles.map {
-        "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}|${if (it.sinkOnly) 1 else 0}"
+        "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}|${if (it.sinkOnly) 1 else 0}|${it.keyLayer}"
     }.sorted().joinToString(";")
     override fun toString(): String = bottles.mapIndexed { i, b ->
         val tag = b.onlyColor?.let { " tag=$it" } ?: ""
@@ -118,8 +123,19 @@ object Solver {
     fun apply(board: Board, move: Move): Board {
         val bs = board.bottles.toMutableList()
         val src = bs[move.from]; val dst = bs[move.to]
-        bs[move.from] = src.copy(layers = src.layers.dropLast(move.amount))
-        bs[move.to] = dst.copy(layers = dst.layers + List(move.amount) { move.color })
+        // Key travels with its layer (v0.16): if the poured group
+        // includes the key layer, the key lands in the destination
+        // at the same offset within the group.
+        val keyPoured = src.hasKey &&
+            src.keyLayer >= src.layers.size - move.amount
+        bs[move.from] = src.copy(
+            layers = src.layers.dropLast(move.amount),
+            keyLayer = if (keyPoured) -1 else src.keyLayer)
+        bs[move.to] = dst.copy(
+            layers = dst.layers + List(move.amount) { move.color },
+            keyLayer = if (keyPoured)
+                dst.layers.size + (src.keyLayer - (src.layers.size - move.amount))
+                else dst.keyLayer)
         return Board(bs)
     }
 
@@ -255,6 +271,9 @@ object Solver {
             // same color elsewhere (v0.10: 9261 -> 7505 after slate
             // completed under a flipped tag read).
             if (b.isComplete) continue
+            // Key exposure (v0.16): fewer layers above the key layer
+            // = closer to unlocking a padlocked cabinet.
+            if (b.hasKey) score -= (b.layers.size - 1 - b.keyLayer) * 130.0
             if (b.isSingleColor) {
                 score += b.layers.size * b.layers.size * 9.0  // building a bottle
                 // Finish-one-color commitment: near-complete single-color
@@ -395,6 +414,15 @@ object Solver {
         // detour (beam peak alone preferred 0->empty over 0->purple x3
         // completing the rack target on the low-lock fixture).
         if (completes) adj += 400.0
+        // Key progress (v0.16): pouring the key layer itself, or
+        // uncovering it (key becomes top), likely opens a cabinet.
+        if (srcBefore.hasKey &&
+            srcBefore.keyLayer >= srcBefore.layers.size - move.amount)
+            adj += 500.0
+        else if (srcAfter.hasKey &&
+            srcAfter.keyLayer == srcAfter.layers.size - 1 &&
+            srcBefore.keyLayer < srcBefore.layers.size - 1)
+            adj += 300.0
         if (seals && !completes) {
             adj -= 1150.0
             // Sealing on a no-empty board is worse: no working space
@@ -449,6 +477,14 @@ object Solver {
             before.bottles[move.to].layers.none { it == UNKNOWN })
             r.add("reveal-first on no-empty board")
         if (move.color in targetColors) r.add("rack target color")
+        if (before.bottles[move.from].hasKey &&
+            before.bottles[move.from].keyLayer >=
+                before.bottles[move.from].layers.size - move.amount)
+            r.add("pours the KEY layer (may unlock cabinet)")
+        else if (after.bottles[move.from].hasKey &&
+            after.bottles[move.from].keyLayer ==
+                after.bottles[move.from].layers.size - 1)
+            r.add("exposes the key layer on top")
         if (after.bottles.count { !it.locked && it.isEmpty } == 0 &&
             after.bottles.any { !it.locked && !it.isEmpty && !it.isComplete })
             r.add("WARNING: leaves no empty bottle")

@@ -1368,6 +1368,58 @@ fun main(args: Array<String>) {
             listOf(UNKNOWN) + List(8) { Palette.PURPLE }, sinkOnly = true) ==
             List(9) { Palette.PURPLE })
 
+    // ---- v0.16: Level 177 (relay 1542-1601) ----
+    // Wooden cabinets with purple/pink padlocks, purple key glyph in
+    // a brown layer, clay light-blue + dark-green (rgb 11,61,2).
+    // Live misreads: orange top greenish, 2-layer [brown pink] read
+    // 4, key layer slate, dark-green hue120/unknown, clay all-?.
+    val r177 = readFixture("board-level177.png")
+    println("note: ${r177.note}")
+    r177.bottles.forEachIndexed { i, b ->
+        println("level177 bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
+            "layers=${b.bottle?.layers?.map { Palette.name(it) }} cap=${b.bottle?.capacity} " +
+            "sinkOnly=${b.bottle?.sinkOnly} keyLayer=${b.bottle?.keyLayer} " +
+            "samples=${b.samples.map { it.describe() }}")
+    }
+    check("level177 bottles=8 racks=2 ad=1",
+        r177.bottles.size == 8 &&
+            r177.obstacles.count { it.kind == ObjectKind.RACK } == 2 &&
+            r177.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r177.note)
+    check("level177 padlock targets purple/pink",
+        r177.targetColors.toSet() == setOf(Palette.PURPLE, Palette.PINK),
+        "targets=${r177.targetColors.map { Palette.name(it) }}")
+    run {
+        val expected177 = listOf(
+            listOf(UNKNOWN, 4, Palette.BROWN + 2, Palette.BROWN + 2), // ? blue orange orange
+            listOf(Palette.BROWN, Palette.PINK),
+            listOf(Palette.DARK_GREEN, Palette.BROWN, 8, Palette.BROWN), // key@1
+            listOf(UNKNOWN, 8, UNKNOWN, Palette.DARK_GREEN),
+            List(5) { 8 },
+            List(5) { Palette.DARK_GREEN },
+            listOf(8, Palette.DARK_GREEN, 16, 16),
+            listOf(Palette.PINK, Palette.PURPLE, Palette.YELLOW, Palette.RED))
+        check("level177 exact layers (dark-green/key/fill-height)",
+            r177.bottles.map { it.bottle?.layers } == expected177,
+            "got=${r177.bottles.map { it.bottle?.layers?.map { c -> Palette.name(c) } }}")
+        check("level177 key bottle parsed key@layer1 brown",
+            r177.bottles[2].bottle?.keyLayer == 1 &&
+                r177.bottles[2].bottle?.layers?.get(1) == Palette.BROWN)
+        val clay = r177.bottles.filter { it.bottle?.sinkOnly == true }
+        check("level177 clay light-blue5 dark-green5 cap10",
+            clay.size == 2 && clay.all { it.bottle?.capacity == 10 } &&
+                clay.map { it.bottle?.top }.toSet() ==
+                    setOf(8, Palette.DARK_GREEN))
+        val planBoard = BoardConsensus.planningBoard(r177)
+        val pp = Solver.planProgress(planBoard, r177.targetColors.toSet())
+        println("level177 planner move=${pp?.move} " +
+            "alts=${pp?.alternatives?.map { it.move to it.reasons }}")
+        check("level177 planner legal reveal/key-progress move",
+            pp != null && Solver.legalMoves(planBoard).contains(pp.move),
+            "move=${pp?.move}")
+        ColorRegistry.reset()
+    }
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
