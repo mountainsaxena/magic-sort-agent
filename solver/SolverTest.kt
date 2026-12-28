@@ -803,6 +803,27 @@ fun main() {
             "entropy g=${Solver.hiddenEntropy(gathered)} a=${Solver.hiddenEntropy(accounted)} adj g=$adjGathered a=$adjAccounted")
     }
 
+    // v0.19 all-lines-die fallback: only move is immediate dead
+    // end in model; planner must still return it, not null.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(17, 6, 4)), Bottle(listOf(5, 5, 7)),
+            Bottle(listOf(3, 0, 0, 0)), Bottle(listOf(7, 4),
+                keyLayer = 0, keyColor = 4),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN),
+                locked = true)))
+        val plan = Solver.planProgress(board, setOf(1, 6, 4, 7, 3))
+        check("all-die fallback returns blue consolidation",
+            plan != null && plan.move.color == 4, "plan=${plan?.move}")
+        val moved = Solver.apply(board, Move(3, 1, 1, 4))
+        check("keyColor stays with key layer after uncover",
+            moved.bottles[3].keyLayer == 0 && moved.bottles[3].keyColor == 4)
+        val keyMoved = Solver.apply(moved, Move(3, 1, 1, 7))
+        check("keyColor travels with poured key layer",
+            keyMoved.bottles[1].keyColor == 4 &&
+                keyMoved.bottles[3].keyColor == null)
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

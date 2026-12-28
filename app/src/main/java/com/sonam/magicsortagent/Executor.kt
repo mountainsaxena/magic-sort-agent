@@ -656,6 +656,13 @@ class Executor(private val context: Context) {
                                 // poll again before retrying taps.
                                 if (poll >= 3) break
                             }
+                            BoardMatching.AfterPour.RETRY_SETTLE -> {
+                                // Physics-inconsistent animation
+                                // read (v0.19): keep polling for
+                                // the settled frame; never re-tap.
+                                AgentBus.log("Verify poll $poll: $why")
+                                if (poll >= 6) break
+                            }
                             BoardMatching.AfterPour.STOP_UNREADABLE -> {
                                 if (poll >= 2) break
                             }
@@ -717,6 +724,15 @@ class Executor(private val context: Context) {
                                 return
                             }
                             outcome = "verified"
+                        }
+                        BoardMatching.AfterPour.RETRY_SETTLE -> {
+                            // Still inconsistent after polls: pour
+                            // may have taken; replan from fresh
+                            // main-loop read, do not re-tap.
+                            AgentBus.log("Settle re-reads still physics-" +
+                                "inconsistent after $move: $reason — " +
+                                "replanning from fresh read, no re-tap")
+                            outcome = "identity"
                         }
                         BoardMatching.AfterPour.RETRY_NO_CHANGE -> {
                             AgentBus.log("No change after $move (attempt $attempt/3): $reason — " +

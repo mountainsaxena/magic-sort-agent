@@ -7,6 +7,7 @@ import com.sonam.magicsortagent.LayerSanitizer
 import com.sonam.magicsortagent.ColorRegistry
 import com.sonam.magicsortagent.isMostlyBlack
 import com.sonam.magicsortagent.BoardReader
+import com.sonam.magicsortagent.BoardReading
 import com.sonam.magicsortagent.Calibration
 import com.sonam.magicsortagent.DetectedObject
 import com.sonam.magicsortagent.ObjectKind
@@ -1546,6 +1547,84 @@ fun main(args: Array<String>) {
         ColorRegistry.reset()
     }
 
+    fixture179Fresh(::check, ::readFixture)
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
+}
+
+fun fixture179Fresh(check: (String, Boolean, String) -> Unit,
+                    readFixture: (String) -> BoardReading) {
+// ---- v0.19 Level 179 fresh: yellow/blue keys, blue padlock ----
+run {
+    ColorRegistry.reset()
+    val r179f = readFixture("board-level179-fresh.png")
+    println("179fresh note: ${r179f.note}")
+    r179f.bottles.forEachIndexed { i, b ->
+        println("179fresh bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "locked=${b.bottle?.locked} keyLayer=${b.bottle?.keyLayer} keyColor=${b.bottle?.keyColor?.let { Palette.name(it) }} " +
+            "unlock=${b.bottle?.unlockColor?.let { Palette.name(it) }} ${b.note}")
+    }
+    r179f.obstacles.forEach { o -> println("179fresh obstacle ${o.kind} ${o.note}") }
+    check("179fresh bottles=8 covered=2 racks=3 ad=1",
+        r179f.bottles.size == 8 &&
+            r179f.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 2 &&
+            r179f.obstacles.count { it.kind == ObjectKind.RACK } == 3 &&
+            r179f.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r179f.note)
+    check("179fresh targets yellow,pink,blue",
+        r179f.targetColors.toSet() == setOf(Palette.YELLOW, Palette.PINK, 4),
+        "targets=${r179f.targetColors.map { Palette.name(it) }}")
+    check("179fresh sackTargets green,red",
+        r179f.sackTargets.toSet() == setOf(Palette.GREEN, Palette.RED),
+        "sackTargets=${r179f.sackTargets.map { Palette.name(it) }}")
+    val expected179f = listOf(
+        listOf(17, 6, 4), listOf(5, 3, 3), listOf(7, 3, 17),
+        listOf(3, 0, 0, 0), listOf(7, 4), listOf(5, 5, 7))
+    check("179fresh exact layers incl key layers red/green",
+        r179f.bottles.take(6).map { it.bottle?.layers } == expected179f,
+        "got=${r179f.bottles.take(6).map { it.bottle?.layers?.map { c -> Palette.name(c) } }}")
+    check("179fresh yellow key in red layer, blue key in green layer",
+        r179f.bottles[3].bottle?.keyLayer == 0 &&
+            r179f.bottles[3].bottle?.keyColor == Palette.YELLOW &&
+            r179f.bottles[4].bottle?.keyLayer == 0 &&
+            r179f.bottles[4].bottle?.keyColor == 4,
+        "b3 key=${r179f.bottles[3].bottle?.keyLayer}/${r179f.bottles[3].bottle?.keyColor} " +
+            "b4 key=${r179f.bottles[4].bottle?.keyLayer}/${r179f.bottles[4].bottle?.keyColor}")
+    val plan179f = BoardConsensus.planningBoard(r179f)
+    val pp179f = Solver.planProgress(plan179f,
+        (r179f.targetColors + r179f.sackTargets).toSet())
+    // Blue consolidation either way is legal; 4->0 also exposes
+    // the blue key layer (green key -> bottle5 top green next),
+    // so the planner correctly prefers it over 0->4.
+    check("179fresh planner blue consolidation exposes key",
+        pp179f?.move?.from == 4 && pp179f.move.to == 0 &&
+            pp179f.move.color == 4,
+        "move=${pp179f?.move} alternatives=${pp179f?.alternatives}")
+    // v0.19 watcher: bright animation red is red, not orange.
+    check("bright red rgb(249,38,36) matches red",
+        Palette.match(249, 38, 36).id == Palette.RED,
+        "id=${Palette.match(249, 38, 36).id}")
+    // Pour physics: partial pour (1 of 3 red moved, bright
+    // red read orange) rejected as RETRY_SETTLE.
+    run {
+        val before = Board(listOf(
+            Bottle(listOf(17, 3, 3, 3)), Bottle(listOf(3)),
+            Bottle(listOf(4, 4)), Bottle(listOf(5, 5))))
+        val expected = Solver.apply(before, Move(0, 1, 3, 3))
+        val partial = Board(listOf(
+            Bottle(listOf(17, 3, 3)), Bottle(listOf(3, 2)),
+            Bottle(listOf(4, 4)), Bottle(listOf(5, 5))))
+        val (decision, why) = BoardMatching.assessAfterPour(
+            before, expected, partial, Move(0, 1, 3, 3), 0, 0)
+        check("partial-pour physics rejected RETRY_SETTLE",
+            decision == BoardMatching.AfterPour.RETRY_SETTLE, why)
+        val settled = BoardMatching.assessAfterPour(
+            before, expected, expected, Move(0, 1, 3, 3), 0, 0)
+        check("settled pour verified",
+            settled.first == BoardMatching.AfterPour.VERIFIED, settled.second)
+    }
+    ColorRegistry.reset()
+}
+
 }

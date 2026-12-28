@@ -42,7 +42,8 @@ data class LayerSample(
     var colorId: Int = UNKNOWN,
     var matchScore: Double = -1.0,
     /** Key glyph detected inside this layer (v0.16, Level 177). */
-    val hasKey: Boolean = false
+    val hasKey: Boolean = false,
+    val keyColor: Int? = null
 ) {
     fun describe(): String =
         "rgb($r,$g,$b)" + if (gray) " gray?" else " -> ${Palette.name(colorId)} score=${"%.0f".format(matchScore)}"
@@ -176,7 +177,8 @@ object Palette {
         val tag = b.onlyColor?.let { " tag=${name(it)}" } ?: ""
         val lock = if (b.locked) " locked" else ""
         val clay = if (b.sinkOnly) " clay(cap=${b.capacity},pour-in-only)" else ""
-        val key = if (b.hasKey) " key@layer${b.keyLayer}" else ""
+        val key = if (b.hasKey) " key@layer${b.keyLayer}" +
+            (b.keyColor?.let { "(${name(it)})" } ?: "") else ""
         val unlock = b.unlockColor?.let { " unlock=${name(it)}" } ?: ""
         "[$i] ${b.layers.joinToString(" ") { name(it) }.ifEmpty { "(empty)" }}$tag$lock$clay$key"
     }.joinToString("\n")
@@ -215,6 +217,13 @@ object Palette {
     /** Best palette match; id is synthetic hue-bucket if nothing is close
      *  or the best match is ambiguous. [maxScore] is live-calibratable. */
     fun match(r: Int, g: Int, b: Int, maxScore: Double = 85.0): Match {
+        // Bright-red guard (v0.19, relay 2928): animation red
+        // rgb(249,38,36) scored closer to orange (72.7) than red
+        // (78.4) on chromaticity+value, but its hue is ~1deg vs
+        // orange ~23deg. Hue decides red vs orange.
+        val (hue0, sat0, _) = hsv(r, g, b)
+        if (sat0 > 0.5 && (hue0 <= 8.0 || hue0 >= 352.0) && r >= 170 && r > g * 2)
+            return Match(RED, colorScore(r, g, b, rgb[RED][0], rgb[RED][1], rgb[RED][2]), 999.0)
         var best = -1; var bestS = Double.MAX_VALUE; var secondS = Double.MAX_VALUE
         for (i in matchable) {
             val s = colorScore(r, g, b, rgb[i][0], rgb[i][1], rgb[i][2])
@@ -283,7 +292,13 @@ object ColorRegistry {
     @Synchronized fun assign(r: Int, g: Int, b: Int, paletteId: Int, paletteScore: Double = 999.0): Int {
         var best: Entry? = null; var bestScore = Double.MAX_VALUE
         for (e in entries) {
-            val sc = Palette.colorScore(r, g, b, e.r.toInt(), e.g.toInt(), e.b.toInt())
+            var sc = Palette.colorScore(r, g, b, e.r.toInt(), e.g.toInt(), e.b.toInt())
+            val h1 = Palette.hsv(r, g, b)
+            val h2 = Palette.hsv(e.r.toInt(), e.g.toInt(), e.b.toInt())
+            if (h1.second > 0.45 && h2.second > 0.45 &&
+                ((h1.first <= 8.0 && h2.first in 15.0..35.0) ||
+                    (h2.first <= 8.0 && h1.first in 15.0..35.0)))
+                sc += 200.0
             if (sc < bestScore) { bestScore = sc; best = e }
         }
         if (best != null && bestScore <= mergeScore) {
@@ -699,10 +714,52 @@ object BoardMatching {
         return true
     }
 
+    /** Pour physics (v0.19): a real pour conserves total layers
+     *  and per-color counts (UNKNOWN may refine to a color, a
+     *  color may refine to UNKNOWN, close renames allowed), and
+     *  source/destination layer counts change by exactly the
+     *  moved group size. Phase transitions/unlocks are handled
+     *  before this gate in assessAfterPour. */
+    fun pourPhysicsConsistent(before: Board, read: Board, move: Move): Boolean {
+        if (before.bottles.size != read.bottles.size) return false
+        val srcBefore = before.bottles.getOrNull(move.from) ?: return false
+        val dstBefore = before.bottles.getOrNull(move.to) ?: return false
+        val srcRead = read.bottles.getOrNull(move.from) ?: return false
+        val dstRead = read.bottles.getOrNull(move.to) ?: return false
+        if (srcRead.layers.size != srcBefore.layers.size - move.amount)
+            return false
+        if (dstRead.layers.size != dstBefore.layers.size + move.amount)
+            return false
+        if (before.bottles.sumOf { it.layers.size } !=
+            read.bottles.sumOf { it.layers.size }) return false
+        fun counts(b: Board): Map<Int, Int> =
+            b.bottles.flatMap { it.layers }.filter { it != UNKNOWN }
+                .groupingBy { it }.eachCount()
+        val cb = counts(before); val cr = counts(read)
+        val unknownBefore = before.bottles.sumOf { b ->
+            b.layers.count { it == UNKNOWN } }
+        val unknownRead = read.bottles.sumOf { b ->
+            b.layers.count { it == UNKNOWN } }
+        // Known-color loss must be explained by new unknowns;
+        // known-color gain by refined unknowns. A color swapping
+        // to a non-close color (red->orange) is neither.
+        var loss = 0; var gain = 0
+        for (c in cb.keys + cr.keys) {
+            val d = (cr[c] ?: 0) - (cb[c] ?: 0)
+            if (d < 0) loss -= d else gain += d
+        }
+        if (loss > maxOf(0, unknownRead - unknownBefore) &&
+            gain > maxOf(0, unknownBefore - unknownRead)) return false
+        if (loss > 0 && gain > 0 &&
+            unknownBefore == unknownRead) return false
+        return true
+    }
+
     enum class AfterPour {
         VERIFIED,           // exact/refined/rename/tag/phase: continue
         REFINEMENT,         // divergence tolerated: accept read as truth
         RETRY_NO_CHANGE,    // pour didn't take: retry tap pair
+        RETRY_SETTLE,       // physics-inconsistent (animation): re-read settled, no tap
         STOP_UNREADABLE     // implausible board: stop
     }
 
@@ -775,6 +832,18 @@ object BoardMatching {
         if (pourVerified(expectedAfter, read, move))
             return AfterPour.REFINEMENT to
                 "pour verified; other bottles refined/misread — accepting latest read as truth"
+        if (!plausible(read))
+            return AfterPour.STOP_UNREADABLE to "board implausible/unreadable"
+        // Pour-physics gate (v0.19, relay 2928): refinement must
+        // not accept a partial-pour/animation read — only 1 of 3
+        // red layers had moved, bright red read orange, color
+        // counts not conserved. Reject and re-read settled;
+        // never re-tap (the pour may have fully taken).
+        if (!pourPhysicsConsistent(before, read, move))
+            return AfterPour.RETRY_SETTLE to
+                "read inconsistent with pour physics (layer/color " +
+                "counts not conserved or moved group size wrong) — " +
+                "animation/partial pour, re-reading settled frame"
         if (plausible(read))
             return AfterPour.REFINEMENT to
                 "read diverged from expectation but board is plausible — " +
@@ -969,7 +1038,11 @@ object BoardConsensus {
                         it.bottle?.keyLayer?.takeIf { k -> k >= 0 } }
                         .groupingBy { it }.eachCount()
                         .maxByOrNull { it.value }
-                        ?.takeIf { it.value * 2 >= n }?.key ?: -1),
+                        ?.takeIf { it.value * 2 >= n }?.key ?: -1,
+                    keyColor = objs.mapNotNull { it.bottle?.keyColor }
+                        .groupingBy { it }.eachCount()
+                        .maxByOrNull { it.value }
+                        ?.takeIf { it.value * 2 >= n }?.key),
                 note = (rep.note + " consensus$n").trim(),
                 lockConfidence = lockConfidence))
             layerConf.add(confs)
@@ -1494,7 +1567,15 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 val cr = cl.map { it.r }.average().toInt()
                 val cg = cl.map { it.g }.average().toInt()
                 val cb = cl.map { it.b }.average().toInt()
-                val score = Palette.colorScore(s.r, s.g, s.b, cr, cg, cb)
+                var score = Palette.colorScore(s.r, s.g, s.b, cr, cg, cb)
+                // Hue guard: saturated samples >14deg apart never
+                // merge (bright red hue~1 vs orange hue~23 merged
+                // under mergeScore 55 live, relay 2928).
+                val hs = Palette.hsv(s.r, s.g, s.b); val hc = Palette.hsv(cr, cg, cb)
+                if (hs.second > 0.45 && hc.second > 0.45 &&
+                    ((hs.first <= 8.0 && hc.first in 15.0..35.0) ||
+                        (hc.first <= 8.0 && hs.first in 15.0..35.0)))
+                    score += 200.0
                 if (score < bestScore) { bestScore = score; best = cl }
             }
             if (best != null && bestScore <= cal.clusterMergeScore) best.add(s)
@@ -1600,7 +1681,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             // medallion; a colored padlock (purple/pink) hangs center.
             // Vote by hue over the cabinet interior: purple padlock
             // hue ~255-295, pink ~300-345; wood/gold are hue <60.
-            var purpleVotes = 0; var pinkVotes = 0; var yellowVotes = 0
+            var purpleVotes = 0; var pinkVotes = 0; var yellowVotes = 0; var blueVotes = 0
             var yy = c.top + (c.bottom - c.top) / 4
             while (yy < c.bottom - (c.bottom - c.top) / 8) {
                 var xx = c.left + (c.right - c.left) / 5
@@ -1615,6 +1696,11 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                         else if (hue in 300.0..348.0 && r > g + 30) pinkVotes++
                         else if (hue in 32.0..62.0 && r > 170 && g > 120 && b < 110)
                             yellowVotes++
+                        // Blue padlock (v0.19, Level 179 fresh):
+                        // light-blue lock rgb~32,160,224 hue~200;
+                        // wood has no blue-dominant pixels.
+                        else if (hue in 185.0..232.0 && b > g && g > r)
+                            blueVotes++
                     }
                     xx += 3
                 }
@@ -1622,7 +1708,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             }
             val padlockVotes = listOf(
                 Palette.PURPLE to purpleVotes, Palette.PINK to pinkVotes,
-                Palette.YELLOW to yellowVotes).sortedByDescending { it.second }
+                Palette.YELLOW to yellowVotes, 4 to blueVotes).sortedByDescending { it.second }
             if (padlockVotes[0].second > 80 &&
                 padlockVotes[0].second > padlockVotes[1].second * 1.4)
                 targets.add(padlockVotes[0].first)
@@ -2042,7 +2128,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                     " votes=[$tagVotes]" else "empty",
                 tagConfidence = tagConfidence, tagVotes = tagVotes)
         }
-        val samples = sampleLayers(c, px, bg, tagged)
+        val samples = sampleLayers(c, px, bg, tagged, medianH = medianH)
         // Layers list is mutable and filled by resolveColors after adaptive
         // clustering across the whole frame.
         val layers = samples.map { UNKNOWN }.toMutableList()
@@ -2052,7 +2138,8 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             // revealed so it cannot stall a completion move.
             return DetectedObject(ObjectKind.COVERED_BOTTLE, c.left, c.top, c.right, c.bottom,
                 bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor, locked = true,
-                    keyLayer = samples.indexOfFirst { it.hasKey }),
+                    keyLayer = samples.indexOfFirst { it.hasKey },
+                    keyColor = samples.firstOrNull { it.hasKey }?.keyColor),
                 note = "ambiguous sack (low lock confidence, plans as revealed) [$sackEvidence]",
                 samples = samples,
                 tagConfidence = tagConfidence, tagVotes = tagVotes,
@@ -2060,7 +2147,8 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         }
         return DetectedObject(ObjectKind.LIQUID_BOTTLE, c.left, c.top, c.right, c.bottom,
             bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor,
-                keyLayer = samples.indexOfFirst { it.hasKey }),
+                keyLayer = samples.indexOfFirst { it.hasKey },
+                keyColor = samples.firstOrNull { it.hasKey }?.keyColor),
             note = (if (tagged) "tagged bottle onlyColor=${Palette.name(onlyColor ?: UNKNOWN)}" +
                 " tagConf=${"%.2f".format(tagConfidence)} votes=[$tagVotes]" else "") +
                 if (sackCandidate) " revealed-not-sack [$sackEvidence]" else "",
@@ -2088,7 +2176,8 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                              tagged: Boolean = false,
                              capacity: Int = cal.capacity,
                              interiorTopOverride: Int? = null,
-                             interiorBottomOverride: Int? = null): List<LayerSample> {
+                             interiorBottomOverride: Int? = null,
+                             medianH: Int = 0): List<LayerSample> {
         val cw = c.right - c.left; val ch = c.bottom - c.top
         val baseCols = if (tagged)
             listOf(0.16f, 0.21f, 0.26f, 0.31f, 0.36f, 0.41f)
@@ -2191,7 +2280,12 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val interiorTop = interiorTopOverride ?: (c.top + ch * 17 / 100)
         val interiorBottom = interiorBottomOverride ?: (c.bottom - ch * 2 / 100)
         val layerH = max(1, (interiorBottom - interiorTop) / capacity)
-        val count = max(1, min(capacity,
+        // Fill-height snap (v0.19): surface within 0.45 layer of
+        // the interior top is a FULL bottle (live full brown read
+        // 3 when surface highlight rows shifted topY down).
+        val count = if (capacity == cal.capacity &&
+            topY <= interiorTop + layerH * 45 / 100) capacity
+        else max(1, min(capacity,
             Math.round((interiorBottom - topY).toFloat() / layerH)))
         val samples = ArrayList<LayerSample>()
         for (i in 0 until count) {
@@ -2241,14 +2335,103 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             }
             val main = rowClusters.maxByOrNull { it.size } ?: liquidBand
             val rs = main.map { it.r }.sorted(); val gs = main.map { it.g }.sorted(); val bs = main.map { it.b }.sorted()
-            // Key glyph in this band (v0.16): key pixels in a
-            // meaningful share of band rows.
+            var sampleR = rs[rs.size / 2]; var sampleG = gs[gs.size / 2]; var sampleB = bs[bs.size / 2]
+            // Generalized key glyph (v0.19, Level 179 fresh):
+            // yellow key in red layer read as yellow liquid, blue
+            // key in green layer as light-blue. Scan the band
+            // interior: dominant saturated cluster = liquid,
+            // secondary saturated cluster (4-45% of classified
+            // pixels, bright) = key glyph of ANY color
+            // (yellow/blue/pink/lime/purple). Liquid sample comes
+            // from the dominant cluster, key pixels masked out.
+            var keyColor: Int? = null
+            if (!hidden && capacity == cal.capacity) {
+                val byId = HashMap<Int, MutableList<Triple<Int, Int, Int>>>()
+                val edgeById = HashMap<Int, MutableList<Triple<Int, Int, Int>>>()
+                val centerCounts = HashMap<Int, Int>()
+                var classified = 0
+                var sy = midTop
+                while (sy <= midBottom) {
+                    var sx = c.left + cw * 8 / 100
+                    while (sx <= c.left + cw * 92 / 100) {
+                        val col = px(sx, sy)
+                        val pr = (col shr 16) and 0xFF
+                        val pg = (col shr 8) and 0xFF
+                        val pb = col and 0xFF
+                        if (!(pr > 195 && pg > 170 && pb > 130) &&
+                            saturation(pr, pg, pb) > 0.40f &&
+                            maxOf(pr, pg, pb) > 70) {
+                            val m = Palette.match(pr, pg, pb, 75.0)
+                            if (m.id < 100 && m.score <= 75.0) {
+                                byId.getOrPut(m.id) { ArrayList() }
+                                    .add(Triple(pr, pg, pb))
+                                // Edge zones vote liquid; the key
+                                // glyph sits center and can out-area
+                                // the liquid in the band middle.
+                                if (sx < c.left + cw * 26 / 100 ||
+                                    sx > c.left + cw * 74 / 100)
+                                    edgeById.getOrPut(m.id) { ArrayList() }
+                                        .add(Triple(pr, pg, pb))
+                                else centerCounts[m.id] =
+                                    (centerCounts[m.id] ?: 0) + 1
+                                classified++
+                            }
+                        }
+                        sx += 3
+                    }
+                    sy += 3
+                }
+                val edgeRanked = edgeById.entries
+                    .sortedByDescending { it.value.size }
+                val ranked = byId.entries.sortedByDescending { it.value.size }
+                if (edgeRanked.isNotEmpty() && classified > 0) {
+                    val liquidId = edgeRanked[0].key
+                    val dom = byId[liquidId] ?: edgeRanked[0].value
+                    val drs = dom.map { it.first }.sorted()
+                    val dgs = dom.map { it.second }.sorted()
+                    val dbs = dom.map { it.third }.sorted()
+                    val liquidR = drs[drs.size / 2]
+                    val liquidG = dgs[dgs.size / 2]
+                    val liquidB = dbs[dbs.size / 2]
+                    // Key candidate: center-concentrated secondary
+                    // (glyph sits center; edge glass/highlight
+                    // secondaries in normal layers are rejected,
+                    // and the row sample is left untouched then).
+                    val secondary = ranked.filter { it.key != liquidId }
+                        .firstOrNull { e ->
+                        val frac = e.value.size.toFloat() / classified
+                        val med = e.value[e.value.size / 2]
+                        val centerFrac = (centerCounts[e.key] ?: 0)
+                            .toFloat() / maxOf(1, e.value.size)
+                        frac in 0.04f..0.45f && e.value.size >= 15 &&
+                            centerFrac > 0.65f &&
+                            dom.size.toFloat() / classified > 0.25f &&
+                            maxOf(med.first, med.second, med.third) > 110 &&
+                            Palette.hueDiff(
+                                Palette.hsv(med.first, med.second, med.third).first,
+                                Palette.hsv(liquidR, liquidG, liquidB).first) > 25.0
+                    }
+                    if (secondary != null) {
+                        sampleR = liquidR; sampleG = liquidG; sampleB = liquidB
+                        // Glyph shades map to padlock colors:
+                        // light-blue key -> blue lock, slate-ish
+                        // light-purple key -> purple lock.
+                        keyColor = when (secondary.key) {
+                            8 -> 4
+                            16 -> Palette.PURPLE
+                            else -> secondary.key
+                        }
+                    }
+                }
+            }
             val keyRows = allBand.count { it.keyPx >= 1 }
+            val legacyKey = allBand.isNotEmpty() &&
+                keyRows.toFloat() / allBand.size > 0.25f
             samples.add(LayerSample(
-                rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2],
+                sampleR, sampleG, sampleB,
                 gray = hidden || grayFrac > 0.6f,
-                hasKey = allBand.isNotEmpty() &&
-                    keyRows.toFloat() / allBand.size > 0.25f))
+                hasKey = keyColor != null || legacyKey,
+                keyColor = keyColor ?: if (legacyKey) Palette.PURPLE else null))
         }
         return samples
     }

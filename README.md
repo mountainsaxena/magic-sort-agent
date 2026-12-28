@@ -1054,3 +1054,42 @@ bottle-width and entered the model as a bottle (11 bottles, racks=1).
 Retest: install over v0.17, resume Level 179 paused board (restart
 level in-game if red state is dead); expect covered=2 racks=2,
 no sack pours, faster move_timing totals.
+
+### v0.19: Level 179 fresh keys/padlock, pour physics
+
+Level 179 fresh layout (relay 2931-2977) stuck after 3 moves.
+Yellow key in a red layer read as yellow liquid; blue key in a
+green layer as light-blue; blue padlock missed (targets read
+yellow,pink only). Only brown consolidation was legal in the
+model and all lines died. Watcher relay 2928: refinement had
+accepted a partial-pour/animation read (1 of 3 red layers moved,
+bright red rgb(249,38,36) matched orange).
+
+- **Generalized key glyph**: band scan, edge zones vote liquid,
+  center-concentrated secondary saturated cluster = key of any
+  color (yellow/blue/pink/lime/purple); liquid sample from edge
+  cluster, glyph masked. `keyLayer` + `keyColor` marked (light-
+  blue key -> blue lock, slate-ish light-purple -> purple);
+  keyColor travels with the poured key layer.
+- **Blue padlock** vote (hue 185-232, b>g>r) added to cabinet
+  targets. Fresh fixture exact: bottles=8 covered=2 racks=3
+  ad=1 targets=yellow,pink,blue sackTargets=green,red; key
+  layers red (yellow key) and green (blue key).
+- **Fill-height snap**: surface within 0.45 layer of interior
+  top = full bottle (full brown never reads 3).
+- **All-lines-die fallback**: planner no longer returns null
+  when every first move dies in-model; dying moves ranked with
+  doubled transition (reveal/entropy/key) value, anti-loop kept.
+  On fresh 179 it picks blue 4->0, exposing the blue key.
+- **Bright red**: hue guard in palette match (hue<=8, r>=170 ->
+  red, not orange) plus red/orange hue guard in clustering and
+  color registry merging.
+- **Pour-physics refinement gate**: refinement rejects reads
+  where source/destination counts don't change by exactly the
+  moved group, total layers change, or color counts swap
+  without unknown refinement (RETRY_SETTLE: poll settled frame,
+  never re-tap; still inconsistent -> replan fresh).
+
+Retest: install over v0.18, restart Level 179 fresh, Start.
+Expect targets=yellow,pink,blue, first move blue consolidation
+exposing the key. Untested on-device.

@@ -24,6 +24,8 @@ data class Bottle(
     // layer; pouring that layer out presumably unlocks a padlocked
     // cabinet. keyLayer = index from bottom, -1 = no key read.
     val keyLayer: Int = -1,
+    // Key glyph color (v0.19): padlock color it unlocks, if read.
+    val keyColor: Int? = null,
     // Sack unlock target (v0.18, Level 179): covered sack's bottle
     // icon color; completing that color presumably unlocks it.
     val unlockColor: Int? = null
@@ -64,7 +66,7 @@ data class Board(val bottles: List<Bottle>) {
     fun isGoal(): Boolean = bottles.all { it.isEmpty || it.isComplete }
     /** Canonical form for visited-set: bottle order (and empty-bottle identity) ignored. */
     fun canonical(): String = bottles.map {
-        "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}|${if (it.sinkOnly) 1 else 0}|${it.keyLayer}|${it.unlockColor ?: -9}"
+        "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}|${if (it.sinkOnly) 1 else 0}|${it.keyLayer}|${it.keyColor ?: -9}|${it.unlockColor ?: -9}"
     }.sorted().joinToString(";")
     override fun toString(): String = bottles.mapIndexed { i, b ->
         val tag = b.onlyColor?.let { " tag=$it" } ?: ""
@@ -133,12 +135,14 @@ object Solver {
             src.keyLayer >= src.layers.size - move.amount
         bs[move.from] = src.copy(
             layers = src.layers.dropLast(move.amount),
-            keyLayer = if (keyPoured) -1 else src.keyLayer)
+            keyLayer = if (keyPoured) -1 else src.keyLayer,
+            keyColor = if (keyPoured) null else src.keyColor)
         bs[move.to] = dst.copy(
             layers = dst.layers + List(move.amount) { move.color },
             keyLayer = if (keyPoured)
                 dst.layers.size + (src.keyLayer - (src.layers.size - move.amount))
-                else dst.keyLayer)
+                else dst.keyLayer,
+            keyColor = if (keyPoured) src.keyColor else dst.keyColor)
         return Board(bs)
     }
 
@@ -662,7 +666,22 @@ object Solver {
             (it.from to it.to) !in forbidden &&
                 apply(board, it).canonical() !in history }
         if (nonLooping.isNotEmpty()) viable = nonLooping
-        if (viable.isEmpty()) return null
+        // All-lines-die fallback (v0.19, Level 179 fresh): every
+        // first move is an immediate dead end in the model (blue
+        // consolidation reveals pink, but no pink destination
+        // yet — sack/cabinet unlocks are outside the model).
+        // Returning null stalled the agent; instead rank the
+        // dying moves and prefer reveal/consolidation with the
+        // highest transition (entropy) value. Anti-loop still
+        // applies when an alternative exists.
+        var allDie = false
+        if (viable.isEmpty()) {
+            allDie = true
+            val fresh = firstMoves.filter {
+                (it.from to it.to) !in forbidden &&
+                    apply(board, it).canonical() !in history }
+            viable = fresh.ifEmpty { firstMoves }
+        }
 
         data class State(val board: Board, val first: Move, val depth: Int,
                          val score: Double, val prev: Move?, val key: String,
@@ -789,8 +808,10 @@ object Solver {
             // A completing first move is exempt: it may unlock a
             // sack/rack phase, so its lines are not proven dead
             // (same rule as immediateDeadEnd).
-            val score = surviving ?:
-                if (completes(board, m)) peak else (peak - 1500.0)
+            val score = (surviving ?:
+                if (completes(board, m)) peak else (peak - 1500.0)) +
+                if (allDie) transitionAdjustment(board, m, apply(board, m)) * 2.0
+                else 0.0
             ScoredMove(m, score,
                 moveReasons(board, m, apply(board, m), targetColors) +
                     if (surviving == null && !completes(board, m))
