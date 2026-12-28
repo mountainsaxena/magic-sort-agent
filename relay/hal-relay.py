@@ -29,10 +29,36 @@ def load():
     return d["url"].rstrip("/"), d["token"]
 
 
+def curl_get(path):
+    """GET via curl (HTTP/2): large responses truncate through the VM
+    egress proxy under urllib (IncompleteRead on tail). Token goes via
+    curl config on stdin, never argv."""
+    url, token = load()
+    cfg = (f'url = "{url}{path}"\n'
+           f'header = "Authorization: Bearer {token}"\n'
+           f'header = "User-Agent: MagicSortAgent/0.3"\n'
+           f'fail\nsilent\nshow-error\n')
+    last_err = None
+    for attempt in range(4):
+        r = subprocess.run(["curl", "-K", "-"], input=cfg.encode(),
+                           capture_output=True, timeout=60)
+        if r.returncode == 0 and r.stdout:
+            return r.stdout
+        last_err = r.stderr.decode(errors="replace")[:300]
+        time.sleep(2)
+    print(f"curl GET {path} failed after retries: {last_err}", file=sys.stderr)
+    sys.exit(1)
+
+
 def call(method, path, body=None, raw=False):
+    if method == "GET" and body is None:
+        payload = curl_get(path)
+        if raw:
+            return payload, {}
+        return json.loads(payload.decode())
     url, token = load()
     data = None
-    headers = {"Authorization": f"Bearer {token}", "User-Agent": "MagicSortAgent/0.2"}
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "MagicSortAgent/0.3"}
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
@@ -79,7 +105,9 @@ def main():
     sub.add_parser("health")
     t = sub.add_parser("tail")
     t.add_argument("--since", type=int, default=0)
-    t.add_argument("--limit", type=int, default=50)
+    # Small pages: state events carry full samples; limit=50 responses
+    # truncated through the VM proxy (IncompleteRead). Page with --since.
+    t.add_argument("--limit", type=int, default=5)
     t.add_argument("--follow", action="store_true")
     t.add_argument("--seconds", type=int, default=120)
     f = sub.add_parser("frame")
@@ -110,7 +138,7 @@ def main():
         url, token = load()
         cfg = (f'url = "{url}/latest-frame"\n'
                f'header = "Authorization: Bearer {token}"\n'
-               f'header = "User-Agent: MagicSortAgent/0.2"\n'
+               f'header = "User-Agent: MagicSortAgent/0.3"\n'
                f'output = "{args.output}"\n')
         r = subprocess.run(["curl", "-sS", "-K", "-"], input=cfg.encode(),
                            capture_output=True, timeout=60)

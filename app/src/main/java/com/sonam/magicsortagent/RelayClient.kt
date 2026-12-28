@@ -181,7 +181,7 @@ object RelayClient {
         conn.requestMethod = method
         conn.connectTimeout = 8000; conn.readTimeout = 12000
         conn.setRequestProperty("Authorization", "Bearer ${RelayConfig.TOKEN}")
-        conn.setRequestProperty("User-Agent", "MagicSortAgent/0.2")
+        conn.setRequestProperty("User-Agent", "MagicSortAgent/0.3")
         return conn
     }
 

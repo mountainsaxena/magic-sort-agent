@@ -68,6 +68,79 @@ fun main(args: Array<String>) {
     }
     check("tagged bottle only-purple", r.bottles.getOrNull(4)?.bottle?.onlyColor == Palette.PURPLE,
         "onlyColor=${r.bottles.getOrNull(4)?.bottle?.onlyColor}")
+    check("rack targets old board", r.targetColors.toSet() == setOf(0, 2, 1),
+        "targets=${r.targetColors.map { Palette.name(it) }}")
+
+    // ---- v0.3: reload board (Sonam Dec 28 live run) ----
+    // v0.2 read covered=3 (purple/yellow/pink liquid bottle misread as
+    // sack), pink/green as hue312/hue78, tag color unreported, then
+    // stopped demanding a full-solution proof. Expected parse:
+    val r2 = readFixture("board-level174-reload.png")
+    println("note: ${r2.note}")
+    r2.bottles.forEachIndexed { i, b ->
+        println("reload bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} locked=${b.bottle?.locked} ${b.note}")
+    }
+    r2.obstacles.forEach { o ->
+        println("reload obstacle ${o.kind} targets=${o.targetColors.map { Palette.name(it) }} ${o.note}")
+    }
+    check("reload board detected", r2.screen == ScreenKind.BOARD, r2.note)
+    check("reload 8 bottles covered=2 empty=2 racks=2 ad=1",
+        r2.bottles.size == 8 &&
+            r2.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 2 &&
+            r2.bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE } == 2 &&
+            r2.obstacles.count { it.kind == ObjectKind.RACK } == 2 &&
+            r2.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r2.note)
+    // ids: orange2 red3 blue4 purple5 pink6 green7 yellow1; bottom->top
+    val expected2 = listOf(
+        listOf(2, 7, 4, 6),          // orange green blue pink
+        listOf(6, 1, 5, 5),          // pink yellow purple purple
+        emptyList(),
+        null,                        // covered sack
+        listOf(3, 4, 6, 5),          // red blue pink purple, red-tagged
+        listOf(4, 4, 5, 6),          // blue blue purple pink
+        emptyList(),
+        null                         // covered sack
+    )
+    expected2.forEachIndexed { i, exp ->
+        if (exp != null) {
+            val got = r2.bottles.getOrNull(i)?.bottle?.layers
+            check("reload bottle[$i] layers", got == exp,
+                "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+        }
+    }
+    check("reload tagged bottle tag=red", r2.bottles.getOrNull(4)?.bottle?.onlyColor == Palette.RED,
+        "onlyColor=${r2.bottles.getOrNull(4)?.bottle?.onlyColor}")
+    check("reload no false tags",
+        r2.bottles.filterIndexed { i, _ -> i != 4 }.all { it.bottle?.onlyColor == null },
+        "onlyColors=${r2.bottles.map { it.bottle?.onlyColor }}")
+    check("reload rack targets pink/blue/purple",
+        r2.targetColors.toSet() == setOf(Palette.PINK, 4, Palette.PURPLE),
+        "targets=${r2.targetColors.map { Palette.name(it) }}")
+    // Partial planner on the actual reload board must produce a legal
+    // progress move (v0.2 produced none).
+    run {
+        val board = r2.board!!
+        val pp = Solver.planProgress(board, r2.targetColors.toSet())
+        check("reload partial planner moves", pp != null,
+            "plan=${pp?.move} score=${pp?.score} before=${pp?.boardScoreBefore} after=${pp?.boardScoreAfter}")
+        if (pp != null) {
+            val legal = Solver.legalMoves(board).any {
+                it.from == pp.move.from && it.to == pp.move.to }
+            val after = Solver.apply(board, pp.move)
+            println("      reload first move: ${pp.move.from}->${pp.move.to} " +
+                "${Palette.name(pp.move.color)}x${pp.move.amount} reasons=${pp.alternatives.first().reasons}")
+            println("      alternatives: " + pp.alternatives.take(3).joinToString(" | ") {
+                "${it.move.from}->${it.move.to} ${Palette.name(it.move.color)} score=${"%.0f".format(it.score)}" })
+            check("reload first move legal + target color",
+                legal && pp.move.color in r2.targetColors,
+                "move=${pp.move} color=${Palette.name(pp.move.color)}")
+            check("reload sequence score improves on board",
+                pp.score > pp.boardScoreBefore,
+                "seq=${pp.score} before=${pp.boardScoreBefore} afterImmediate=${Solver.boardScore(after, r2.targetColors.toSet())}")
+        }
+    }
 
     // ---- v0.2: live-rendering robustness variants ----
     val boardImg = ImageIO.read(File(dir, "board-level174.png"))

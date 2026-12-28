@@ -31,7 +31,7 @@ class MainActivity : Activity() {
             setPadding(48, 64, 48, 48)
         }
         root.addView(TextView(this).apply {
-            text = "Magic Sort Agent v0.2"
+            text = "Magic Sort Agent v0.3"
             textSize = 26f
         })
         statusView = TextView(this).apply { textSize = 16f }

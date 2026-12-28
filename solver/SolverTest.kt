@@ -147,6 +147,102 @@ fun main() {
         check("partial pour amount", partial?.amount == 1, "moves=$moves")
     }
 
+    // 15. v0.3 partial planner: locked/unknown board still moves.
+    // Reload-board shape (ids: orange2 red3 blue4 purple5 pink6 green7 yellow1)
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(2, 7, 4, 6)),
+            Bottle(listOf(6, 1, 5, 5)),
+            Bottle(emptyList()),
+            Bottle(List(4) { UNKNOWN }, locked = true),
+            Bottle(listOf(3, 4, 6, 5), onlyColor = 3),
+            Bottle(listOf(4, 4, 5, 6)),
+            Bottle(emptyList()),
+            Bottle(List(4) { UNKNOWN }, locked = true)
+        ))
+        val targets = setOf(6, 4, 5)
+        val pp = Solver.planProgress(board, targets)
+        check("partial planner moves under uncertainty", pp != null,
+            "move=${pp?.move} seqScore=${pp?.score} before=${pp?.boardScoreBefore}")
+        if (pp != null) {
+            val legal = Solver.legalMoves(board).any {
+                it.from == pp.move.from && it.to == pp.move.to }
+            check("partial first move legal, rack-target color, sequence improves",
+                legal && pp.move.color in targets && pp.score > pp.boardScoreBefore,
+                "move=${pp.move} alternatives=${pp.alternatives.take(3).map { "${it.move}:${"%.0f".format(it.score)}" }}")
+            println("      partial alternatives: " + pp.alternatives.take(3).joinToString(" | ") {
+                "${it.move} score=${"%.0f".format(it.score)} ${it.reasons}" })
+        }
+    }
+    // 16. Simulated unlock: completion opens covered bottle, replan finishes.
+    run {
+        var board = Board(listOf(
+            Bottle(listOf(0, 0, 1, 1)),
+            Bottle(listOf(1, 1, 0, 0)),
+            Bottle(List(4) { UNKNOWN }, locked = true),
+            Bottle(emptyList())
+        ))
+        val history = HashSet<String>()
+        var unlocked = false; var moves = 0
+        while (!board.isGoal() && moves < 60) {
+            val move: Move? =
+                if (board.bottles.none { it.locked } && !board.hasUnknown) {
+                    (Solver.solve(board) as? SolveResult.Solved)?.moves?.firstOrNull()
+                } else Solver.planProgress(board, history = history)?.move
+            if (move == null) break
+            history.add(board.canonical())
+            val completedBefore = board.bottles.count { it.isFullSingleColor }
+            board = Solver.apply(board, move); moves++
+            val completedAfter = board.bottles.count { it.isFullSingleColor }
+            if (!unlocked && completedAfter > completedBefore &&
+                board.bottles.any { it.locked }) {
+                // Sack "1" unlocks on first completion; contents revealed.
+                board = Board(board.bottles.map {
+                    if (it.locked) Bottle(listOf(2, 2, 2, 2)) else it })
+                unlocked = true
+                println("      simulated unlock after $moves moves")
+            }
+        }
+        check("simulated unlock replans to goal", unlocked && board.isGoal(),
+            "unlocked=$unlocked goal=${board.isGoal()} moves=$moves")
+        if (!board.isGoal()) println(board)
+    }
+    // 17. Dead-end rules: completing move allowed even if board then has
+    // no legal moves (completion may unlock a sack); no-move board null.
+    run {
+        val board = boardOf(listOf(0, 0, 0, 1), listOf(1, 1, 1))
+        val pp = Solver.planProgress(board)
+        check("completing dead-end move allowed (unlock hypothesis)",
+            pp != null && pp.completesBottle, "plan=${pp?.move} completes=${pp?.completesBottle}")
+        val stuck = boardOf(listOf(0, 1), listOf(1, 0))
+        check("no legal move -> null", Solver.planProgress(stuck) == null)
+    }
+    // 18. Consolidation preferred over wasting an empty bottle.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(2, 0, 0)),
+            Bottle(listOf(1, 1, 0)),
+            Bottle(listOf(0, 1, 2, 2)),
+            Bottle(emptyList()),
+            Bottle(List(4) { UNKNOWN }, locked = true)
+        ))
+        val pp = Solver.planProgress(board)
+        check("consolidation preferred over empty-bottle waste",
+            pp != null && !board.bottles[pp.move.to].isEmpty,
+            "move=${pp?.move} alternatives=${pp?.alternatives?.take(3)?.map { "${it.move}:${"%.0f".format(it.score)}" }}")
+    }
+    // 19. Hidden-layer board: partial planner reveals instead of stopping.
+    run {
+        val board = boardOf(
+            listOf(UNKNOWN, UNKNOWN, 0, 0),
+            listOf(1, 1, 0, 0),
+            listOf(UNKNOWN, 1, 1, 0),
+            emptyList(), emptyList()
+        )
+        val pp = Solver.planProgress(board)
+        check("partial planner acts on hidden layers", pp != null, "move=${pp?.move}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

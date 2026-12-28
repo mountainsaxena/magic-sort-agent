@@ -167,6 +167,176 @@ object Solver {
         return SolveResult.NoSolution(expansions, System.currentTimeMillis() - t0)
     }
 
+    // ---------- uncertainty-aware partial planner (v0.3) ----------
+    //
+    // v0.2 demanded a full solution (or a proven-safe reveal) before moving.
+    // With covered sacks locked and their contents unknown that proof is
+    // impossible, so the agent did nothing on Level 174 — a regression vs
+    // human play, which pours to consolidate, completes a color (which
+    // presumably unlocks a sack tagged "1"), and replans after each reveal.
+    //
+    // planProgress instead beam-searches a short horizon for the best
+    // *progress* sequence under a heuristic and returns its FIRST move
+    // (plus scored alternatives for logging). The executor executes one
+    // move, re-reads the real board, and replans — uncertainty is resolved
+    // by acting, not by proof. It returns null only when no legal move
+    // exists or every legal move is an immediate dead end that does not
+    // complete a bottle (a completion may unlock a sack, changing the
+    // board, so it is never a "proven" dead end).
+
+    data class ScoredMove(val move: Move, val score: Double, val reasons: List<String>)
+    data class PartialPlan(
+        val move: Move,
+        val score: Double,                 // best sequence score starting with move
+        val boardScoreBefore: Double,
+        val boardScoreAfter: Double,       // immediate score after move
+        val completesBottle: Boolean,
+        val alternatives: List<ScoredMove> // best-first, includes chosen move
+    )
+
+    /** Heuristic board quality. Higher is better. Locked bottles and
+     *  unknown layers are neutral (unknown future), not penalized. */
+    fun boardScore(board: Board, targetColors: Set<Int> = emptySet()): Double {
+        var score = 0.0
+        val unlocked = board.bottles.filter { !it.locked }
+        val completed = unlocked.count { it.isFullSingleColor }
+        score += completed * 1000.0
+        // Extra for completing a rack-medallion target color.
+        score += unlocked.count { it.isFullSingleColor && it.top in targetColors } * 250.0
+
+        // Per-color consolidation: reward gathering a color into one bottle.
+        val colors = unlocked.flatMap { it.layers }.filter { it != UNKNOWN }.toSet()
+        for (c in colors) {
+            val best = unlocked.maxOfOrNull { b -> b.layers.count { it == c } } ?: 0
+            val w = if (c in targetColors) 22.0 else 11.0
+            score += best * best * w
+            // Same-color adjacency anywhere (segments of c merged).
+            var adj = 0
+            for (b in unlocked) for (i in 1 until b.layers.size)
+                if (b.layers[i] == c && b.layers[i - 1] == c) adj++
+            score += adj * (if (c in targetColors) 14.0 else 7.0)
+        }
+        for (b in unlocked) {
+            if (b.isSingleColor && !b.isFullSingleColor)
+                score += b.layers.size * b.layers.size * 9.0  // building a bottle
+            score -= (b.segments - 1).coerceAtLeast(0) * 13.0 // fragmentation
+            if (b.onlyColor != null) {
+                score += b.layers.count { it == b.onlyColor } * 30.0
+                score -= b.layers.count { it != UNKNOWN && it != b.onlyColor } * 60.0
+            }
+            // A buried unknown under a visible top is one pour from reveal.
+            if (b.layers.any { it == UNKNOWN } && b.top != UNKNOWN) score += 25.0
+        }
+        val empties = unlocked.count { it.isEmpty }
+        val unfinished = unlocked.any { !it.isEmpty && !it.isFullSingleColor }
+        if (unfinished) {
+            score += minOf(empties, 2) * 45.0
+            if (empties == 0) score -= 320.0  // no working space: danger
+        }
+        if (unfinished && legalMoves(board).isEmpty()) score -= 10000.0 // dead end
+        return score
+    }
+
+    private fun moveReasons(before: Board, move: Move, after: Board,
+                            targetColors: Set<Int>): List<String> {
+        val r = ArrayList<String>()
+        val dstAfter = after.bottles[move.to]
+        if (dstAfter.isFullSingleColor && !before.bottles[move.to].isFullSingleColor)
+            r.add("completes bottle ${move.to}" +
+                if (move.color in targetColors) " (rack target)" else " (may unlock sack)")
+        if (before.bottles[move.to].isEmpty) r.add("uses an empty bottle")
+        else r.add("consolidates color ${move.color} x${move.amount} onto matching top")
+        if (after.bottles[move.from].top == UNKNOWN) r.add("reveals hidden layer")
+        if (after.bottles[move.from].isEmpty && !before.bottles[move.from].isEmpty)
+            r.add("frees bottle ${move.from}")
+        if (move.color in targetColors) r.add("rack target color")
+        if (after.bottles.count { !it.locked && it.isEmpty } == 0 &&
+            after.bottles.any { !it.locked && !it.isEmpty && !it.isFullSingleColor })
+            r.add("WARNING: leaves no empty bottle")
+        return r
+    }
+
+    /**
+     * Best progress move under uncertainty. Beam search [maxDepth] pours
+     * deep; [history] holds canonical() states already visited this level
+     * (loop avoidance). Null only if no legal move, or every legal move
+     * is an immediate dead end without completing a bottle.
+     */
+    fun planProgress(
+        board: Board,
+        targetColors: Set<Int> = emptySet(),
+        history: Set<String> = emptySet(),
+        maxDepth: Int = 8,
+        beamWidth: Int = 300
+    ): PartialPlan? {
+        val firstMoves = legalMoves(board)
+        if (firstMoves.isEmpty()) return null
+        val before = boardScore(board, targetColors)
+
+        fun completes(b: Board, m: Move): Boolean =
+            apply(b, m).bottles[m.to].isFullSingleColor && !b.bottles[m.to].isFullSingleColor
+        fun immediateDeadEnd(b: Board, m: Move): Boolean {
+            val after = apply(b, m)
+            val unfinished = after.bottles.any {
+                !it.locked && !it.isEmpty && !it.isFullSingleColor }
+            return unfinished && legalMoves(after).isEmpty() && !completes(b, m)
+        }
+        val viable = firstMoves.filter { !immediateDeadEnd(board, it) }
+        if (viable.isEmpty()) return null
+
+        data class State(val board: Board, val first: Move, val depth: Int,
+                         val score: Double, val prev: Move?)
+        fun stateScore(b: Board, depth: Int): Double {
+            var s = boardScore(b, targetColors) - depth * 2.0
+            if (b.canonical() in history) s -= 600.0
+            return s
+        }
+        var frontier = viable.map { m ->
+            val after = apply(board, m)
+            State(after, m, 1, stateScore(after, 1), m)
+        }
+        val bestByFirst = HashMap<Move, Double>()
+        for (s in frontier) bestByFirst[s.first] =
+            maxOf(bestByFirst[s.first] ?: Double.NEGATIVE_INFINITY, s.score)
+        var depth = 1
+        while (depth < maxDepth && frontier.isNotEmpty()) {
+            val next = ArrayList<State>()
+            for (s in frontier) {
+                for (m in legalMoves(s.board)) {
+                    val prev = s.prev
+                    if (prev != null && m.from == prev.to && m.to == prev.from) continue
+                    if (immediateDeadEnd(s.board, m)) continue
+                    val after = apply(s.board, m)
+                    val sc = stateScore(after, depth + 1)
+                    next.add(State(after, s.first, depth + 1, sc, m))
+                    if (sc > (bestByFirst[s.first] ?: Double.NEGATIVE_INFINITY))
+                        bestByFirst[s.first] = sc
+                }
+            }
+            if (next.isEmpty()) break
+            // Beam: best states, deduped by canonical form.
+            val seen = HashSet<String>()
+            frontier = next.sortedByDescending { it.score }
+                .filter { seen.add(it.board.canonical()) }
+                .take(beamWidth)
+            depth++
+        }
+        val alternatives = viable.map { m ->
+            ScoredMove(m, bestByFirst[m] ?: stateScore(apply(board, m), 1),
+                moveReasons(board, m, apply(board, m), targetColors))
+        }.sortedByDescending { it.score }
+        val chosen = alternatives.first()
+        val after = apply(board, chosen.move)
+        return PartialPlan(
+            move = chosen.move,
+            score = chosen.score,
+            boardScoreBefore = before,
+            boardScoreAfter = boardScore(after, targetColors),
+            completesBottle = completes(board, chosen.move),
+            alternatives = alternatives
+        )
+    }
+
     /**
      * Hidden-layer handling: find a shortest legal sequence after which a
      * previously hidden layer becomes the top of its bottle (i.e. gets

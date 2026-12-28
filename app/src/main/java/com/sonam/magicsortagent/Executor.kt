@@ -29,6 +29,15 @@ import java.util.concurrent.TimeUnit
  * tolerance, and a no-change retry (up to 3 attempts, escalating waits)
  * before declaring divergence.
  *
+ * v0.3 uncertainty handling: v0.2 demanded a full solution / proven-safe
+ * reveal before moving; with covered sacks locked that proof is impossible
+ * and it did nothing (Sonam: "a regression"). Now: exact solver only on
+ * fully-known boards; otherwise Solver.planProgress picks ONE progress
+ * move (complete > consolidate rack targets > preserve empty > reveal),
+ * executor re-reads and replans after every pour/unlock. Stuck guards:
+ * 200-move cap, exact-state loop, 30 moves without heuristic progress —
+ * each stops with agent_stuck + frame to relay.
+ *
  * Safety rules (hard):
  *  - Taps only at freshly detected tappable bottle centers, only while the
  *    game is foreground (re-checked in AgentAccessibilityService.tap).
@@ -48,6 +57,14 @@ class Executor(private val context: Context) {
     @Volatile private var overrideMove: Pair<Int, Int>? = null
     @Volatile private var lastBoardHash: Int = 0
     private var identityFailStreak = 0
+    // v0.3 partial-plan loop state: visited states (loop avoidance),
+    // progress tracking (stuck detection), unlock observation.
+    private val history = HashSet<String>()
+    private val stateVisits = HashMap<String, Int>()
+    private var bestScore = Double.NEGATIVE_INFINITY
+    private var movesSinceBest = 0
+    private var prevCovered = -1
+    private var prevCompleted = -1
 
     val isRunning get() = thread?.isAlive == true && !stopRequested
 
@@ -69,7 +86,8 @@ class Executor(private val context: Context) {
         AgentBus.log("Executor stopping: $reason")
         val stuck = reason.contains("diverged") || reason.contains("no effect") ||
             reason.contains("identity") || reason.contains("not recognized") ||
-            reason.contains("unsolvable") || reason.contains("no safe")
+            reason.contains("unsolvable") || reason.contains("no safe") ||
+            reason.contains("stuck") || reason.contains("move cap")
         RelayClient.event(if (stuck) "agent_stuck" else "agent_stopped",
             "stopped: $reason")
     }
@@ -128,7 +146,7 @@ class Executor(private val context: Context) {
     private fun runLoop() {
         try {
             var movesMade = 0
-            while (!stopRequested && movesMade < 300) {
+            while (!stopRequested && movesMade < 200) {
                 while (paused && !stopRequested) sleep(300)
                 if (stopRequested) break
                 val reading = captureAndRead() ?: run {
@@ -164,6 +182,48 @@ class Executor(private val context: Context) {
                     return
                 }
 
+                // Unlock-hypothesis observation: completing a bottle may
+                // unlock a covered sack tagged "1". Log what actually
+                // happens and adapt (keep consolidating/completing) either
+                // way; never assume.
+                val coveredNow = reading.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE }
+                val completedNow = board.bottles.count { !it.locked && it.isFullSingleColor }
+                if (prevCovered >= 0 && coveredNow < prevCovered)
+                    AgentBus.log("Unlock observed: covered $prevCovered -> $coveredNow " +
+                        "(completed bottles=$completedNow) — replanning with revealed bottle")
+                if (prevCompleted >= 0 && completedNow > prevCompleted && coveredNow == prevCovered && coveredNow > 0)
+                    AgentBus.log("Completion did not unlock a sack (covered still $coveredNow) — " +
+                        "unlock rule differs or needs more completions; continuing to consolidate")
+                prevCovered = coveredNow; prevCompleted = completedNow
+
+                // Stuck detection: exact-state loops + no heuristic progress.
+                val canon = board.canonical()
+                val visits = (stateVisits[canon] ?: 0) + 1
+                stateVisits[canon] = visits
+                if (visits >= 4) {
+                    sendFrameForce("stuck-state-loop")
+                    stop("stuck: same board state seen $visits times — loop; frame sent to relay")
+                    return
+                }
+                val scoreNow = Solver.boardScore(board, reading.targetColors.toSet())
+                if (scoreNow > bestScore + 1.0) { bestScore = scoreNow; movesSinceBest = 0 }
+                else if (movesMade > 0) movesSinceBest++
+                if (movesSinceBest > 30) {
+                    sendFrameForce("stuck-no-progress")
+                    stop("stuck: no progress in $movesSinceBest moves (best score " +
+                        "${"%.0f".format(bestScore)}) — frame sent to relay")
+                    return
+                }
+                // All visible bottles done but sacks still locked: nothing
+                // legal to pour; unlock mechanic needs Sonam/HAL eyes.
+                if (coveredNow > 0 && board.bottles.all {
+                        it.locked || it.isEmpty || it.isFullSingleColor }) {
+                    sendFrameForce("stuck-visible-complete-sacks-locked")
+                    stop("stuck: visible bottles complete but $coveredNow covered sack(s) " +
+                        "still locked — unlock rule not observed; frame sent to relay")
+                    return
+                }
+
                 val override = overrideMove
                 val plan: List<Move> = if (override != null) {
                     overrideMove = null
@@ -181,41 +241,38 @@ class Executor(private val context: Context) {
                         continue
                     }
                     listOf(Move(f, t, amount, board.bottles[f].top ?: -1))
-                } else if (board.hasUnknown) {
-                    val reveal = Solver.planReveal(board)
-                    if (reveal != null) {
-                        AgentBus.log("Reveal plan: ${describeMoves(reveal)}"); reveal
-                    } else {
-                        val visible = Board(board.bottles.map {
-                            if (it.locked) it.copy(layers = emptyList()) else it
-                        })
-                        when (val r = Solver.solve(visible)) {
-                            is SolveResult.Solved -> {
-                                if (r.moves.isEmpty()) {
-                                    stop("visible board done but covered bottles remain locked — unlock mechanic not yet modeled")
-                                    return
-                                }
-                                AgentBus.log("Visible-board plan (covered locked): ${r.moves.size} moves")
-                                r.moves
-                            }
-                            else -> {
-                                stop("no safe reveal/unlock plan as read ($r) — not wasting a life")
-                                return
-                            }
-                        }
-                    }
-                } else {
+                } else if (!board.hasUnknown && board.bottles.none { it.locked }) {
+                    // Fully known board: exact solver first. If it cannot
+                    // prove a solution (misread / cap), fall back to the
+                    // partial planner instead of doing nothing — acting
+                    // and re-reading resolves uncertainty.
                     when (val r = Solver.solve(board)) {
                         is SolveResult.Solved -> {
                             AgentBus.log("Solution: ${r.moves.size} moves (${r.expansions} expansions, ${r.millis}ms)")
                             r.moves
                         }
-                        is SolveResult.NoSolution -> { stop("board unsolvable as read — likely misread; not wasting a life"); return }
-                        is SolveResult.CapExceeded -> { stop("solver cap exceeded — not starting moves I can't finish"); return }
-                        SolveResult.NeedsReveal -> { stop("unexpected NeedsReveal"); return }
+                        else -> {
+                            AgentBus.log("Full solve unavailable ($r) — partial planner instead")
+                            partialPlan(board, reading) ?: run {
+                                sendFrameForce("stuck-no-progress-move")
+                                stop("stuck: no legal progress move (full solve: $r) — frame sent to relay")
+                                return
+                            }
+                        }
+                    }
+                } else {
+                    // Uncertainty (covered sacks / hidden layers): v0.3
+                    // partial planner. One progress move, re-read, replan.
+                    // Never demands proof of full solvability.
+                    partialPlan(board, reading) ?: run {
+                        sendFrameForce("stuck-no-progress-move")
+                        stop("stuck: no legal progress move under uncertainty " +
+                            "(covered/hidden remain) — frame sent to relay")
+                        return
                     }
                 }
                 if (plan.isEmpty()) { stop("empty plan"); return }
+                history.add(board.canonical())
                 val move = plan.first()
                 val expectedSrc = board.bottles[move.from]
                 val expectedDst = board.bottles[move.to]
@@ -323,13 +380,42 @@ class Executor(private val context: Context) {
                 }
                 // outcome verified/unlock/identity -> loop replans from fresh read
             }
-            if (!stopRequested) stop("move guard reached")
+            if (!stopRequested) {
+                sendFrameForce("stuck-move-cap")
+                stop("move cap 200 reached — stuck guard; frame sent to relay")
+            }
         } catch (e: Exception) {
             AgentBus.log("Executor error: ${e.message}")
             RelayClient.event("agent_stuck", "executor error: ${e.message}")
         } finally {
             AgentBus.running = false
         }
+    }
+
+    /** v0.3 uncertainty-aware partial plan: log chosen move, heuristic
+     *  scores and top alternatives with reasons; return single move. */
+    private fun partialPlan(board: Board, reading: BoardReading): List<Move>? {
+        val pp = Solver.planProgress(board, reading.targetColors.toSet(), history)
+            ?: return null
+        val alt = pp.alternatives.take(3).joinToString(" | ") { sm ->
+            "${sm.move.from}->${sm.move.to} ${Palette.name(sm.move.color)}x${sm.move.amount} " +
+                "score=${"%.0f".format(sm.score)} [${sm.reasons.joinToString("; ")}]"
+        }
+        AgentBus.log("Partial plan (uncertainty): board score " +
+            "${"%.0f".format(pp.boardScoreBefore)} -> ${"%.0f".format(pp.boardScoreAfter)} " +
+            "immediate, best sequence ${"%.0f".format(pp.score)}" +
+            (if (pp.completesBottle) ", COMPLETES a bottle (watch for sack unlock)" else "") +
+            "\n  alternatives: $alt")
+        RelayClient.event("partial_plan",
+            "move ${pp.move.from}->${pp.move.to} ${Palette.name(pp.move.color)}x${pp.move.amount}",
+            JSONObject()
+                .put("boardScoreBefore", pp.boardScoreBefore)
+                .put("boardScoreAfter", pp.boardScoreAfter)
+                .put("sequenceScore", pp.score)
+                .put("completesBottle", pp.completesBottle)
+                .put("targetColors", JSONArray(reading.targetColors.map { Palette.name(it) }))
+                .put("alternatives", alt))
+        return listOf(pp.move)
     }
 
     private fun describeMoves(moves: List<Move>): String =
@@ -356,6 +442,7 @@ class Executor(private val context: Context) {
         RelayClient.event("state", reading.note, JSONObject()
             .put("board", Palette.describeBoard(board))
             .put("bottles", bottles)
+            .put("targetColors", JSONArray(reading.targetColors.map { Palette.name(it) }))
             .put("obstacles", JSONArray(reading.obstacles.map { it.kind.name })))
         if (changed) sendFrameForce("state-change")
         else maybePeriodicFrame()

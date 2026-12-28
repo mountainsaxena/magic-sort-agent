@@ -50,7 +50,9 @@ data class DetectedObject(
     val left: Int, val top: Int, val right: Int, val bottom: Int,
     val bottle: Bottle? = null,          // non-null for bottle kinds
     val note: String = "",
-    val samples: List<LayerSample> = emptyList()
+    val samples: List<LayerSample> = emptyList(),
+    /** Rack medallion target colors (RACK only). */
+    val targetColors: List<Int> = emptyList()
 ) {
     val centerX get() = (left + right) / 2f
     val centerY get() = (top + bottom) / 2f
@@ -64,7 +66,9 @@ data class BoardReading(
     val board: Board?,                    // bottles only, row-major order
     val bottles: List<DetectedObject>,    // aligned with board.bottles
     val obstacles: List<DetectedObject>,  // racks / ad bottle / other: never tap
-    val note: String
+    val note: String,
+    /** Rack medallion colors (planner targets), empty if unreadable. */
+    val targetColors: List<Int> = emptyList()
 )
 
 /** Named palette calibrated from the Level 174 fixture. Ids are stable so
@@ -75,17 +79,43 @@ data class BoardReading(
  *  bucket (100+hue/6) so the same new color reads identically frame to
  *  frame and the solver can still reason about it. */
 object Palette {
-    val names = listOf("brown", "yellow", "orange", "red", "blue", "purple")
-    private val rgb = listOf(
-        intArrayOf(113, 50, 43),   // brown
-        intArrayOf(253, 191, 12),  // yellow
-        intArrayOf(228, 88, 0),    // orange
-        intArrayOf(194, 5, 3),     // red
-        intArrayOf(21, 22, 190),   // blue
-        intArrayOf(94, 30, 142)    // purple
+    // Ids 0-5 are the original fixture colors (stable); 6+ added v0.3 from
+    // the reload board (pink/green read as hue312/hue78 in v0.2) plus
+    // likely game colors. Achromatic ids (gray/white/black) are named for
+    // logging but excluded from match(): matching them would turn empty
+    // glass / hidden "?" layers into "liquid".
+    val names = listOf(
+        "brown", "yellow", "orange", "red", "blue", "purple",
+        "pink", "green", "light-blue", "teal", "lime", "magenta", "gold",
+        "gray", "white", "black"
     )
+    private val rgb = listOf(
+        intArrayOf(113, 50, 43),   // 0 brown
+        intArrayOf(253, 191, 12),  // 1 yellow
+        intArrayOf(228, 88, 0),    // 2 orange
+        intArrayOf(194, 5, 3),     // 3 red
+        intArrayOf(21, 22, 190),   // 4 blue
+        intArrayOf(94, 30, 142),   // 5 purple
+        intArrayOf(254, 112, 216), // 6 pink
+        intArrayOf(113, 165, 2),   // 7 green
+        intArrayOf(70, 170, 240),  // 8 light-blue
+        intArrayOf(0, 160, 160),   // 9 teal
+        intArrayOf(175, 225, 55),  // 10 lime
+        intArrayOf(215, 0, 175),   // 11 magenta
+        intArrayOf(195, 145, 35),  // 12 gold
+        intArrayOf(140, 140, 145), // 13 gray (named only)
+        intArrayOf(245, 245, 245), // 14 white (named only)
+        intArrayOf(25, 25, 30)     // 15 black (named only)
+    )
+    // Gold (12) also named-only: it steals desaturated yellow/orange
+    // cluster centroids (fixture desat variant) and gold is trim/tag
+    // color, not a liquid color in observed levels.
+    private val matchable = (0..11).toList()
+    const val RED = 3
     const val PURPLE = 5
     const val YELLOW = 1
+    const val PINK = 6
+    const val GREEN = 7
 
     fun name(id: Int): String = when {
         id == UNKNOWN -> "?"
@@ -135,7 +165,7 @@ object Palette {
      *  or the best match is ambiguous. [maxScore] is live-calibratable. */
     fun match(r: Int, g: Int, b: Int, maxScore: Double = 85.0): Match {
         var best = -1; var bestS = Double.MAX_VALUE; var secondS = Double.MAX_VALUE
-        for (i in rgb.indices) {
+        for (i in matchable) {
             val s = colorScore(r, g, b, rgb[i][0], rgb[i][1], rgb[i][2])
             if (s < bestS) { secondS = bestS; bestS = s; best = i }
             else if (s < secondS) secondS = s
@@ -336,11 +366,13 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 "bottle count ${bottles.size} outside ${cal.minBottles}..${cal.maxBottles}; objects=${objects.map { it.kind }}")
         }
         val board = Board(bottles.map { it.bottle!! })
+        val targets = obstacles.flatMap { it.targetColors }.distinct()
         val note = "bottles=${bottles.size} covered=${bottles.count { it.kind == ObjectKind.COVERED_BOTTLE }} " +
             "empty=${bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE }} " +
             "racks=${obstacles.count { it.kind == ObjectKind.RACK }} " +
-            "ad=${obstacles.count { it.kind == ObjectKind.AD_BOTTLE }}"
-        return BoardReading(ScreenKind.BOARD, board, bottles, obstacles, note)
+            "ad=${obstacles.count { it.kind == ObjectKind.AD_BOTTLE }}" +
+            if (targets.isNotEmpty()) " targets=${targets.joinToString(",") { Palette.name(it) }}" else ""
+        return BoardReading(ScreenKind.BOARD, board, bottles, obstacles, note, targets)
     }
 
     /** Home: purple bottom nav bar + big purple Level button above it. */
@@ -495,13 +527,81 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         }
     }
 
+    /** Rack medallion target colors: each medallion is a colored ring
+     *  around a cream disc. Find cream components inside the rack, then
+     *  vote palette colors on an annulus around each disc centroid.
+     *  Best-effort: unreadable racks return empty and planning proceeds
+     *  without targets. Racks themselves are never tapped. */
+    private fun readRackTargets(c: Comp, px: (Int, Int) -> Int): List<Int> {
+        val step = 3
+        val gw = (c.right - c.left) / step; val gh = (c.bottom - c.top) / step
+        if (gw <= 0 || gh <= 0) return emptyList()
+        val cream = BooleanArray(gw * gh)
+        for (gy in 0 until gh) for (gx in 0 until gw) {
+            val col = px(c.left + gx * step, c.top + gy * step)
+            val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
+            cream[gy * gw + gx] = r > 200 && g > 185 && b > 150 &&
+                saturation(r, g, b) < 0.35f
+        }
+        val seen = BooleanArray(gw * gh)
+        val targets = ArrayList<Int>()
+        val stack = ArrayDeque<Int>()
+        for (i in cream.indices) {
+            if (!cream[i] || seen[i]) continue
+            var area = 0; var sumX = 0.0; var sumY = 0.0
+            var minX = gw; var maxX = 0; var minY = gh; var maxY = 0
+            stack.clear(); stack.add(i); seen[i] = true
+            while (stack.isNotEmpty()) {
+                val cur = stack.removeLast()
+                val cx = cur % gw; val cy = cur / gw
+                area++; sumX += cx; sumY += cy
+                if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
+                for ((dx, dy) in DIRS) {
+                    val nx = cx + dx; val ny = cy + dy
+                    if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue
+                    val ni = ny * gw + nx
+                    if (cream[ni] && !seen[ni]) { seen[ni] = true; stack.add(ni) }
+                }
+            }
+            val discW = (maxX - minX + 1) * step; val discH = (maxY - minY + 1) * step
+            // Medallion cream disc: roughly round, tens of px across.
+            if (area < 60 || discW < 35 || discH < 35) continue
+            if (discW > (c.right - c.left) * 0.55 || discH > (c.bottom - c.top) * 0.45) continue
+            val centerX = c.left + (sumX / area) * step
+            val centerY = c.top + (sumY / area) * step
+            val discR = max(discW, discH) / 2.0
+            val votes = HashMap<Int, Int>()
+            for (ring in listOf(1.25, 1.45, 1.65)) {
+                val radius = discR * ring
+                for (deg in 0 until 360 step 6) {
+                    val rad = Math.toRadians(deg.toDouble())
+                    val x = (centerX + radius * Math.cos(rad)).toInt()
+                    val y = (centerY + radius * Math.sin(rad)).toInt()
+                    if (x !in c.left until c.right || y !in c.top until c.bottom) continue
+                    val col = px(x, y)
+                    val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
+                    if (saturation(r, g, b) < 0.35f) continue
+                    val m = Palette.match(r, g, b, 70.0)
+                    if (m.id < 100 && m.score <= 70.0)
+                        votes[m.id] = (votes[m.id] ?: 0) + 1
+                }
+            }
+            val best = votes.maxByOrNull { it.value }
+            if (best != null && best.value >= 18) targets.add(best.key)
+        }
+        return targets.distinct()
+    }
+
     private fun classify(c: Comp, w: Int, h: Int, px: (Int, Int) -> Int,
                          medianH: Int, narrowW: Int, bg: IntArray): DetectedObject {
         val cw = c.right - c.left; val ch = c.bottom - c.top
         // Rack: much wider than a bottle.
         if (cw > narrowW * 1.7 && cw > w * 0.17) {
+            val targets = readRackTargets(c, px)
             return DetectedObject(ObjectKind.RACK, c.left, c.top, c.right, c.bottom,
-                note = "rack/medallions: never tap")
+                note = "rack/medallions targets=${targets.joinToString(",") { Palette.name(it) }}: never tap",
+                targetColors = targets)
         }
         // Ad/reward mini bottle: much shorter than a real bottle.
         if (ch < medianH * 0.62) {
@@ -511,8 +611,15 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         if (cw > narrowW * 1.7) {
             return DetectedObject(ObjectKind.OTHER, c.left, c.top, c.right, c.bottom, note = "wide object")
         }
-        // Interior statistics.
-        var purple = 0; var gold = 0; var liquid = 0; var total = 0; var creamTag = 0; var tagPurple = 0
+        // Interior statistics, incl. purple fraction in the BOTTOM third.
+        // v0.3: a liquid bottle with purple top layers + a yellow layer
+        // (reload board bottle[1]: pink/yellow/purple/purple) passed the
+        // old purpleFrac>0.38 + gold test and was misread as a covered
+        // sack (covered=3). Sack fabric is purple full-height, incl. the
+        // bottom third (~1.0); that bottle's bottom third is pink/yellow
+        // (~0.0). Bottom-third purple is the discriminator.
+        var purple = 0; var gold = 0; var liquid = 0; var total = 0
+        var bottomPurple = 0; var bottomTotal = 0
         var y = c.top + ch / 8
         while (y < c.bottom - ch / 20) {
             var x = c.left + cw * 28 / 100
@@ -521,7 +628,12 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
                 total++
                 val (hue, sat, _) = Palette.hsv(r, g, b)
-                if (hue in 245.0..305.0 && sat > 0.30 && b > r && b > g) purple++
+                val isPurple = hue in 245.0..305.0 && sat > 0.30 && b > r && b > g
+                if (isPurple) purple++
+                if (y >= c.top + ch * 2 / 3) {
+                    bottomTotal++
+                    if (isPurple) bottomPurple++
+                }
                 if (hue in 32.0..58.0 && sat > 0.50 && r > 115) gold++ // yellow/gold tag
                 if (Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55 &&
                     Palette.match(r, g, b, cal.paletteMaxScore).score <= cal.paletteMaxScore) liquid++
@@ -529,25 +641,38 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             }
             y += 4
         }
-        // Cream tag at upper-right of neck (tagged bottle).
+        // Cream tag at upper-right of neck (tagged bottle). v0.3: pink top
+        // layers produced cream=38-40 false positives at threshold 25;
+        // a real tag reads ~70 (step-3 samples). Tag COLOR is read from
+        // the saturated icon pixels inside the cream tag's bbox (red on
+        // the reload board, purple on the first fixture) — v0.2 hardcoded
+        // purple whenever any purple was near the neck.
+        var creamTag = 0
+        var creamMinX = Int.MAX_VALUE; var creamMaxX = 0
+        var creamMinY = Int.MAX_VALUE; var creamMaxY = 0
         var ty = c.top
         while (ty < c.top + ch / 4) {
             var tx = c.left + cw * 3 / 5
             while (tx < c.right) {
                 val col = px(tx, ty)
                 val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
-                if (r > 195 && g > 170 && b > 130) creamTag++
-                val (hue, sat, _) = Palette.hsv(r, g, b)
-                if (hue in 245.0..305.0 && sat > 0.30 && b > r) tagPurple++
+                if (r > 195 && g > 170 && b > 130) {
+                    creamTag++
+                    if (tx < creamMinX) creamMinX = tx; if (tx > creamMaxX) creamMaxX = tx
+                    if (ty < creamMinY) creamMinY = ty; if (ty > creamMaxY) creamMaxY = ty
+                }
                 tx += 3
             }
             ty += 3
         }
         val purpleFrac = if (total == 0) 0f else purple.toFloat() / total
+        val bottomPurpleFrac =
+            if (bottomTotal == 0) 0f else bottomPurple.toFloat() / bottomTotal
         val liquidFrac = if (total == 0) 0f else liquid.toFloat() / total
 
-        // Covered sack: mostly purple fabric + gold "1" tag.
-        if (purpleFrac > 0.38f && gold > 15) {
+        // Covered sack: purple fabric full-height (incl. bottom third)
+        // + gold "1" tag.
+        if (purpleFrac > 0.50f && bottomPurpleFrac > 0.50f && gold > 15) {
             return DetectedObject(ObjectKind.COVERED_BOTTLE, c.left, c.top, c.right, c.bottom,
                 bottle = Bottle(List(cal.capacity) { UNKNOWN }, cal.capacity, locked = true),
                 note = "covered sack (tag 1): locked until uncovered")
@@ -558,8 +683,37 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 bottle = Bottle(emptyList(), cal.capacity), note = "empty")
         }
         val samples = sampleLayers(c, px, bg)
-        val tagged = creamTag > 25
-        val onlyColor = if (tagged && tagPurple > 8) Palette.PURPLE else null
+        val tagged = creamTag > 55
+        val onlyColor = if (tagged) {
+            // Vote palette colors over saturated pixels inside the cream
+            // tag bbox; the icon glyph is the only strongly colored thing
+            // there besides the dark neck glass (which matches nothing
+            // closely). Require a clear winner, else unknown tag color.
+            val votes = HashMap<Int, Int>()
+            var vy = creamMinY
+            while (vy <= creamMaxY) {
+                var vx = creamMinX
+                while (vx <= creamMaxX) {
+                    val col = px(vx, vy)
+                    val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
+                    if (saturation(r, g, b) > 0.60f && maxOf(r, g, b) > 70) {
+                        val m = Palette.match(r, g, b, 70.0)
+                        // Exclude brown (rope/shadow; dark-red icon pixels
+                        // match it), light-blue (neck glass highlight) and
+                        // gold (tag trim) — artifacts, not icon colors.
+                        if (m.id < 100 && m.score <= 70.0 &&
+                            m.id != 0 && m.id != 8 && m.id != 12)
+                            votes[m.id] = (votes[m.id] ?: 0) + 1
+                    }
+                    vx += 2
+                }
+                vy += 2
+            }
+            val ranked = votes.entries.sortedByDescending { it.value }
+            if (ranked.isNotEmpty() && ranked[0].value >= 12 &&
+                (ranked.size == 1 || ranked[0].value > ranked[1].value * 1.3))
+                ranked[0].key else null
+        } else null
         // Layers list is mutable and filled by resolveColors after adaptive
         // clustering across the whole frame.
         val layers = samples.map { UNKNOWN }.toMutableList()

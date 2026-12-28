@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.2)
+# Magic Sort Agent (v0.3)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -22,8 +22,11 @@ cost no lives. **The agent still never spends coins.**
   or anything outside freshly detected tappable bottles.
 - **Home screen**: recognized (Level button + bottom nav) and not tapped,
   unless Sonam explicitly arms one Level-button tap in the agent app.
-- **Lives**: a move is made only with a full solution in hand, or a safe
-  reveal plan for hidden layers. Unsolvable-as-read => stop, don't burn a life.
+- **Lives / uncertainty (v0.3)**: exact solver on fully-known boards;
+  under uncertainty (covered sacks, hidden layers) a partial planner makes
+  ONE progress move at a time and replans after every reveal/unlock — it
+  never demands proof of full solvability before acting. It stops only
+  when no legal progress move exists, or stuck guards trip.
 - **Divergence stops**: popup/ad/misread/content mismatch => stop and
   report with a debug dump, never tap blind. Unlock/reveal changes are
   detected and replanned from fresh state.
@@ -84,7 +87,7 @@ rules need observation on-device; the executor logs unlock-like transitions.
 
 ## Install (sideload)
 
-1. Copy `magic-sort-agent.apk` to the Pixel, tap to install (allow
+1. Copy `magicsortagent03.apk` to the Pixel, tap to install (allow
    install-from-unknown-apps for your file manager if prompted).
 2. Open **Magic Sort Agent**, grant in order:
    1. Accessibility — enable "Magic Sort Agent tap service"
@@ -226,7 +229,7 @@ Relay status shows in the agent app ("Relay: connected ✓").
 
 ## Known limits (honest)
 
-- **v0.2 untested on-device**: tap timing/retry, relay from the phone,
+- **v0.3 untested on-device** (v0.2 relay/grants/detection confirmed live): tap timing/retry, relay from the phone,
   and detection under real rendering still need the live retest.
   Ad-bottle detection is intermittent under dark/scaled variants (it is
   filtered out entirely then — never tapped either way).
@@ -235,7 +238,59 @@ Relay status shows in the agent app ("Relay: connected ✓").
 - Short/refill tubes, curtains, ice, locked slots beyond covered sacks:
   not yet modeled; unknown objects classify as obstacles and the agent
   stops rather than guessing.
-- Color palette covers the 6 fixture colors; new colors read as UNKNOWN
-  until added to `Palette` (safe failure, stops instead of misplaying).
+- Color palette: 12 matchable named colors (brown/yellow/orange/red/blue/
+  purple/pink/green/light-blue/teal/lime/magenta); gold/gray/white/black
+  named-only. Unseen colors get stable synthetic hue ids the solver can
+  still reason about.
 - Level-complete / reward / ad screens: agent stops; Sonam dismisses.
   It never taps ads or purchases, by design.
+
+
+## v0.3: uncertainty handling (Dec 28, 2026)
+
+Sonam, after the v0.2 live run: "this version is not dealing with
+uncertainty really well. Some things will be revealed once you start
+pouring things. So this is actually a regression." Correct: v0.2 demanded
+a full solution / proven-safe reveal before moving; with covered sacks
+locked and contents unknown that proof is impossible, so it stopped
+("no safe reveal/unlock plan") and did nothing.
+
+- **Partial planner** (`Solver.planProgress`): beam search (depth 8,
+  width 300) over pour sequences scored by heuristic — completed bottles
+  (>> rack-medallion target colors) > color consolidation/adjacency >
+  single-color building > preserving an empty bottle > revealing hidden
+  layers; fragmentation, no-empty, dead ends and revisited states
+  penalized. Returns the first move plus scored alternatives with reasons
+  (logged + relay `partial_plan` event). Executor executes ONE move,
+  re-reads, replans. Null only if no legal move or every move is an
+  immediate dead end that does not complete a bottle (a completion may
+  unlock a sack, so it is never a proven dead end).
+- **Unlock hypothesis explicit**: completing a bottle may unlock a sack
+  tagged "1". Executor logs covered/completed transitions after every
+  move ("Unlock observed" vs "Completion did not unlock a sack —
+  continuing to consolidate") and adapts from observation.
+- **Rack medallion targets read**: cream-disc detection + annulus color
+  vote per medallion; targets feed the planner (reload board:
+  pink/blue/purple). Unreadable racks => plan without targets.
+- **Detection fixes on the reload board** (`fixtures/board-level174-reload.png`):
+  covered=3 was a purple/yellow/pink liquid bottle misread as a sack —
+  sack test now requires purple in the bottom third (fabric full-height).
+  Pink/green added to palette (were hue312/hue78) plus light-blue/teal/
+  lime/magenta; gold/gray/white/black named-only. Tag detection: cream
+  threshold raised (pink tops false-positived) and tag COLOR read from
+  the icon pixels inside the cream tag (red on reload board, purple on
+  first fixture; v0.2 hardcoded purple).
+- **Stuck guards**: 200-move cap, exact-state loop (4 visits), 30 moves
+  without heuristic progress, visible-complete-but-sacks-locked — each
+  stops with `agent_stuck` + frame to relay. Local STOP still latches;
+  never coins/boosters/ad.
+- **Relay tail**: `hal-relay.py tail` defaults to limit=5 pages and GETs
+  via curl (urllib truncated large responses through the VM proxy —
+  IncompleteRead). Verified live against the relay.
+
+On the reload board the planner's first move is purple x2 into an empty
+bottle, with a beam sequence completing the three rack-target colors
+(pink/blue/purple) within the horizon. Retest: install
+`magicsortagent03.apk` over v0.2 (grants persist), open a level, Start;
+watch the log for "Partial plan (uncertainty)" + alternatives, and HAL
+can tail the relay live.
