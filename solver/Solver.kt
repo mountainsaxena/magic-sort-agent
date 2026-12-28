@@ -20,11 +20,15 @@ data class Bottle(
     val free get() = capacity - layers.size
     val top: Int? get() = layers.lastOrNull()
     val isFullSingleColor get() = layers.size == capacity && layers.distinct().size == 1 && top != UNKNOWN
-    /** Truly finished. A rope/tag bottle (onlyColor) is complete ONLY
-     *  when full of its tag color (Sonam, Dec 28: "Bottle with rope
-     *  around them only accept that color liquid"). Full of a wrong
-     *  color is not complete and must remain pourable-out. */
-    val isComplete get() = isFullSingleColor && (onlyColor == null || top == onlyColor)
+    /** Truly finished / corked / immutable: full of one known color,
+     *  TAG-INDEPENDENT (v0.11). Rope/tag bottles accept only their
+     *  tag color while filling, but once full single-color the game
+     *  corks the bottle and taps no-op — even if the tag is misread
+     *  (v0.10 live: slate x4 completed in slate-tagged bottle, tag
+     *  then read "yellow", solver counted it wrong-color incomplete
+     *  and repeatedly tried to pour the corked bottle into empty).
+     *  A tag-read flip must never resurrect a completed bottle. */
+    val isComplete get() = isFullSingleColor
     val isSingleColor get() = layers.isNotEmpty() && layers.distinct().size == 1 && top != UNKNOWN
     /** Size of the contiguous same-color group on top (0 if empty/unknown top). */
     val topGroup: Int get() {
@@ -79,11 +83,11 @@ object Solver {
             if (src.locked || src.isEmpty) continue
             val color = src.top ?: continue
             if (color == UNKNOWN) continue            // cannot pour a hidden layer
-            if (src.isComplete) continue              // finished bottle: never touch (tagged-full-wrong stays pourable)
+            if (src.isComplete) continue              // corked: never a source, whatever the tag read
             for (j in bs.indices) {
                 if (i == j) continue
                 val dst = bs[j]
-                if (dst.locked || dst.free == 0) continue
+                if (dst.locked || dst.isComplete || dst.free == 0) continue // corked: never a destination
                 if (dst.onlyColor != null && dst.onlyColor != color) continue
                 if (!dst.isEmpty && dst.top != color) continue  // includes unknown top
                 // Prune: moving a whole single-color bottle into an empty bottle
@@ -235,7 +239,13 @@ object Solver {
         // layers in several bottles before committing; rope/tag bottles
         // accept ONLY their tag color and must finish full of it.
         for (b in unlocked) {
-            if (b.isSingleColor && !b.isComplete) {
+            // Completed bottles are permanent score (v0.11): no
+            // fragmentation/tag-wrong penalties can make the total
+            // drop after a completion or reward re-completing the
+            // same color elsewhere (v0.10: 9261 -> 7505 after slate
+            // completed under a flipped tag read).
+            if (b.isComplete) continue
+            if (b.isSingleColor) {
                 score += b.layers.size * b.layers.size * 9.0  // building a bottle
                 // Finish-one-color commitment: near-complete single-color
                 // bottles are worth finishing before starting another.

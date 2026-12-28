@@ -442,8 +442,9 @@ committing.
   threshold normalized by bottle area (false tag on corked bottle at
   live scale). Tag confidence + vote breakdown logged; an emptied
   tagged bottle keeps its tag.
-- **Solver/planner**: `isComplete` requires tagged bottles full of tag
-  colour (full-of-wrong is not goal, stays pourable-out). Heuristics:
+- **Solver/planner**: `isComplete` = full single-colour, tag-independent
+  (v0.11; see below — a flipped tag read must not resurrect a corked
+  bottle). Heuristics:
   finish-one-colour near-complete bonus, tag-colour consolidation into
   its own bottle, wrong-colour-in-tagged penalty, reveal-safest
   (60/unknowns), unknown-layer information penalty, free-layer
@@ -636,3 +637,48 @@ accessibility-screenshot capture, no consent prompt), Start —
 resume the same board; first move should complete purple 3->5 and
 likely open the last rack. HAL tails relay live; 2-minute watcher
 keeps iterating. Honest limit: v0.10 untested on-device.
+
+
+## v0.11: corked bottles immutable + positional pour verification (Dec 28, 2026)
+
+v0.10 run (relay 362-529): purple completed, last rack opened
+(10->12 bottles, racks=0), light-blue completed, slate into its
+slate-tagged bottle completed at move 14. Then the tag on bottle[11]
+read "yellow": full slate counted as wrong-colour incomplete, board
+score dropped 9261 -> 7505, and the planner looped 11->10 slate x4
+into the empty bottle (moves 15-17). Corked bottles ignore taps, so
+nothing changed — but verification used order-insensitive set
+matching, and {empty@10, full@11} (unchanged) equals the expected
+{full@10, empty@11} as a multiset, so each no-op "verified" until
+the state-loop guard stopped the run.
+
+- **Completed = full single-colour, tag-independent**: `isComplete`
+  no longer consults the tag read. Rope/tag bottles still accept
+  only their tag colour while filling; once full they are corked
+  and immutable whatever the tag reads. `legalMoves` never sources
+  from or destines to a completed bottle; executor guards planned,
+  relay-override, and fresh-read source/destination against
+  completed bottles before any tap.
+- **Score permanence**: completed bottles carry permanent score —
+  no fragmentation/tag-wrong penalties after completion, so the
+  total cannot drop and reward re-completing the same colour.
+- **Verification by actual change**: unchanged/positional checks run
+  BEFORE any order-insensitive set match in `assessAfterPour`.
+  Source/destination unchanged at their positions = no-change
+  retry, never verified. Identity-swap pours (full -> empty, layers
+  multiset identical before/after) verify only on positional
+  source-lost/destination-gained; identical post-pour boards always
+  retry (executor stops after 3 no-effect attempts).
+
+Tests: fixture suite PASS (172 checks) incl. new
+`board-level174-v10stuck.png` exact parse (bottles=12 covered=0
+racks=0 ad=1, slate complete, planner yellow 3->10 reveal, never
+slate/completed), identical-board and identity-swap verification
+regressions. Solver suite ALL PASS (45 checks) incl. exact relay-497
+board (tag=yellow on slate), completed-source illegality, score
+permanence under tag flip.
+
+Retest: install `magicsortagent11.apk` over v0.10 (grants persist,
+no consent prompt), Start — resume the same board; first move
+should be a yellow reveal (3->10), completed bottles untouched.
+Watcher tails relay. Honest limit: v0.11 untested on-device.

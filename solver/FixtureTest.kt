@@ -937,6 +937,101 @@ fun main(args: Array<String>) {
             !BoardConsensus.planningBoard(mergedLock).bottles[0].locked)
     }
 
+    // ---- v0.11: corked bottle loop (v0.10 run, relay 362-529) ----
+    // Purple completed, last rack opened 10->12 bottles racks=0,
+    // light-blue + slate completed (move 14). Then tag on slate
+    // bottle[11] read "yellow": full slate counted wrong-color
+    // incomplete, planner looped 11->10 slate x4 into empty,
+    // corked taps no-opped, order-insensitive set match
+    // {empty@10,full@11} == expected {full@10,empty@11} falsely
+    // "verified" x3 until state-loop guard. Fixes: full
+    // single-color = complete regardless of tag read; unchanged/
+    // positional checks before any set match.
+    ColorRegistry.reset()
+    val r8 = readFixture("board-level174-v10stuck.png")
+    println("note: ${r8.note}")
+    r8.bottles.forEachIndexed { i, b ->
+        println("v10stuck bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} locked=${b.bottle?.locked} " +
+            "samples=${b.samples.map { it.describe() }}")
+    }
+    r8.obstacles.forEach { o ->
+        println("v10stuck obstacle ${o.kind} targets=${o.targetColors.map { Palette.name(it) }} ${o.note}")
+    }
+    check("v10stuck bottles=12 covered=0 racks=0 ad=1",
+        r8.screen == ScreenKind.BOARD && r8.bottles.size == 12 &&
+            r8.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 0 &&
+            r8.obstacles.count { it.kind == ObjectKind.RACK } == 0 &&
+            r8.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+            r8.obstacles.none { it.tappable },
+        r8.note)
+    // ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6 green7 light-blue8 slate16
+    val expected8 = listOf(
+        listOf(2, 2, 2),                   // orange x3
+        listOf(4, 4, 4, 4),                // blue complete
+        listOf(7, 7, 7, 7),                // green complete
+        listOf(UNKNOWN, 1, 1, 1),          // ? yellow x3
+        listOf(UNKNOWN, 1),                // ? yellow
+        listOf(UNKNOWN, 6, 6, 6),          // ? pink x3
+        listOf(0, 0, 0),                   // brown x3, brown-tagged
+        listOf(5, 5, 5, 5),                // purple complete
+        listOf(3, 3, 3, 3),                // red complete
+        listOf(8, 8, 8, 8),                // light-blue complete
+        emptyList(),                       // empty
+        listOf(16, 16, 16, 16)             // slate complete (tag read yellow live)
+    )
+    expected8.forEachIndexed { i, exp ->
+        val got = r8.bottles.getOrNull(i)?.bottle?.layers
+        check("v10stuck bottle[$i] layers", got == exp,
+            "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+    }
+    check("v10stuck brown tag, slate complete tag-independent",
+        r8.bottles.getOrNull(6)?.bottle?.onlyColor == Palette.BROWN &&
+            r8.bottles.getOrNull(11)?.bottle?.isComplete == true &&
+            r8.bottles.filterIndexed { i, _ -> i != 6 && i != 11 }
+                .all { it.bottle?.onlyColor == null },
+        "onlyColors=${r8.bottles.map { it.bottle?.onlyColor }}")
+    run {
+        val planBoard = BoardConsensus.planningBoard(r8)
+        val pp = Solver.planProgress(planBoard, r8.targetColors.toSet())
+        check("v10stuck planner yellow reveal, never slate/completed",
+            pp != null && pp.move.color == Palette.YELLOW &&
+                pp.move.from != 11 && pp.move.to == 10 &&
+                Solver.legalMoves(planBoard).none { m ->
+                    planBoard.bottles[m.from].isComplete ||
+                        planBoard.bottles[m.to].isComplete },
+            "move=${pp?.move} color=${pp?.move?.color?.let { Palette.name(it) }} " +
+                "alts=${pp?.alternatives?.map { it.move }}")
+        ColorRegistry.reset()
+    }
+    // Verification regressions: identical post-pour board is NEVER
+    // verified; identity-swap pour needs positional change.
+    run {
+        val before = Board(listOf(
+            Bottle(listOf(2, 2, 2)), Bottle(listOf(4, 4, 4, 4)),
+            Bottle(listOf(UNKNOWN, 1, 1, 1)), Bottle(emptyList()),
+            Bottle(listOf(16, 16, 16, 16), onlyColor = 1)))
+        val mv = magicsort.solver.Move(4, 3, 4, 16) // corked slate -> empty (v0.10 loop)
+        val (d1, why1) = BoardMatching.assessAfterPour(
+            before, Solver.apply(before, mv), before, mv, 0, 0)
+        check("identical board after pour retries, never verified",
+            d1 == BoardMatching.AfterPour.RETRY_NO_CHANGE, "$d1 $why1")
+        val swapped = Solver.apply(before, mv) // empty@4, full@3 positions
+        val (d2, why2) = BoardMatching.assessAfterPour(
+            before, swapped, swapped, mv, 0, 0)
+        check("identity-swap pour with positional change verifies",
+            d2 == BoardMatching.AfterPour.VERIFIED, "$d2 $why2")
+        // Generic identical board, ordinary move.
+        val b2 = Board(listOf(
+            Bottle(listOf(2, 5, 4, 7)), Bottle(emptyList()),
+            Bottle(listOf(3, 7, 3, 5))))
+        val mv2 = magicsort.solver.Move(0, 1, 1, 7)
+        val (d3, why3) = BoardMatching.assessAfterPour(
+            b2, Solver.apply(b2, mv2), b2, mv2, 0, 0)
+        check("generic identical post-pour board retries",
+            d3 == BoardMatching.AfterPour.RETRY_NO_CHANGE, "$d3 $why3")
+    }
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

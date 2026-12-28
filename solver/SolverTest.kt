@@ -332,11 +332,14 @@ fun main() {
         check("empty tag bottle rejects wrong color, accepts tag color",
             moves.none { it.from == 0 && it.to == 3 } &&
                 moves.any { it.from == 1 && it.to == 3 }, "moves=$moves")
-        // Goal requires tagged bottle full of TAG color.
+        // v0.11: full single-color is complete/corked TAG-INDEPENDENT.
+        // Live v0.10: slate x4 completed in its slate-tagged bottle,
+        // tag then read "yellow"; counting it wrong-color incomplete
+        // made the planner pour the corked bottle into empty x3.
         val wrongFull = Board(listOf(
             Bottle(listOf(1, 1, 1, 1), onlyColor = 3), Bottle(listOf(3, 3, 3, 3))))
-        check("tagged full of wrong color is not goal/complete",
-            !wrongFull.isGoal() && !wrongFull.bottles[0].isComplete &&
+        check("full single-color complete regardless of tag read",
+            wrongFull.isGoal() && wrongFull.bottles[0].isComplete &&
                 wrongFull.bottles[0].isFullSingleColor)
         val rightFull = Board(listOf(
             Bottle(listOf(3, 3, 3, 3), onlyColor = 3), Bottle(listOf(1, 1, 1, 1))))
@@ -350,8 +353,8 @@ fun main() {
             "moves=${Solver.legalMoves(mixed)}")
         val fullWrong = Board(listOf(
             Bottle(listOf(1, 1, 1, 1), onlyColor = 3), Bottle(emptyList())))
-        check("full-wrong tagged bottle pourable out",
-            Solver.legalMoves(fullWrong).any { it.from == 0 },
+        check("full single-color corked: never a source (tag flip safe)",
+            Solver.legalMoves(fullWrong).none { it.from == 0 },
             "moves=${Solver.legalMoves(fullWrong)}")
     }
     // 22. v0.6 exact stuck state (relay events 137-140): only legal
@@ -443,6 +446,46 @@ fun main() {
         check("survival planner completes purple first 3->5",
             pp2 != null && pp2.move.from == 3 && pp2.move.to == 5 &&
                 pp2.completesBottle, "move=${pp2?.move}")
+    }
+    // 25. v0.11 exact v0.10 stuck board (relay 497): slate x4 done
+    // in bottle[11] but tag read yellow; planner looped 11->10
+    // slate x4 into empty (corked no-op taps, falsely "verified").
+    // Completed = full single-color regardless of tag: slate is
+    // immutable, score permanent, planner picks a yellow reveal.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(2, 2, 2)),                    // orange x3
+            Bottle(listOf(4, 4, 4, 4)),                 // blue done
+            Bottle(listOf(7, 7, 7, 7)),                 // green done
+            Bottle(listOf(UNKNOWN, 1, 1, 1)),           // ? yellow x3
+            Bottle(listOf(UNKNOWN, 1)),                 // ? yellow
+            Bottle(listOf(UNKNOWN, 6, 6, 6)),           // ? pink x3
+            Bottle(listOf(0, 0, 0), onlyColor = 0),     // brown x3 tag=brown
+            Bottle(listOf(5, 5, 5, 5)),                 // purple done
+            Bottle(listOf(3, 3, 3, 3)),                 // red done
+            Bottle(listOf(8, 8, 8, 8)),                 // light-blue done
+            Bottle(emptyList()),
+            Bottle(listOf(16, 16, 16, 16), onlyColor = 1) // slate done, tag misread yellow
+        ))
+        check("v10stuck slate complete despite tag=yellow",
+            board.bottles[11].isComplete)
+        check("v10stuck no legal move touches completed bottles",
+            Solver.legalMoves(board).none { m ->
+                board.bottles[m.from].isComplete || board.bottles[m.to].isComplete },
+            "moves=${Solver.legalMoves(board)}")
+        val pp = Solver.planProgress(board)
+        check("v10stuck planner chooses yellow reveal, not slate",
+            pp != null && pp.move.color == 1 && pp.move.to == 10 &&
+                (pp.move.from == 3 || pp.move.from == 4),
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        // Score permanence: completing slate (tag flipped) scores at
+        // least the pre-completion board; no 9261->7505 drop/chase.
+        val beforeSlate = Board(board.bottles.mapIndexed { i, b ->
+            if (i == 10) Bottle(listOf(16)) else if (i == 11)
+                Bottle(listOf(16, 16, 16), onlyColor = 1) else b })
+        check("completed score permanent under tag flip",
+            Solver.boardScore(board) >= Solver.boardScore(beforeSlate),
+            "before=${Solver.boardScore(beforeSlate)} after=${Solver.boardScore(board)}")
     }
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)

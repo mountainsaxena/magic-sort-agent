@@ -273,7 +273,8 @@ class Executor(private val context: Context) {
                     val (f, t) = override
                     if (f !in board.bottles.indices || t !in board.bottles.indices ||
                         !reading.bottles[f].tappable || !reading.bottles[t].tappable ||
-                        board.bottles[f].isEmpty || board.bottles[t].locked
+                        board.bottles[f].isEmpty || board.bottles[t].locked ||
+                        board.bottles[f].isComplete || board.bottles[t].isComplete
                     ) {
                         AgentBus.log("Tap-pair override $f->$t invalid on current board — ignoring")
                         continue
@@ -322,6 +323,14 @@ class Executor(private val context: Context) {
                 // fresh reads (tappable via low lock confidence).
                 val expectedSrc = planBoard.bottles[move.from]
                 val expectedDst = planBoard.bottles[move.to]
+                // Corked-bottle guard (v0.11): a completed bottle is
+                // never tapped as source or destination, whatever the
+                // tag read says. Planner legalMoves already excludes
+                // them; this is belt-and-braces before any tap.
+                if (expectedSrc.isComplete || expectedDst.isComplete) {
+                    AgentBus.log("Plan $move touches a completed/corked bottle — replanning, no tap")
+                    continue
+                }
                 val expectedAfter = Solver.apply(planBoard, move)
                 AgentBus.log("Move ${describeMoves(listOf(move))}: " +
                     "${Palette.name(move.color)} x${move.amount}")
@@ -352,6 +361,13 @@ class Executor(private val context: Context) {
                         identityFailStreak++
                         AgentBus.log("Identity check failed for $move (attempt $attempt, " +
                             "streak $identityFailStreak) — replanning from fresh read")
+                        outcome = "identity"
+                        break
+                    }
+                    if (srcObj.bottle?.isComplete == true ||
+                        dstObj.bottle?.isComplete == true) {
+                        AgentBus.log("Fresh read: $move source/destination is " +
+                            "completed/corked — replanning, no tap")
                         outcome = "identity"
                         break
                     }

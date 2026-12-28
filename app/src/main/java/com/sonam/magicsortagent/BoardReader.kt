@@ -552,23 +552,40 @@ object BoardMatching {
         return PhaseTransition(extras, revealed, map.filter { it.key != it.value })
     }
 
-    /** No-change pour check (v0.7): pre-move source AND destination
-     *  bottles are both still present in the post-move read (multiset,
-     *  refinement-tolerant) and bottle count is unchanged — the pour
-     *  never took, even if other bottles misread (popup buttons
-     *  corrupting bottom-row layers/tags, live Dec 28). Caller must
-     *  check POPUP first: never retry taps over a popup. */
+    /** Positional bottle match: same index, refinement-tolerant. */
+    fun bottleAtMatches(board: Board, read: Board, idx: Int): Boolean {
+        val want = board.bottles.getOrNull(idx) ?: return false
+        val got = read.bottles.getOrNull(idx) ?: return false
+        return bottleCompatible(want, got)
+    }
+
+    /** Whole board unchanged AT THE SAME POSITIONS (v0.11). */
+    fun boardsMatchPositional(board: Board, read: Board): Boolean =
+        board.bottles.size == read.bottles.size &&
+            board.bottles.indices.all { bottleAtMatches(board, read, it) }
+
+    /** No-change pour check: pre-move source AND destination still
+     *  hold their pre-move contents AT THEIR OWN POSITIONS, bottle
+     *  count unchanged — the pour never took. Positional since
+     *  v0.11: the old order-insensitive set version could not tell
+     *  {empty@10, full@11} (unchanged) from {full@10, empty@11}
+     *  (expected after pouring the full bottle into the empty), so
+     *  no-op taps on a corked bottle "verified" three times live.
+     *  Caller must check POPUP first: never retry taps over a popup. */
     fun pourUnchanged(before: Board, after: Board, move: Move): Boolean {
         if (before.bottles.size != after.bottles.size) return false
-        val used = BooleanArray(after.bottles.size)
-        for (idx in listOf(move.from, move.to)) {
-            val want = before.bottles[idx]
-            val j = after.bottles.indices.firstOrNull {
-                !used[it] && bottleCompatible(want, after.bottles[it]) } ?: return false
-            used[j] = true
-        }
-        return true
+        return bottleAtMatches(before, after, move.from) &&
+            bottleAtMatches(before, after, move.to)
     }
+
+    /** Actual pour change at the tapped positions: source lost the
+     *  group AND destination gained it (expected post-pour contents
+     *  at move.from / move.to). Required when the pour only swaps
+     *  bottle identities in the contents multiset (full -> empty),
+     *  where set matching alone cannot distinguish pour from no-op. */
+    fun pourChangedPositional(expectedAfter: Board, read: Board, move: Move): Boolean =
+        bottleAtMatches(expectedAfter, read, move.from) &&
+            bottleAtMatches(expectedAfter, read, move.to)
 
     /** Benign tagged-bottle top-layer refinement (v0.8): [read] equals
      *  [expected] except ONE bottle — neither pour source nor
@@ -674,17 +691,43 @@ object BoardMatching {
         before: Board, expectedAfter: Board, read: Board, move: Move,
         racksBefore: Int, racksAfter: Int
     ): Pair<AfterPour, String> {
+        // v0.11: UNCHANGED / POSITIONS FIRST, before any
+        // order-insensitive set match. Pouring a full bottle into an
+        // empty one only swaps identities in the contents multiset
+        // ({empty@10, full@11} -> {full@10, empty@11}); set matching
+        // expectedAfter against the UNCHANGED board succeeded and
+        // no-op taps on the corked slate bottle "verified" x3 live.
+        // A pour is verified by actual change: source lost the group
+        // and destination gained it at their positions.
+        if (boardsMatchPositional(before, read) ||
+            pourUnchanged(before, read, move))
+            return AfterPour.RETRY_NO_CHANGE to
+                "no change after pour (source/destination unchanged at their positions)"
+        // Identity-swap pour (full -> empty): layers multiset is
+        // identical before/after (tags may differ), so set matching
+        // cannot distinguish pour from no-op in EITHER direction —
+        // only positions can. Positional expected = verified;
+        // anything else = no-change retry.
+        val identitySwap = before.bottles.map { it.layers }.sortedBy { it.toString() } ==
+            expectedAfter.bottles.map { it.layers }.sortedBy { it.toString() }
+        if (identitySwap && read.bottles.size == before.bottles.size) {
+            return if (pourChangedPositional(expectedAfter, read, move))
+                AfterPour.VERIFIED to
+                    "verified (identity-swap pour confirmed at source/destination positions)"
+            else AfterPour.RETRY_NO_CHANGE to
+                "identity-swap pour not confirmed at source/destination positions"
+        }
+        if (boardsMatchRefined(before, read))
+            return AfterPour.RETRY_NO_CHANGE to "no change after pour"
+        if (renameMatch(before, read) != null)
+            return AfterPour.RETRY_NO_CHANGE to "no change except color rename"
         if (boardsMatchRefined(expectedAfter, read))
             return AfterPour.VERIFIED to "verified"
-        if (boardsMatchRefined(before, read) || pourUnchanged(before, read, move))
-            return AfterPour.RETRY_NO_CHANGE to "no change after pour"
         renameMatch(expectedAfter, read)?.let { rename ->
             return AfterPour.VERIFIED to "benign color rename (" +
                 rename.entries.joinToString {
                     "${Palette.name(it.key)}->${Palette.name(it.value)}" } + ")"
         }
-        if (renameMatch(before, read) != null)
-            return AfterPour.RETRY_NO_CHANGE to "no change except color rename"
         benignTagRefinement(expectedAfter, read, move)?.let {
             return AfterPour.VERIFIED to "benign tagged-bottle top-layer refinement ($it)"
         }
