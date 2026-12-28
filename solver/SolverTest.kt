@@ -139,12 +139,17 @@ fun main() {
         val board = boardOf(listOf(UNKNOWN, 0, 1, 0), listOf(1, 0, 1, 1))
         check("planReveal none when stuck", Solver.planReveal(board) == null)
     }
-    // 14. Pour semantics: partial pour limited by free space
+    // 14. Pour semantics (v0.7 WHOLE-GROUP rule): Magic Sort does not
+    // split the top group to fit a smaller gap. Live Level 174: brown
+    // x2 into 1 free layer was the only model-legal move; game showed
+    // "No Available Moves" and the pour never took.
     run {
         val board = boardOf(listOf(1,0,0,0), listOf(1,1,0), emptyList())
         val moves = Solver.legalMoves(board)
-        val partial = moves.firstOrNull { it.from == 0 && it.to == 1 }
-        check("partial pour amount", partial?.amount == 1, "moves=$moves")
+        check("partial pour NOT legal (whole group must fit)",
+            moves.none { it.from == 0 && it.to == 1 }, "moves=$moves")
+        check("whole group into empty legal x3",
+            moves.any { it.from == 0 && it.to == 2 && it.amount == 3 }, "moves=$moves")
     }
 
     // 15. v0.3 partial planner: locked/unknown board still moves.
@@ -367,6 +372,37 @@ fun main() {
             "move=${pp?.move} reasons=${pp?.alternatives?.firstOrNull()?.reasons}")
         check("stuck state with tag misread slate has no move (v0.5 bug repro)",
             Solver.planProgress(stuckBoard(16)) == null)
+    }
+    // 23. v0.7 exact pre-move-9 state (relay 202-206): 5 colors done,
+    // only model move was partial brown 4->5. Under whole-group rule
+    // there are NO legal moves: planner must report stuck BEFORE
+    // tapping (game popup state), not tap into the popup.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(2,2,2,2)), Bottle(listOf(6,6,6,6)),
+            Bottle(listOf(5,5,5,5)), Bottle(listOf(UNKNOWN,8,UNKNOWN,8)),
+            Bottle(listOf(UNKNOWN,3,0,0)), Bottle(listOf(UNKNOWN,16,0)),
+            Bottle(listOf(3,3), onlyColor = 3), Bottle(listOf(4,4,4,4)),
+            Bottle(listOf(7,7)), Bottle(listOf(0,16,16)),
+            Bottle(listOf(1,1,1,1)), Bottle(listOf(16,8), onlyColor = 16)))
+        check("pre-move9 exact state: no legal moves (whole-group)",
+            Solver.legalMoves(board).isEmpty(), "moves=${Solver.legalMoves(board)}")
+        check("pre-move9 planner stuck before tapping",
+            Solver.planProgress(board) == null)
+        // Pre-move-8: only move 5->9 slate reveals brown, then dead.
+        // Planner may take the reveal (unknown outcome) but must not
+        // invent a partial pour afterwards.
+        val b8 = Board(listOf(
+            Bottle(listOf(2,2,2,2)), Bottle(listOf(6,6,6,6)),
+            Bottle(listOf(5,5,5,5)), Bottle(listOf(UNKNOWN,8,UNKNOWN,8)),
+            Bottle(listOf(UNKNOWN,3,0,0)), Bottle(listOf(UNKNOWN,16,UNKNOWN,16)),
+            Bottle(listOf(3,3), onlyColor = 3), Bottle(listOf(4,4,4,4)),
+            Bottle(listOf(7,7)), Bottle(listOf(0,16)),
+            Bottle(listOf(1,1,1,1)), Bottle(listOf(16,8), onlyColor = 16)))
+        val pp8 = Solver.planProgress(b8)
+        check("pre-move8 planner only whole-group reveal move",
+            pp8 != null && pp8.move.from == 5 && pp8.move.to == 9 && pp8.move.amount == 1,
+            "move=${pp8?.move}")
     }
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)

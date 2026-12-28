@@ -517,6 +517,34 @@ fun main(args: Array<String>) {
         ColorRegistry.reset()
     }
 
+    // ---- v0.7: No Available Moves popup fixture ----
+    // Live Dec 28 screenshot: popup over board, Play On 900 coins /
+    // Play On ad. Must classify POPUP_NO_MOVES, never plan/tap.
+    val rp = readFixture("board-level174-nomoves.png")
+    println("nomoves note: ${rp.note}")
+    check("no-moves popup detected, no board planned on",
+        rp.screen == ScreenKind.POPUP_NO_MOVES && rp.board == null, rp.note)
+    // Normal boards must not false-positive as popup (checked above:
+    // every other fixture parsed BOARD/HOME).
+    // No-change tolerance: popup-corrupted read (tags lost, phantom
+    // layers) still recognizes src/dst unchanged -> retry logic, while
+    // a successful pour is not "unchanged".
+    run {
+        val before = Board(listOf(
+            Bottle(listOf(UNKNOWN,3,0,0)), Bottle(listOf(UNKNOWN,16,0)),
+            Bottle(listOf(3,3), onlyColor = 3), Bottle(listOf(7,7))))
+        val corrupted = Board(listOf(
+            Bottle(listOf(UNKNOWN,3,0,0)), Bottle(listOf(UNKNOWN,16,0)),
+            Bottle(listOf(3,3)), Bottle(listOf(7,7,UNKNOWN,UNKNOWN))))
+        check("pourUnchanged tolerates other-bottle misreads",
+            BoardMatching.pourUnchanged(before, corrupted, magicsort.solver.Move(0,1,1,0)))
+        val poured = Board(listOf(
+            Bottle(listOf(UNKNOWN,3,0)), Bottle(listOf(UNKNOWN,16,0,0)),
+            Bottle(listOf(3,3), onlyColor = 3), Bottle(listOf(7,7))))
+        check("successful pour not unchanged",
+            !BoardMatching.pourUnchanged(before, poured, magicsort.solver.Move(0,1,1,0)))
+    }
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

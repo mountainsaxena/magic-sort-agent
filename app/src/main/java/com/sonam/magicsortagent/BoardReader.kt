@@ -2,6 +2,7 @@ package com.sonam.magicsortagent
 
 import magicsort.solver.Board
 import magicsort.solver.Bottle
+import magicsort.solver.Move
 import magicsort.solver.UNKNOWN
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -30,7 +31,7 @@ import kotlin.math.sqrt
  * runs in JVM fixture tests. Bitmap adaptation lives in BitmapBoardReader.
  */
 
-enum class ScreenKind { HOME, BOARD, UNKNOWN_SCREEN }
+enum class ScreenKind { HOME, BOARD, POPUP_NO_MOVES, UNKNOWN_SCREEN }
 enum class ObjectKind { LIQUID_BOTTLE, EMPTY_BOTTLE, COVERED_BOTTLE, RACK, AD_BOTTLE, OTHER }
 
 /** One sampled layer: raw median RGB + resolved color id (bottom->top order
@@ -534,6 +535,24 @@ object BoardMatching {
         return PhaseTransition(extras, revealed, map.filter { it.key != it.value })
     }
 
+    /** No-change pour check (v0.7): pre-move source AND destination
+     *  bottles are both still present in the post-move read (multiset,
+     *  refinement-tolerant) and bottle count is unchanged — the pour
+     *  never took, even if other bottles misread (popup buttons
+     *  corrupting bottom-row layers/tags, live Dec 28). Caller must
+     *  check POPUP first: never retry taps over a popup. */
+    fun pourUnchanged(before: Board, after: Board, move: Move): Boolean {
+        if (before.bottles.size != after.bottles.size) return false
+        val used = BooleanArray(after.bottles.size)
+        for (idx in listOf(move.from, move.to)) {
+            val want = before.bottles[idx]
+            val j = after.bottles.indices.firstOrNull {
+                !used[it] && bottleCompatible(want, after.bottles[it]) } ?: return false
+            used[j] = true
+        }
+        return true
+    }
+
     /** Greedy nearest-neighbor assignment prev->fresh by position, with a
      *  large penalty for content-incompatible pairs. Stable identity even
      *  when row-major indices shuffle between frames. */
@@ -603,6 +622,10 @@ class BoardReader(private val cal: Calibration = Calibration()) {
 
     /** getPixel returns packed ARGB int. */
     fun read(width: Int, height: Int, getPixel: (Int, Int) -> Int): BoardReading {
+        if (isNoMovesPopup(width, height, getPixel)) {
+            return BoardReading(ScreenKind.POPUP_NO_MOVES, null, emptyList(), emptyList(),
+                "game_no_moves popup (No Available Moves / Play On) — never tap Play On/coins/ad")
+        }
         if (isHomeScreen(width, height, getPixel)) {
             return BoardReading(ScreenKind.HOME, null, emptyList(), emptyList(),
                 "home screen (Level button + bottom nav); not in a level")
@@ -647,6 +670,32 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val nav = purpleFrac(0.90f, 0.99f, 0.05f, 0.95f)
         val levelButton = purpleFrac(0.75f, 0.85f, 0.30f, 0.70f)
         return nav > 0.45f && levelButton > 0.35f
+    }
+
+    /** "No Available Moves" popup (v0.7, live Level 174): two huge
+     *  Play On buttons fill the lower screen — bright green left
+     *  (900 coins), magenta right (ad). Measured on fixture: green
+     *  22% of lower-left, magenta 21% of lower-right; normal boards
+     *  ~0%/1% (small boosters only). Both must be present. The agent
+     *  stops on this screen and NEVER taps Play On/coins/ad. */
+    fun isNoMovesPopup(w: Int, h: Int, px: (Int, Int) -> Int): Boolean {
+        fun frac(x0: Float, x1: Float, pred: (Int, Int, Int) -> Boolean): Float {
+            var n = 0; var t = 0
+            var y = (h * 0.72f).toInt()
+            while (y < h * 0.93f) {
+                var x = (w * x0).toInt()
+                while (x < w * x1) {
+                    val c = px(x, y)
+                    if (pred((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) n++
+                    t++; x += 4
+                }
+                y += 4
+            }
+            return if (t == 0) 0f else n.toFloat() / t
+        }
+        val greenLeft = frac(0f, 0.5f) { r, g, b -> g > 150 && r < 170 && b < 120 && g > r + 30 }
+        val magentaRight = frac(0.5f, 1f) { r, g, b -> r > 150 && b > 120 && g < 130 }
+        return greenLeft > 0.08f && magentaRight > 0.08f
     }
 
     /** Level-button center as fractions, for armed start-from-home only. */

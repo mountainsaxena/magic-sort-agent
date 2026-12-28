@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.6)
+# Magic Sort Agent (v0.7)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -460,3 +460,51 @@ stuck state (tag=red moves, tag=slate null = v0.5 bug repro).
 Retest: install `magicsortagent06.apk` over v0.5 (grants persist, no
 capture consent), Start, switch to Magic Sort — same board resumes;
 first move should be red 10->6 into the red-tagged bottle.
+
+
+## v0.7: whole-group pour rule + No Available Moves popup (Dec 28, 2026)
+
+v0.6 run: 8 verified moves (yellow + orange completed; pink/purple/
+blue/yellow/orange done, red into red-tagged bottle), then move 9
+brown 4->5 never took and the game showed "No Available Moves"
+(Play On 900 coins / Play On ad). Relay 202-212: post-move read was
+the unchanged board corrupted by the popup (tags lost, phantom "?"
+layers, ad=0); executor declared divergence instead of retrying.
+
+**Root cause — whole-group rule**: 4->5 was a PARTIAL pour in the
+model (top group brown x2 into 1 free layer). Magic Sort does not
+split the top group to fit a smaller gap: destination must hold the
+ENTIRE top group. After move 8 that partial pour was the only
+model-legal move, so the game correctly declared no moves; the agent
+then tapped over the popup. Every verified pour in v0.3-v0.6 moved a
+whole group that fit — no partial pour ever succeeded. (One web guide
+states the same rule explicitly; another SEO page claims partial
+pours split — live evidence wins.)
+
+- **Solver/planner**: `legalMoves` requires topGroup <= destination
+  free; amount = topGroup. Reverse-only next moves count as dead
+  ends; boardScore penalizes low mobility (1 legal move -120).
+  Exact pre-move-9 state now has zero legal moves and the planner
+  reports stuck BEFORE tapping. Pre-move-8 reveal move unchanged.
+- **Popup detection**: `ScreenKind.POPUP_NO_MOVES` — huge green
+  (left) + magenta (right) Play On buttons in lower screen
+  (fixture 22%/21% vs ~0%/1% normal boards). Executor checks in main
+  loop, before tap, after source tap, and after pour: stops
+  immediately, logs/relays `game_no_moves`, NEVER taps Play On /
+  900 coins / ad. Fixture `board-level174-nomoves.png` parses as
+  popup with no board planned on.
+- **No-change recovery**: post-move src+dst unchanged (tolerant to
+  other-bottle misreads via `BoardMatching.pourUnchanged`) retries
+  tap pair up to 3x, escalating waits, deselect tap before retry,
+  per-attempt tap coordinates logged. Popup check takes precedence —
+  never retry over a popup. Divergence stop only for real changes.
+  Move counter increments only on verified pours.
+
+Tests: solver ALL PASS (whole-group semantics, exact pre-move-9
+dead state, pre-move-8 reveal); fixture PASS (popup fixture,
+pourUnchanged tolerance, all prior fixtures).
+
+Retest: Sonam likely needs to dismiss the popup / restart the level
+himself (agent will not tap Play On). Install `magicsortagent07.apk`
+over v0.6 (grants persist, no capture consent), Start on a fresh
+board; HAL tails relay live.

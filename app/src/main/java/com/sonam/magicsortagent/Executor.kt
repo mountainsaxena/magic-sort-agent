@@ -93,7 +93,7 @@ class Executor(private val context: Context) {
         val stuck = reason.contains("diverged") || reason.contains("no effect") ||
             reason.contains("identity") || reason.contains("not recognized") ||
             reason.contains("unsolvable") || reason.contains("no safe") ||
-            reason.contains("stuck") || reason.contains("move cap")
+            reason.contains("stuck") || reason.contains("move cap") || reason.contains("game_no_moves")
         RelayClient.event(if (stuck) "agent_stuck" else "agent_stopped",
             "stopped: $reason")
     }
@@ -147,6 +147,17 @@ class Executor(private val context: Context) {
         }
     }
 
+    /** v0.7: game "No Available Moves" popup. Stop immediately, log
+     *  game_no_moves, NEVER tap Play On / 900 coins / ad. Sonam must
+     *  dismiss/restart himself; agent resumes on a fresh board. */
+    private fun stopNoMoves(where: String) {
+        AgentBus.log("game_no_moves popup detected ($where) — stopping; " +
+            "never tapping Play On/coins/ad. Dismiss or restart the level, then Start.")
+        RelayClient.event("game_no_moves", "No Available Moves popup ($where); agent stopped, no tap")
+        sendFrameForce("game-no-moves")
+        stop("game_no_moves popup ($where) — Sonam to dismiss/restart; agent will not tap Play On")
+    }
+
     // ---------- main loop ----------
 
     private fun runLoop() {
@@ -174,6 +185,7 @@ class Executor(private val context: Context) {
                         sleep(2500)
                         continue
                     }
+                    ScreenKind.POPUP_NO_MOVES -> { stopNoMoves("main loop"); return }
                     ScreenKind.UNKNOWN_SCREEN -> {
                         stop("unknown screen: ${reading.note}"); return
                     }
@@ -241,7 +253,7 @@ class Executor(private val context: Context) {
                         AgentBus.log("Tap-pair override $f->$t invalid on current board — ignoring")
                         continue
                     }
-                    val amount = minOf(board.bottles[f].topGroup, board.bottles[t].free)
+                    val amount = if (board.bottles[f].topGroup <= board.bottles[t].free) board.bottles[f].topGroup else 0
                     if (amount <= 0) {
                         AgentBus.log("Tap-pair override $f->$t: nothing pourable — ignoring")
                         continue
@@ -294,6 +306,9 @@ class Executor(private val context: Context) {
                     val interTap = LiveCalibration.interTapMs + (attempt - 1) * 350L
                     sleep(250)
                     val fresh = captureAndRead() ?: run { stop("board lost before tap"); return }
+                    if (fresh.screen == ScreenKind.POPUP_NO_MOVES) {
+                        stopNoMoves("before tap attempt $attempt"); return
+                    }
                     if (fresh.screen != ScreenKind.BOARD || fresh.board == null) {
                         stop("screen changed before tap: ${fresh.screen}"); return
                     }
@@ -311,15 +326,34 @@ class Executor(private val context: Context) {
                         break
                     }
                     identityFailStreak = 0
+                    if (attempt > 1) {
+                        // Retry after no-change: a stale selection may be
+                        // active (source lifted). Tap source once to
+                        // deselect, settle, then fresh pair below.
+                        AgentBus.log("Retry attempt $attempt: tapping source to clear any stale selection")
+                        tapAndWait(srcObj.centerX, srcObj.centerY)
+                        sleep(700)
+                    }
+                    AgentBus.log("Tap attempt $attempt/3: source ${move.from} " +
+                        "at (${srcObj.centerX.toInt()},${srcObj.centerY.toInt()}), inter-tap ${interTap}ms")
                     if (!tapAndWait(srcObj.centerX, srcObj.centerY)) {
                         stop("tap refused (game not foreground?)"); return
                     }
                     sleep(interTap)
-                    // Destination could shift after selection animation.
+                    // Selection check: re-read after source tap. Popup
+                    // here means game already declared no moves — stop
+                    // before tapping destination over it. (Lifted-bottle
+                    // highlight is not reliably detectable; contents
+                    // identity of destination is re-verified instead.)
                     val fresh2 = captureAndRead()
+                    if (fresh2?.screen == ScreenKind.POPUP_NO_MOVES) {
+                        stopNoMoves("after source tap attempt $attempt"); return
+                    }
                     val dst2 = fresh2?.let {
                         BoardMatching.findByContents(it, expectedDst, dstObj)
                     } ?: dstObj
+                    AgentBus.log("Tap attempt $attempt/3: destination ${move.to} " +
+                        "at (${dst2.centerX.toInt()},${dst2.centerY.toInt()})")
                     val seqBeforeDstTap = AgentBus.frameSource()?.frameSeq ?: 0
                     if (!tapAndWait(dst2.centerX, dst2.centerY)) {
                         stop("tap refused (game not foreground?)"); return
@@ -328,10 +362,12 @@ class Executor(private val context: Context) {
                     val freshFrame = AgentBus.frameSource()?.waitForNewFrame(seqBeforeDstTap, 2500) ?: false
                     if (!freshFrame) AgentBus.log(
                         "Warning: no new capture frame after pour (static screen?) — verifying on latest")
-                    movesMade++
 
                     val after = captureAndRead() ?: run {
                         stop("board lost after $move — popup/ad/level-complete? Stopping."); return
+                    }
+                    if (after.screen == ScreenKind.POPUP_NO_MOVES) {
+                        stopNoMoves("after pour attempt $attempt"); return
                     }
                     if (after.screen == ScreenKind.HOME) {
                         AgentBus.log("Back on home screen after $move (level complete or exit) — stopping")
@@ -342,7 +378,7 @@ class Executor(private val context: Context) {
                     }
                     when {
                         BoardMatching.boardsMatchRefined(expectedAfter, after.board) -> {
-                            AgentBus.log("Verified $move (move $movesMade, attempt $attempt)")
+                            movesMade++; AgentBus.log("Verified $move (move $movesMade, attempt $attempt)")
                             sendStateEvent(after)
                             if (after.board.isGoal()) {
                                 AgentBus.log("Level solved 🎉 ($movesMade moves)")
@@ -351,7 +387,8 @@ class Executor(private val context: Context) {
                             }
                             outcome = "verified"
                         }
-                        BoardMatching.boardsMatchRefined(board, after.board) -> {
+                        BoardMatching.boardsMatchRefined(board, after.board) ||
+                        BoardMatching.pourUnchanged(board, after.board, move) -> {
                             // Exactly the pre-pour board: tap pair didn't
                             // register (or frame stale). Retry, don't die.
                             AgentBus.log("No change after $move (attempt $attempt/3) — " +
@@ -371,6 +408,7 @@ class Executor(private val context: Context) {
                             val renameNoChange = if (rename == null)
                                 BoardMatching.renameMatch(board, after.board) else null
                             if (rename != null) {
+                                movesMade++
                                 AgentBus.log("Benign color rename after $move " +
                                     "(${rename.entries.joinToString { "${Palette.name(it.key)}->${Palette.name(it.value)}" }})" +
                                     " — pour verified, replanning")
@@ -404,6 +442,7 @@ class Executor(private val context: Context) {
                                     expectedAfter, after.board,
                                     reading.obstacles.count { it.kind == ObjectKind.RACK },
                                     after.obstacles.count { it.kind == ObjectKind.RACK })!!
+                                movesMade++
                                 AgentBus.log("Board phase transition: bottles " +
                                     "${expectedAfter.bottles.size}->${after.board.bottles.size}, racks " +
                                     "${reading.obstacles.count { it.kind == ObjectKind.RACK }}->" +
@@ -424,6 +463,7 @@ class Executor(private val context: Context) {
                                 after.board.bottles.sumOf { b -> b.layers.count { it < 0 } } <
                                 board.bottles.sumOf { b -> b.layers.count { it < 0 } }
                             if (unlockLike) {
+                                movesMade++
                                 AgentBus.log("Unlock/reveal detected after $move — replanning from fresh state")
                                 outcome = "unlock"
                             } else {
@@ -594,7 +634,8 @@ class Executor(private val context: Context) {
                         "(animation?) — settling and re-reading")
                     lastReading = reading
                     sleep(900)
-                } else if (reading.screen == ScreenKind.HOME) {
+                } else if (reading.screen == ScreenKind.HOME ||
+                    reading.screen == ScreenKind.POPUP_NO_MOVES) {
                     return reading
                 } else {
                     lastReading = reading

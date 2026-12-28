@@ -91,9 +91,15 @@ object Solver {
                 // bottle, which can be real progress toward its required color.
                 if (dst.isEmpty && dst.onlyColor == null && src.isSingleColor &&
                     !(src.onlyColor != null && src.top != src.onlyColor)) continue
-                val amount = minOf(src.topGroup, dst.free)
-                if (amount <= 0) continue
-                out.add(Move(i, j, amount, color))
+                // WHOLE-GROUP rule (v0.7, live Level 174): Magic Sort
+                // does NOT split the top group to fit a smaller gap.
+                // Evidence: after move 8 the only model-legal pour was
+                // brown x2 (top group) into 1 free layer; the game
+                // showed "No Available Moves" and the pour never took.
+                // Every verified pour in v0.3-v0.6 moved a whole group
+                // that fit. Destination must hold the ENTIRE top group.
+                if (src.topGroup > dst.free) continue
+                out.add(Move(i, j, src.topGroup, color))
             }
         }
         return out
@@ -272,6 +278,13 @@ object Solver {
         // the planner refusing to pour the layer covering a "?").
         if (unfinished && legalMoves(board).isEmpty() &&
             unlocked.none { it.top == UNKNOWN }) score -= 10000.0
+        // Mobility: few legal moves = fragile (whole-group rule makes
+        // space scarce); prefer sequences keeping options open.
+        if (unfinished) {
+            val mobility = legalMoves(board).size
+            if (mobility == 1) score -= 120.0
+            else if (mobility == 2) score -= 40.0
+        }
         return score
     }
 
@@ -336,7 +349,11 @@ object Solver {
             if (after.bottles[m.from].top == UNKNOWN) return false
             val unfinished = after.bottles.any {
                 !it.locked && !it.isEmpty && !it.isComplete }
-            return unfinished && legalMoves(after).isEmpty() && !completes(b, m)
+            if (!unfinished || completes(b, m)) return false
+            val next = legalMoves(after)
+            // Dead end: no moves, or the ONLY moves undo this pour
+            // (oscillation the game treats as no progress).
+            return next.isEmpty() || next.all { it.from == m.to && it.to == m.from }
         }
         val viable = firstMoves.filter { !immediateDeadEnd(board, it) }
         if (viable.isEmpty()) return null
