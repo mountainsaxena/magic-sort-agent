@@ -1127,3 +1127,46 @@ Retest: install over v0.19, resume Level 179 board paused,
 restart agent. Expect wood remnant as rack/obstacle or
 suspect-excluded, alternative pour proceeds. Untested
 on-device.
+
+
+### v0.21: racks empty-preservation, mobility reserve
+
+Level solved at relay 4178 (33 moves, v0.20), then the next
+racks/targets level died twice with game_no_moves (4304, 4442);
+agent correctly stopped without tapping Play On. Board 4281
+(bottles=7 empty=1 racks=3 targets=pink,yellow,orange): planner
+parked yellow 3->4 into the last empty, rack reveal 7->9 bottles
+with empty=0, board dead. Board 4409 (bottles=9 empty=1 racks=2
+targets=pink,orange): planner parked slate 5->3 into the last
+empty, reveal 9->11 empty=0, dead again (score -> -7617).
+Empty-preserving pours existed both times (red 1->4 x3; forest
+7->3 x1: source becomes the new empty), but the solver never
+received the racks count and `legalMoves` pruned whole-single-
+color-into-empty pours as canonical no-ops, so those moves did
+not exist in the planner at all.
+
+- **Racks-aware planner**: `planProgress(racks=...)`, Executor
+  passes the read RACK obstacle count. With racks>0, empty-swap
+  pours are legal in planning, consuming the last empty without
+  emptying the source/completing takes -4000, and the current
+  canonical state is exempt from history so anti-loop does not
+  bury the swap (swap-back still stopped by forbidden cycle
+  pairs / no-progress guard). Racks=0 behavior unchanged.
+- **Mobility reserve hard filter**: when a mobility-safe
+  alternative exists, exclude first moves leaving zero known
+  legal moves, spending the last empty with <2 legal left, or
+  dying within exact 3-ply mobility while an alternative
+  survives. Exempt: completions, key pour/exposure, and
+  reveal-pending pours with a known legal move left (model
+  death via unpourable "?" tops must not favor sealing them).
+  Mobility penalty (-2500 <2 legal, -1200 distinct-tops-no-
+  empty) + WARNING reasons; all-die fallback only when no
+  mobility-safe alternative exists.
+- Regression: SolverTest exact relay 4281/4409 boards — planner
+  picks red 1->4 / forest 7->3 preserving an empty (also with
+  current state in history); racks=0 control keeps old yellow
+  3->4. Synthetic mobility boards also covered.
+
+Retest: install over v0.20, restart level fresh, Start. Expect
+the planner to preserve an empty while racks remain instead of
+parking a partial group in it. Untested on-device.

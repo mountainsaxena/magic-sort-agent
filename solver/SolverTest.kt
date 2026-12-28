@@ -704,8 +704,11 @@ fun main() {
             "move=${pp?.move}")
         val forestAlt = pp?.alternatives?.firstOrNull {
             it.move.from == 0 && it.move.to == 1 }
-        check("reveal gamble: forest line flagged all-lines-die",
-            forestAlt != null && forestAlt.reasons.any {
+        // v0.21 mobility reserve hard-excludes the gamble move
+        // outright when a safe alternative exists; absent from
+        // alternatives is the stronger form of the old flag.
+        check("reveal gamble: forest line excluded or flagged all-lines-die",
+            forestAlt == null || forestAlt.reasons.any {
                 it.contains("all lines die") },
             "forestAlt=$forestAlt")
     }
@@ -849,6 +852,106 @@ fun main() {
         check("excluded only source returns null, no fallback tap",
             Solver.planProgress(onlySuspect,
                 excludedSources = setOf(0)) == null)
+    }
+
+    // v0.21 mobility reserve, relay 3364 pattern: yellow x3 into
+    // the only empty leaves distinct tops, no empty, zero legal;
+    // red consolidation alternative keeps mobility.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(2, 1, 1, 1)),   // orange yellow x3
+            Bottle(emptyList()),
+            Bottle(listOf(3, 3, 4)),      // red red blue
+            Bottle(listOf(4, 3))))       // blue red
+        val pp = Solver.planProgress(board)
+        check("mobility: yellow into last empty excluded",
+            pp != null && !(pp.move.from == 0 && pp.move.to == 1),
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("mobility: chosen keeps >=1 legal move",
+            pp != null && Solver.legalMoves(
+                Solver.apply(board, pp.move)).isNotEmpty(),
+            "move=${pp?.move}")
+    }
+    // v0.21 relay 4441 pattern: slate consolidation into
+    // distinct-tops no-empty board, all lines die; planner must
+    // pick a mobility-preserving alternative, not least-bad dying.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(1, 16, 16)),    // yellow slate slate
+            Bottle(listOf(2, 16)),        // orange slate
+            Bottle(listOf(3, 3, 4)),      // red red blue
+            Bottle(listOf(5, 4)),         // purple blue
+            Bottle(listOf(5, 5, 6)),      // purple purple pink
+            Bottle(listOf(6, 5))))        // pink purple
+        val pp = Solver.planProgress(board)
+        val legalAfter = pp?.let {
+            Solver.legalMoves(Solver.apply(board, it.move)).size } ?: -1
+        check("mobility: slate consolidation not chosen over alternatives",
+            pp != null && pp.move.color != 16,
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("mobility: chosen leaves >=2 legal or completes",
+            pp != null && (legalAfter >= 2 || pp.completesBottle),
+            "move=${pp?.move} legalAfter=$legalAfter")
+    }
+
+
+    // v0.21 racks empty-preservation, relay 4281 board (racks=3,
+    // targets pink/yellow/orange): planner parked yellow 3->4 into
+    // the last empty, reveal 7->9 bottles empty=0, game_no_moves
+    // 4304. Empty-swap (red 1->4 / orange 5->4) must win instead.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(3, 0, 8)),       // red brown light-blue
+            Bottle(listOf(3, 3, 3)),       // red x3
+            Bottle(listOf(5, 1, 5, 16)),   // purple yellow purple slate
+            Bottle(listOf(4, 1, 1)),       // blue yellow yellow
+            Bottle(emptyList()),
+            Bottle(listOf(2, 2, 2)),       // orange x3
+            Bottle(listOf(6, 6, 6, 6))))   // pink x4 complete
+        val pp = Solver.planProgress(board, setOf(6, 1, 2), racks = 3)
+        check("4281 racks: not yellow 3->4 consuming last empty",
+            pp != null && !(pp.move.from == 3 && pp.move.to == 4),
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("4281 racks: chosen move preserves an empty",
+            pp != null && Solver.apply(board, pp.move).bottles
+                .any { it.isEmpty },
+            "move=${pp?.move}")
+        // Anti-loop must not bury the swap: current state in history.
+        val ppH = Solver.planProgress(board, setOf(6, 1, 2),
+            history = setOf(board.canonical()), racks = 3)
+        check("4281 racks+history: still preserves an empty",
+            ppH != null && Solver.apply(board, ppH.move).bottles
+                .any { it.isEmpty },
+            "move=${ppH?.move}")
+        // Control racks=0: empty-swap stays pruned (unchanged).
+        val pp0 = Solver.planProgress(board, setOf(6, 1, 2), racks = 0)
+        check("4281 racks=0 control: no empty-swap move",
+            pp0 != null && Solver.apply(board, pp0.move).bottles
+                .none { it.isEmpty },
+            "move=${pp0?.move}")
+    }
+    // v0.21 relay 4409 board (racks=2, targets pink/orange):
+    // planner parked slate 5->3 into last empty, reveal 9->11
+    // empty=0, game_no_moves 4442. Forest 7->3 swap must win.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(UNKNOWN, 17, UNKNOWN, 3)),
+            Bottle(listOf(4, 0, 5, 7)),    // blue brown purple green
+            Bottle(listOf(6, 6, 6, 6)),    // pink x4 complete
+            Bottle(emptyList()),
+            Bottle(listOf(0, 7, 2)),       // brown green orange
+            Bottle(listOf(3, 4, 3, 16)),   // red blue red slate
+            Bottle(listOf(8, 8, 8, 8)),    // light-blue x4 complete
+            Bottle(listOf(17)),            // forest
+            Bottle(listOf(1, 0, 16, 16)))) // yellow brown slate slate
+        val pp = Solver.planProgress(board, setOf(6, 2), racks = 2)
+        check("4409 racks: not slate 5->3 consuming last empty",
+            pp != null && !(pp.move.from == 5 && pp.move.to == 3),
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("4409 racks: chosen move preserves an empty",
+            pp != null && Solver.apply(board, pp.move).bottles
+                .any { it.isEmpty },
+            "move=${pp?.move}")
     }
 
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")

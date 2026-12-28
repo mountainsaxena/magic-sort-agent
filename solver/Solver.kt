@@ -91,7 +91,7 @@ sealed class SolveResult {
 object Solver {
 
     /** All legal pours from [board], with pointless-move pruning. */
-    fun legalMoves(board: Board): List<Move> {
+    fun legalMoves(board: Board, allowEmptySwap: Boolean = false): List<Move> {
         val out = ArrayList<Move>()
         val bs = board.bottles
         for (i in bs.indices) {
@@ -109,7 +109,16 @@ object Solver {
                 // Prune: moving a whole single-color bottle into an empty bottle
                 // changes nothing (same canonical state) — except into a tagged
                 // bottle, which can be real progress toward its required color.
+                // v0.21 exception: with racks remaining (reveal
+                // pending), pouring a whole single-color bottle
+                // into the empty bottle is NOT a no-op in the game:
+                // it preserves an empty (source becomes the new
+                // empty) while the pour triggers the rack reveal.
+                // Relay 4281/4409: planner instead parked a partial
+                // group into the last empty, reveal added bottles
+                // with empty=0, board died (game_no_moves 4304/4442).
                 if (dst.isEmpty && dst.onlyColor == null && src.isSingleColor &&
+                    !allowEmptySwap &&
                     !(src.onlyColor != null && src.top != src.onlyColor)) continue
                 // WHOLE-GROUP rule (v0.7, live Level 174): Magic Sort
                 // does NOT split the top group to fit a smaller gap.
@@ -622,8 +631,18 @@ object Solver {
         beamWidth: Int = 300,
         maxMillis: Long = 250,
         forbidden: Set<Pair<Int, Int>> = emptySet(),
-        excludedSources: Set<Int> = emptySet()
+        excludedSources: Set<Int> = emptySet(),
+        racks: Int = 0
     ): PartialPlan? {
+        // v0.21: racks remaining = a reveal may add bottles after
+        // the next pour/completion; the last empty must survive it.
+        val allowSwap = racks > 0
+        // Empty-swap lands on the same canonical state; exempt the
+        // current state from history so anti-loop does not bury the
+        // one empty-preserving move (swap-back is still stopped by
+        // the executor's forbidden cycle pairs / no-progress guard).
+        val effHistory = if (allowSwap) history - board.canonical()
+            else history
         val t0 = System.currentTimeMillis()
         // Speed (v0.12, Sonam: "make it faster"): planning budget
         // ~300ms typical. 12+ bottle boards (3 rows / rack phase
@@ -637,7 +656,7 @@ object Solver {
         // had no effect twice (wood remnant/unreadable) is
         // excluded for one cycle — hard exclusion, unlike
         // forbidden pairs which yield when no alternative.
-        val firstMoves = legalMoves(board)
+        val firstMoves = legalMoves(board, allowSwap)
             .filter { it.from !in excludedSources }
         if (firstMoves.isEmpty()) return null
         val before = boardScore(board, targetColors)
@@ -655,12 +674,69 @@ object Solver {
             val unfinished = after.bottles.any {
                 !it.locked && !it.isEmpty && !it.isComplete }
             if (!unfinished || completes(b, m)) return false
-            val next = legalMoves(after)
+            val next = legalMoves(after, allowSwap)
             // Dead end: no moves, or the ONLY moves undo this pour
             // (oscillation the game treats as no progress).
             return next.isEmpty() || next.all { it.from == m.to && it.to == m.from }
         }
         var viable = firstMoves.filter { !immediateDeadEnd(board, it) }
+        // Mobility reserve (v0.21, relay 3364 + 4441-4444: stage
+        // failed twice the same way — planner spent the last empty
+        // / consolidated into a distinct-tops no-empty board, game
+        // showed No Available Moves; second time it KNEW all lines
+        // died, score -7617, and poured anyway). Hard rules when a
+        // mobility-safe alternative exists, exempting moves that
+        // complete a bottle, pour/expose a key layer, or complete
+        // a sack/rack target color (unlock transitions outside
+        // the model):
+        //  - never leave zero known legal moves (unknown top is a
+        //    gamble, not mobility — v0.18 logic, now hard);
+        //  - spending the LAST empty requires >=2 legal moves left;
+        //  - exact 3-ply mobility: all lines dead within 3 plies
+        //    loses to any alternative surviving 3 plies.
+        fun exempt(m: Move): Boolean {
+            if (completes(board, m)) return true
+            val src = board.bottles[m.from]
+            if (src.hasKey && src.keyLayer >= src.layers.size - m.amount)
+                return true // pours the key layer: cabinet unlock
+            val afterSrc = apply(board, m).bottles[m.from]
+            if (afterSrc.hasKey &&
+                afterSrc.keyLayer == afterSrc.layers.size - 1 &&
+                src.keyLayer < src.layers.size - 1) return true // exposes key
+            return false
+        }
+        fun legalAfter(b: Board, m: Move): List<Move> =
+            legalMoves(apply(b, m), allowSwap).filter {
+                !(it.from == m.to && it.to == m.from) }
+        fun survivesPlies(b: Board, plies: Int, prev: Move?): Boolean {
+            if (b.isGoal()) return true
+            val moves = legalMoves(b, allowSwap).filter {
+                prev == null || !(it.from == prev.to && it.to == prev.from) }
+            if (moves.isEmpty()) return false
+            if (plies <= 0) return true
+            return moves.any { survivesPlies(apply(b, it), plies - 1, it) }
+        }
+        fun mobilitySafe(m: Move): Boolean {
+            if (exempt(m)) return true
+            val after = apply(board, m)
+            val legal = legalAfter(board, m)
+            if (legal.isEmpty()) return false
+            val spendsLastEmpty = board.bottles[m.to].isEmpty &&
+                after.bottles.none { it.isEmpty && !it.locked }
+            if (spendsLastEmpty && legal.size < 2) return false
+            // Reveal-pending exemption: a pour exposing a "?" top
+            // changes the real board on re-read; exact-ply model
+            // death (unknown tops unpourable in-model) must not
+            // hard-exclude it in favor of sealing those unknowns
+            // (level175 fixture: 10->2 reveal vs 2->10 seal).
+            // Zero known legal moves above stays unsafe (gamble).
+            val reveals = after.bottles[m.from].top == UNKNOWN &&
+                board.bottles[m.to].layers.none { it == UNKNOWN }
+            if (reveals) return true
+            return survivesPlies(after, 2, m)
+        }
+        val safeMoves = viable.filter { mobilitySafe(it) }
+        if (safeMoves.isNotEmpty()) viable = safeMoves
         // Anti-loop (v0.18, Level 179 red cycle 9->4, 4->3, 9->4...):
         // a first move landing on an already-visited canonical state
         // (history includes refinement-accepted boards) or explicitly
@@ -670,7 +746,7 @@ object Solver {
         // repeated until the 4-visit stop.
         val nonLooping = viable.filter {
             (it.from to it.to) !in forbidden &&
-                apply(board, it).canonical() !in history }
+                apply(board, it).canonical() !in effHistory }
         if (nonLooping.isNotEmpty()) viable = nonLooping
         // All-lines-die fallback (v0.19, Level 179 fresh): every
         // first move is an immediate dead end in the model (blue
@@ -685,7 +761,7 @@ object Solver {
             allDie = true
             val fresh = firstMoves.filter {
                 (it.from to it.to) !in forbidden &&
-                    apply(board, it).canonical() !in history }
+                    apply(board, it).canonical() !in effHistory }
             viable = fresh.ifEmpty { firstMoves }
         }
 
@@ -700,7 +776,7 @@ object Solver {
             // value along the line; canonical key is cached in the
             // state instead of recomputed for history + dedup.
             var s = boardScore(b, targetColors, moves) - depth * 15.0 + transitionBonus
-            if (key in history) s -= 2500.0
+            if (key in effHistory) s -= 2500.0
             return s
         }
         // Survival-aware scoring (v0.10, watcher brute-force at relay
@@ -717,7 +793,7 @@ object Solver {
         // "?" matched) beat green->empty (known light-blue follow-up).
         fun survivingTerminal(b: Board): Boolean =
             b.isGoal() || (b.bottles.any { !it.locked && it.top == UNKNOWN } &&
-                legalMoves(b).isNotEmpty())
+                legalMoves(b, allowSwap).isNotEmpty())
         val bestPeakByFirst = HashMap<Move, Double>()
         val bestSurvivingByFirst = HashMap<Move, Double>()
         fun record(state: State, surviving: Boolean) {
@@ -732,7 +808,7 @@ object Solver {
         var frontier = viable.map { m ->
             val after = apply(board, m)
             val key = after.canonical()
-            val moves = legalMoves(after)
+            val moves = legalMoves(after, allowSwap)
             State(after, m, 1,
                 stateScore(after, 1, key, transitionAdjustment(board, m, after), moves),
                 m, key, moves)
@@ -755,7 +831,7 @@ object Solver {
                     expanded = true
                     val after = apply(s.board, m)
                     val key = after.canonical()
-                    val childMoves = legalMoves(after)
+                    val childMoves = legalMoves(after, allowSwap)
                     val adj = transitionAdjustment(s.board, m, after)
                     // Positive transition value decays with depth so
                     // lines cannot farm reveal/free bonuses by
@@ -805,7 +881,8 @@ object Solver {
             val peak = bestPeakByFirst[m] ?: run {
                 val after = apply(board, m)
                 stateScore(after, 1, after.canonical(),
-                    transitionAdjustment(board, m, after), legalMoves(after))
+                    transitionAdjustment(board, m, after),
+                    legalMoves(after, allowSwap))
             }
             val surviving = bestSurvivingByFirst[m]
             // All lines die inside horizon: heavy penalty vs any
@@ -814,15 +891,59 @@ object Solver {
             // A completing first move is exempt: it may unlock a
             // sack/rack phase, so its lines are not proven dead
             // (same rule as immediateDeadEnd).
+            // Mobility reserve penalty (v0.21): leaving <2 legal
+            // known moves, or distinct tops with no empty, is how
+            // both relay 3364/4441 failures started — price it
+            // below any mobility-preserving alternative even when
+            // the hard filter could not exclude it (no safe move).
+            val afterM = apply(board, m)
+            val legalCnt = legalAfter(board, m).size
+            val tops = afterM.bottles.filter {
+                !it.locked && !it.isEmpty && !it.isComplete }
+                .mapNotNull { it.top }.filter { it != UNKNOWN }
+            val distinctNoEmpty = afterM.bottles.none {
+                it.isEmpty && !it.locked } &&
+                tops.size == tops.distinct().size && tops.isNotEmpty()
+            val mobilityPenalty = if (exempt(m)) 0.0 else
+                (if (legalCnt < 2) 2500.0 else 0.0) +
+                (if (distinctNoEmpty) 1200.0 else 0.0)
+            // Reveal-never-seal stays dominant over mobility
+            // pricing: filling a bottle over hidden layers buries
+            // them permanently (Level 175 fixture regression when
+            // mobility filter removed the reveal alternatives).
+            val sealedHidden = if (afterM.bottles[m.to].layers.size ==
+                    afterM.bottles[m.to].capacity)
+                afterM.bottles[m.to].layers.count { it == UNKNOWN }
+                else 0
+            val sealPenalty = sealedHidden * 6000.0
+            // v0.21 racks penalty: consuming the LAST empty while
+            // racks remain (source not emptied, no completion) is
+            // how relay 4281 (yellow 3->4) and 4409 (slate 5->3)
+            // died — reveal then lands on a no-empty board.
+            // Empty-preserving swaps/consolidations must win.
+            val consumesLastEmpty = racks > 0 && !exempt(m) &&
+                board.bottles[m.to].isEmpty &&
+                afterM.bottles.none { it.isEmpty && !it.locked }
+            val racksPenalty = if (consumesLastEmpty) 4000.0 else 0.0
             val score = (surviving ?:
                 if (completes(board, m)) peak else (peak - 1500.0)) +
-                if (allDie) transitionAdjustment(board, m, apply(board, m)) * 2.0
-                else 0.0
+                (if (allDie) transitionAdjustment(board, m, apply(board, m)) * 2.0
+                else 0.0) - mobilityPenalty - sealPenalty - racksPenalty
             ScoredMove(m, score,
                 moveReasons(board, m, apply(board, m), targetColors) +
-                    if (surviving == null && !completes(board, m))
+                    (if (surviving == null && !completes(board, m))
                         listOf("WARNING: all lines die within horizon")
-                    else emptyList())
+                    else emptyList()) +
+                    (if (racksPenalty > 0)
+                        listOf("WARNING: consumes last empty with racks=$racks remaining")
+                    else emptyList()) +
+                    (if (mobilityPenalty > 0)
+                        listOf("WARNING: mobility reserve legal=$legalCnt" +
+                            if (distinctNoEmpty) " distinct-tops-no-empty" else "")
+                    else emptyList()) +
+                    (if (allDie)
+                        listOf("WARNING: all-die fallback, no mobility-safe alternative")
+                    else emptyList()))
         }.sortedByDescending { it.score }
         val chosen = alternatives.first()
         val after = apply(board, chosen.move)

@@ -838,7 +838,8 @@ class Executor(private val context: Context) {
         if (excluded.isNotEmpty())
             AgentBus.log("Planning excluding suspect source(s) $excluded")
         val pp = Solver.planProgress(board, effectiveTargets(reading), history,
-            forbidden = recentCycleMoves(), excludedSources = excluded)
+            forbidden = recentCycleMoves(), excludedSources = excluded,
+            racks = reading.obstacles.count { it.kind == ObjectKind.RACK })
         suspectSource?.let {
             it.cyclesLeft--
             if (it.cyclesLeft <= 0) suspectSource = null
