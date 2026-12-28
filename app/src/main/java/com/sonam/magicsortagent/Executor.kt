@@ -839,7 +839,11 @@ class Executor(private val context: Context) {
             AgentBus.log("Planning excluding suspect source(s) $excluded")
         val pp = Solver.planProgress(board, effectiveTargets(reading), history,
             forbidden = recentCycleMoves(), excludedSources = excluded,
-            racks = reading.obstacles.count { it.kind == ObjectKind.RACK })
+            racks = reading.obstacles.count { it.kind == ObjectKind.RACK },
+            // v0.22: last executed move — planner must not reverse
+            // it or empty-swap twice (relay 4491-4503 ping-pong).
+            lastMove = recentMoves.lastOrNull()?.let {
+                Move(it.first, it.second, 0, it.third) })
         suspectSource?.let {
             it.cyclesLeft--
             if (it.cyclesLeft <= 0) suspectSource = null

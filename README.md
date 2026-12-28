@@ -1170,3 +1170,41 @@ not exist in the planner at all.
 Retest: install over v0.20, restart level fresh, Start. Expect
 the planner to preserve an empty while racks remain instead of
 parking a partial group in it. Untested on-device.
+
+### v0.22: empty-swap ping-pong loop (relay 4491-4503)
+
+v0.21 board, 7 bottles, racks=3, empty=1: planner chose
+4->1 purple x1 (empty-swap, all-lines-die warning, score
+2314), next board identical except empty moved, chose
+1->4 purple x1 back at the same score — infinite ping-pong.
+Root cause: v0.21 exempted the current canonical state from
+history when racks>0; a swap lands on the SAME canonical
+state (bottle order/empty identity ignored), so anti-loop
+never saw the revisit, and executor cycle pairs needed two
+repeats within six moves before forbidding anything.
+
+- **History exemption removed.** Executor history holds
+  pre-move + verified post-move canonical states, so a first
+  swap stays legal exactly once; the swap-back lands on a
+  visited state and is excluded whenever an alternative
+  exists. If every mobility-safe move loops, anti-loop
+  outranks mobility and falls back to fresh progress moves.
+- **Last-move ban**: `planProgress(lastMove=...)` (Executor
+  passes the last executed pour) — never reverse it, never
+  empty-swap twice consecutively, when an alternative exists.
+- **Swap gating + pricing**: empty-swap dropped when any
+  mobility-safe non-swap move exists; -3000 penalty when
+  all lines die / all-die fallback (prefer reveal/key/
+  consolidation over an empty shuffle), -1500 otherwise.
+  Still beats consuming the last empty under racks (-4000),
+  so v0.21 relay 4281/4409 behavior is preserved.
+- Regression: SolverTest exact relay 4491 board — two
+  consecutive decisions with history+lastMove do not loop;
+  forced 4->1 swap is followed by pink consolidation
+  (2->0), not 1->4 back. The v0.21 "swap allowed with
+  current state in history" test now asserts the opposite.
+
+Retest: install over v0.21, Start (restart level only if
+board is dead). Expect no repeated empty shuffles; a swap
+may happen once before a rack reveal, then real progress.
+Untested on-device.

@@ -632,17 +632,28 @@ object Solver {
         maxMillis: Long = 250,
         forbidden: Set<Pair<Int, Int>> = emptySet(),
         excludedSources: Set<Int> = emptySet(),
-        racks: Int = 0
+        racks: Int = 0,
+        lastMove: Move? = null
     ): PartialPlan? {
         // v0.21: racks remaining = a reveal may add bottles after
         // the next pour/completion; the last empty must survive it.
         val allowSwap = racks > 0
-        // Empty-swap lands on the same canonical state; exempt the
-        // current state from history so anti-loop does not bury the
-        // one empty-preserving move (swap-back is still stopped by
-        // the executor's forbidden cycle pairs / no-progress guard).
-        val effHistory = if (allowSwap) history - board.canonical()
-            else history
+        // v0.22 (relay 4491-4503): the v0.21 exemption of the
+        // current canonical state from history made empty-swap
+        // ping-pong forever (4->1 purple, then 1->4 purple, same
+        // score): a swap lands on the SAME canonical state, and
+        // exempting it meant anti-loop never saw the revisit.
+        // Executor history holds pre-move + verified post-move
+        // canonical states, so a first swap (current state not
+        // yet in history at plan time) stays legal exactly once;
+        // the swap-back lands on a visited state and is excluded
+        // whenever any alternative exists.
+        val effHistory = history
+        fun isEmptySwap(m: Move): Boolean {
+            val src = board.bottles[m.from]; val dst = board.bottles[m.to]
+            return dst.isEmpty && dst.onlyColor == null &&
+                src.isSingleColor && m.amount == src.layers.size
+        }
         val t0 = System.currentTimeMillis()
         // Speed (v0.12, Sonam: "make it faster"): planning budget
         // ~300ms typical. 12+ bottle boards (3 rows / rack phase
@@ -748,6 +759,45 @@ object Solver {
             (it.from to it.to) !in forbidden &&
                 apply(board, it).canonical() !in effHistory }
         if (nonLooping.isNotEmpty()) viable = nonLooping
+        else {
+            // v0.22: every mobility-safe move loops (e.g. only
+            // empty-swaps survive the safe filter and the state
+            // is already visited). Anti-loop outranks mobility:
+            // a mobility-unsafe progress move beats shuffling.
+            // No immediateDeadEnd filter: on a swap-or-die board
+            // every progress move is a model dead end (rack/sack
+            // unlock outside model) — all-die philosophy already
+            // prefers a dying reveal trigger over stalling, and
+            // over looping.
+            val freshFirst = firstMoves.filter {
+                (it.from to it.to) !in forbidden &&
+                    apply(board, it).canonical() !in effHistory }
+            if (freshFirst.isNotEmpty()) viable = freshFirst
+        }
+        // v0.22 anti-ping-pong: never reverse the last executed
+        // move, and never empty-swap twice consecutively (a swap
+        // makes zero canonical progress; a second one is pure
+        // shuffle), whenever an alternative exists. Executor
+        // cycle pairs needed 2 repeats within 6 moves — too slow.
+        if (lastMove != null) {
+            // Amount may be 0 (executor passes indices only): a
+            // swap leaves source empty + destination single-color.
+            val lastWasSwap = board.bottles[lastMove.to].isSingleColor &&
+                board.bottles[lastMove.from].isEmpty
+            val noReverse = viable.filter {
+                !(it.from == lastMove.to && it.to == lastMove.from) &&
+                    !(lastWasSwap && isEmptySwap(it)) }
+            if (noReverse.isNotEmpty()) viable = noReverse
+        }
+        // v0.22 swap gating: an empty-swap is a rack-reveal
+        // trigger / empty-preservation device, not progress.
+        // If any mobility-safe non-swap move exists (consolida-
+        // tion, reveal, key), the swap is not needed — drop it.
+        // It survives only when every safe alternative would
+        // consume the last empty (v0.21 relay 4281/4409 boards).
+        val safeNonSwap = viable.filter { !isEmptySwap(it) && mobilitySafe(it) }
+        if (safeNonSwap.isNotEmpty())
+            viable = viable.filter { !isEmptySwap(it) }
         // All-lines-die fallback (v0.19, Level 179 fresh): every
         // first move is an immediate dead end in the model (blue
         // consolidation reveals pink, but no pink destination
@@ -761,8 +811,18 @@ object Solver {
             allDie = true
             val fresh = firstMoves.filter {
                 (it.from to it.to) !in forbidden &&
-                    apply(board, it).canonical() !in effHistory }
-            viable = fresh.ifEmpty { firstMoves }
+                    apply(board, it).canonical() !in effHistory &&
+                    !(lastMove != null && it.from == lastMove.to &&
+                        it.to == lastMove.from) }
+            // v0.22: all-die ranking prefers reveal/key/consolida-
+            // tion over an empty shuffle (swapPenalty below); a
+            // swap remains only if it is the sole fresh option.
+            viable = fresh.ifEmpty {
+                val noReverse = firstMoves.filter {
+                    !(lastMove != null && it.from == lastMove.to &&
+                        it.to == lastMove.from) }
+                noReverse.ifEmpty { firstMoves }
+            }
         }
 
         data class State(val board: Board, val first: Move, val depth: Int,
@@ -925,10 +985,19 @@ object Solver {
                 board.bottles[m.to].isEmpty &&
                 afterM.bottles.none { it.isEmpty && !it.locked }
             val racksPenalty = if (consumesLastEmpty) 4000.0 else 0.0
+            // v0.22: empty-swap = zero canonical progress. Price
+            // it below any real consolidation/reveal, hardest in
+            // the all-die fallback (relay 4491: swap scored 2314
+            // and beat pink consolidation, then swapped back).
+            // Still beats consuming the last empty under racks
+            // (racksPenalty 4000 + mobility), preserving v0.21.
+            val swapPenalty = if (!isEmptySwap(m)) 0.0
+                else if (allDie || surviving == null) 3000.0 else 1500.0
             val score = (surviving ?:
                 if (completes(board, m)) peak else (peak - 1500.0)) +
                 (if (allDie) transitionAdjustment(board, m, apply(board, m)) * 2.0
-                else 0.0) - mobilityPenalty - sealPenalty - racksPenalty
+                else 0.0) - mobilityPenalty - sealPenalty - racksPenalty -
+                swapPenalty
             ScoredMove(m, score,
                 moveReasons(board, m, apply(board, m), targetColors) +
                     (if (surviving == null && !completes(board, m))
@@ -940,6 +1009,9 @@ object Solver {
                     (if (mobilityPenalty > 0)
                         listOf("WARNING: mobility reserve legal=$legalCnt" +
                             if (distinctNoEmpty) " distinct-tops-no-empty" else "")
+                    else emptyList()) +
+                    (if (swapPenalty > 0)
+                        listOf("WARNING: empty-swap, zero canonical progress")
                     else emptyList()) +
                     (if (allDie)
                         listOf("WARNING: all-die fallback, no mobility-safe alternative")

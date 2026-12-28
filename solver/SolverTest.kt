@@ -916,12 +916,16 @@ fun main() {
             pp != null && Solver.apply(board, pp.move).bottles
                 .any { it.isEmpty },
             "move=${pp?.move}")
-        // Anti-loop must not bury the swap: current state in history.
+        // v0.22 semantics change (relay 4491-4503 ping-pong):
+        // current state already in history means the swap was
+        // already executed from this state — swapping again is
+        // the loop, so anti-loop must now bury it and pick a
+        // real (canonical-progress) move instead.
         val ppH = Solver.planProgress(board, setOf(6, 1, 2),
             history = setOf(board.canonical()), racks = 3)
-        check("4281 racks+history: still preserves an empty",
-            ppH != null && Solver.apply(board, ppH.move).bottles
-                .any { it.isEmpty },
+        check("4281 racks+history: no second empty-swap",
+            ppH != null && Solver.apply(board, ppH.move).canonical() !=
+                board.canonical(),
             "move=${ppH?.move}")
         // Control racks=0: empty-swap stays pruned (unchanged).
         val pp0 = Solver.planProgress(board, setOf(6, 1, 2), racks = 0)
@@ -952,6 +956,57 @@ fun main() {
             pp != null && Solver.apply(board, pp.move).bottles
                 .any { it.isEmpty },
             "move=${pp?.move}")
+    }
+
+    // v0.22 relay 4491-4503 empty-swap ping-pong: racks=3,
+    // planner chose 4->1 purple x1 swap (all-lines-die, 2314),
+    // then 1->4 purple x1 back, forever. Two consecutive
+    // decisions with executor history + lastMove must not loop:
+    // second move is neither the reverse nor another swap.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(5, 5, 5, 6), capacity = 6),       // purple x3 pink
+            Bottle(emptyList(), capacity = 6),
+            Bottle(listOf(0, 16, 0, 7, 6), capacity = 6,   // brown slate brown green(key) pink
+                keyLayer = 3),
+            Bottle(listOf(2, 3, 2), capacity = 6),          // orange red orange
+            Bottle(listOf(5), capacity = 6),                // purple
+            Bottle(listOf(8, 6, 6, 6), capacity = 6),       // light-blue pink x3
+            Bottle(listOf(1, 0, 8, 8), capacity = 6)))      // yellow brown light-blue x2
+        val pp1 = Solver.planProgress(board, racks = 3)
+        check("4491 ping-pong: first plan exists", pp1 != null)
+        if (pp1 != null) {
+            val after1 = Solver.apply(board, pp1.move)
+            // Executor history: pre-move + verified post-move state.
+            val history = setOf(board.canonical(), after1.canonical())
+            val pp2 = Solver.planProgress(after1, history = history,
+                racks = 3, lastMove = pp1.move)
+            check("4491 ping-pong: second plan exists", pp2 != null,
+                "first=${pp1.move}")
+            check("4491 ping-pong: second move not reverse of first",
+                pp2 != null && !(pp2.move.from == pp1.move.to &&
+                    pp2.move.to == pp1.move.from),
+                "first=${pp1.move} second=${pp2?.move} " +
+                    "alts=${pp2?.alternatives?.map { it.move to it.score }}")
+            check("4491 ping-pong: not swap-then-swap",
+                pp2 != null && !(after1.canonical() == board.canonical() &&
+                    Solver.apply(after1, pp2.move).canonical() ==
+                        after1.canonical()),
+                "first=${pp1.move} second=${pp2?.move}")
+            // Direct: force the historical first swap 4->1, then
+            // the next decision must not swap back 1->4.
+            val swapped = Solver.apply(board, Move(4, 1, 1, 5))
+            val ppB = Solver.planProgress(swapped,
+                history = setOf(board.canonical(), swapped.canonical()),
+                racks = 3, lastMove = Move(4, 1, 1, 5))
+            check("4491 ping-pong: after 4->1 swap, not 1->4 back",
+                ppB != null && !(ppB.move.from == 1 && ppB.move.to == 4),
+                "move=${ppB?.move} alts=${ppB?.alternatives?.map { it.move to it.score }}")
+            check("4491 ping-pong: after swap, real progress move",
+                ppB != null && Solver.apply(swapped, ppB.move).canonical() !=
+                    swapped.canonical(),
+                "move=${ppB?.move}")
+        }
     }
 
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
