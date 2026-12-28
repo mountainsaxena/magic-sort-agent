@@ -404,6 +404,46 @@ fun main() {
             pp8 != null && pp8.move.from == 5 && pp8.move.to == 9 && pp8.move.amount == 1,
             "move=${pp8?.move}")
     }
+
+    // 24. v0.10 survival-aware scoring. Relay move-9 board (312, as
+    // read with bottle[3] locked, empty bottle[5] present): watcher
+    // brute-force — every line dies within 5 moves, no completion.
+    // Planner must prefer the line preserving the empty bottle /
+    // tagged consolidation (8->4 brown into brown-tagged) over
+    // spending the empty on purple consolidation (0->5), and flag
+    // dying lines instead of trusting peak intermediate score.
+    run {
+        val m9 = Board(listOf(
+            Bottle(listOf(2, 5, 5)), Bottle(listOf(4, 4, 4, 4)),
+            Bottle(listOf(7, 7, 7, 7)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN), locked = true),
+            Bottle(listOf(0), onlyColor = 0), Bottle(emptyList()),
+            Bottle(listOf(3, 3, 3, 3)), Bottle(listOf(16, 8, 16, 1)),
+            Bottle(listOf(16, 8, 5, 0)),
+            Bottle(listOf(16, 1, 8, 2), onlyColor = 16)))
+        val pp = Solver.planProgress(m9, setOf(5))
+        check("move9 survival planner preserves empty (8->4 brown)",
+            pp != null && pp.move.from == 8 && pp.move.to == 4 &&
+                pp.move.color == 0,
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("move9 dying lines flagged in reasons",
+            pp != null && pp.alternatives.all { alt ->
+                alt.reasons.any { it.contains("all lines die") } },
+            "alts=${pp?.alternatives?.map { it.move to it.reasons }}")
+        // v0.9 stuck board revealed: completing purple NOW beats
+        // light-blue consolidation first (same peak, later).
+        val stuck = Board(listOf(
+            Bottle(listOf(2, 2)), Bottle(listOf(4, 4, 4, 4)),
+            Bottle(listOf(7, 7, 7, 7)),
+            Bottle(listOf(UNKNOWN, 1, UNKNOWN, 5)),
+            Bottle(listOf(0, 0), onlyColor = 0), Bottle(listOf(5, 5, 5)),
+            Bottle(listOf(3, 3, 3, 3)), Bottle(listOf(16, 8, 16, 1)),
+            Bottle(listOf(16, 8)), Bottle(listOf(16, 1, 8), onlyColor = 16)))
+        val pp2 = Solver.planProgress(stuck, setOf(5))
+        check("survival planner completes purple first 3->5",
+            pp2 != null && pp2.move.from == 3 && pp2.move.to == 5 &&
+                pp2.completesBottle, "move=${pp2?.move}")
+    }
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

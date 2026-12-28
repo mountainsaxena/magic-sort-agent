@@ -57,13 +57,23 @@ data class DetectedObject(
     /** Rope/tag color vote confidence 0..1 (tagged bottles; -1 = n/a). */
     val tagConfidence: Double = -1.0,
     /** Human-readable tag vote breakdown for relay/debug logs. */
-    val tagVotes: String = ""
+    val tagVotes: String = "",
+    /** Confidence this object is truly a covered/locked sack 0..1
+     *  (v0.10; -1 = n/a). Low-confidence locked bottles plan as
+     *  revealed so one sack misclassification cannot stall a move. */
+    val lockConfidence: Double = -1.0,
+    /** Sack-evidence breakdown for relay/debug logs (v0.10). */
+    val sackEvidence: String = ""
 ) {
     val centerX get() = (left + right) / 2f
     val centerY get() = (top + bottom) / 2f
     val width get() = right - left
     val height get() = bottom - top
-    val tappable get() = kind == ObjectKind.LIQUID_BOTTLE || kind == ObjectKind.EMPTY_BOTTLE
+    val tappable get() = kind == ObjectKind.LIQUID_BOTTLE ||
+        kind == ObjectKind.EMPTY_BOTTLE ||
+        // Ambiguous sack (v0.10): low lock confidence = probably a
+        // revealed bottle; planner may pour from it, executor verifies.
+        (kind == ObjectKind.COVERED_BOTTLE && lockConfidence in 0.0..0.67)
 }
 
 data class BoardReading(
@@ -804,7 +814,17 @@ object BoardConsensus {
             val objs = group.map { it.bottles[i] }
             val kind = objs.groupingBy { it.kind }.eachCount()
                 .maxByOrNull { it.value }!!.key
-            val locked = objs.count { it.bottle?.locked == true } * 2 > n
+            val lockedVotes = objs.count { it.bottle?.locked == true }
+            val locked = lockedVotes * 2 > n
+            // Lock confidence (v0.10): consensus share, tempered by
+            // per-frame sack-evidence confidence when available.
+            val frameLockConf = objs.filter { it.bottle?.locked == true }
+                .map { it.lockConfidence }.filter { it >= 0.0 }
+            val lockConfidence = if (!locked) -1.0 else {
+                val share = lockedVotes.toDouble() / n
+                if (frameLockConf.isEmpty()) share
+                else minOf(share, frameLockConf.average().coerceAtLeast(share * 0.5))
+            }
             // Tag: majority non-null color if at least half saw a tag.
             val tagVotes = objs.mapNotNull { it.bottle?.onlyColor }
                 .groupingBy { it }.eachCount()
@@ -832,10 +852,12 @@ object BoardConsensus {
                     if (b.onlyColor == tag) 2 else 0
             } ?: objs[0]
             bottles.add(rep.copy(
-                kind = kind,
+                kind = if (!locked && kind == ObjectKind.COVERED_BOTTLE)
+                    ObjectKind.LIQUID_BOTTLE else kind,
                 bottle = Bottle(layers.toMutableList(),
                     rep.bottle?.capacity ?: 4, onlyColor = tag, locked = locked),
-                note = (rep.note + " consensus$n").trim()))
+                note = (rep.note + " consensus$n").trim(),
+                lockConfidence = lockConfidence))
             layerConf.add(confs)
         }
         val targets = group.flatMap { it.targetColors }
@@ -863,12 +885,28 @@ object BoardConsensus {
      *  boards keep the consensus colors. */
     fun planningBoard(reading: BoardReading): Board {
         val board = reading.board ?: return Board(emptyList())
-        if (reading.layerConfidence.isEmpty()) return board
         return Board(board.bottles.mapIndexed { i, b ->
-            val confs = reading.layerConfidence.getOrNull(i) ?: return@mapIndexed b
-            b.copy(layers = b.layers.mapIndexed { j, c ->
+            val confs = reading.layerConfidence.getOrNull(i)
+            val layers = if (confs == null) b.layers else b.layers.mapIndexed { j, c ->
                 if ((confs.getOrNull(j) ?: 1.0) <= 0.67) UNKNOWN else c
-            })
+            }
+            // Low-confidence locked (v0.10): a "sack" without positive
+            // sack evidence is probably a revealed ?-layer bottle
+            // (live v0.9: [?,yellow,?,purple] read locked, purple
+            // completion move invisible, agent stuck). Plan it as
+            // revealed with its sampled layers (UNKNOWN where the
+            // read has no sample); executor verifies by contents and
+            // re-reads after the pour. High-confidence sacks stay
+            // locked and are never tapped.
+            val lockConf = reading.bottles.getOrNull(i)?.lockConfidence ?: -1.0
+            if (b.locked && lockConf in 0.0..0.67) {
+                val sampled = if (layers.isEmpty() || layers.all { it == UNKNOWN } &&
+                    reading.bottles.getOrNull(i)?.samples?.isNotEmpty() == true)
+                    reading.bottles[i].samples.map {
+                        if (it.gray) UNKNOWN else it.colorId }
+                else layers
+                b.copy(layers = sampled, locked = false)
+            } else b.copy(layers = layers)
         })
     }
 }
@@ -1179,21 +1217,39 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         // (~0.0). Bottom-third purple is the discriminator.
         var purple = 0; var gold = 0; var liquid = 0; var total = 0
         var bottomPurple = 0; var bottomTotal = 0
+        // v0.10 sack-evidence stats by vertical third: BRIGHT purple
+        // fabric (sack cloth / purple liquid, max>=85), gold position
+        // (medallion = middle third; yellow liquid layer = a full band,
+        // often bottom), and near-black fraction (hidden "?" layers).
+        val thirdTotal = IntArray(3); val thirdBrightPurple = IntArray(3)
+        val thirdGold = IntArray(3); val thirdDark = IntArray(3)
+        var brightPurple = 0; var dark = 0
         var y = c.top + ch / 8
         while (y < c.bottom - ch / 20) {
+            val third = when {
+                y < c.top + ch / 3 -> 0
+                y < c.top + ch * 2 / 3 -> 1
+                else -> 2
+            }
             var x = c.left + cw * 28 / 100
             while (x < c.right - cw * 28 / 100) {
                 val col = px(x, y)
                 val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
-                total++
+                total++; thirdTotal[third]++
                 val (hue, sat, _) = Palette.hsv(r, g, b)
                 val isPurple = hue in 245.0..305.0 && sat > 0.30 && b > r && b > g
                 if (isPurple) purple++
+                if (isPurple && maxOf(r, g, b) >= 85) {
+                    brightPurple++; thirdBrightPurple[third]++
+                }
+                if (maxOf(r, g, b) < 60) { dark++; thirdDark[third]++ }
                 if (y >= c.top + ch * 2 / 3) {
                     bottomTotal++
                     if (isPurple) bottomPurple++
                 }
-                if (hue in 32.0..58.0 && sat > 0.50 && r > 115) gold++ // yellow/gold tag
+                if (hue in 32.0..58.0 && sat > 0.50 && r > 115) {
+                    gold++; thirdGold[third]++ // yellow/gold tag or medallion
+                }
                 if (Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55 &&
                     Palette.match(r, g, b, cal.paletteMaxScore).score <= cal.paletteMaxScore) liquid++
                 x += 4
@@ -1231,12 +1287,42 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             if (bottomTotal == 0) 0f else bottomPurple.toFloat() / bottomTotal
         val liquidFrac = if (total == 0) 0f else liquid.toFloat() / total
 
-        // Covered sack: purple fabric full-height (incl. bottom third)
-        // + gold "1" tag.
-        if (purpleFrac > 0.50f && bottomPurpleFrac > 0.50f && gold > 15) {
+        // Covered sack (v0.10 positive evidence): purple+dark+gold is
+        // NOT enough — live v0.9 bottle [?,yellow,?,purple] passed the
+        // old test (dark "?" layers count purple-hue, yellow layer
+        // counts gold) and was read locked, hiding the purple
+        // completion move; agent stuck with no legal move. A real
+        // sack is BRIGHT purple fabric full-height (measured fixture:
+        // bright-purple thirds 0.78/0.35/1.00, dark 0.03, gold
+        // medallion in the MIDDLE third) vs revealed ?-bottle
+        // (bright thirds 0.85/0.15/0.01, dark 0.38, gold = yellow
+        // band in bottom third 0.56). Require fabric + medallion
+        // position + low dark; clear revealed evidence (dark ? layers
+        // / non-purple bottom / gold band low) classifies liquid;
+        // anything borderline is a LOW-CONFIDENCE locked bottle that
+        // planning treats as revealed (see BoardConsensus).
+        fun thirdFrac(counts: IntArray, i: Int): Float =
+            if (thirdTotal[i] == 0) 0f else counts[i].toFloat() / thirdTotal[i]
+        val brightFrac = if (total == 0) 0f else brightPurple.toFloat() / total
+        val darkFrac = if (total == 0) 0f else dark.toFloat() / total
+        val brightThirds = (0..2).map { thirdFrac(thirdBrightPurple, it) }
+        val goldThirds = (0..2).map { thirdFrac(thirdGold, it) }
+        val sackEvidence = "brightPurple=${"%.2f".format(brightFrac)} " +
+            "thirds=${brightThirds.joinToString("/") { "%.2f".format(it) }} " +
+            "goldThirds=${goldThirds.joinToString("/") { "%.2f".format(it) }} " +
+            "dark=${"%.2f".format(darkFrac)} purple=${"%.2f".format(purpleFrac)}"
+        val sackCandidate = purpleFrac > 0.50f && bottomPurpleFrac > 0.50f && gold > 15
+        val strongSack = sackCandidate && brightFrac > 0.52f &&
+            brightThirds[2] > 0.60f && brightThirds[1] > 0.18f &&
+            goldThirds[1] > 0.05f && goldThirds[2] < 0.18f && darkFrac < 0.16f
+        val revealedEvidence = darkFrac > 0.18f || brightThirds[2] < 0.25f ||
+            goldThirds[2] > 0.20f
+        val ambiguousSack = sackCandidate && !strongSack && !revealedEvidence
+        if (strongSack) {
             return DetectedObject(ObjectKind.COVERED_BOTTLE, c.left, c.top, c.right, c.bottom,
                 bottle = Bottle(List(cal.capacity) { UNKNOWN }, cal.capacity, locked = true),
-                note = "covered sack (tag 1): locked until uncovered")
+                note = "covered sack (tag 1): locked until uncovered [$sackEvidence]",
+                lockConfidence = 0.95, sackEvidence = sackEvidence)
         }
         // Cream count scales with capture resolution (1080 live vs 944
         // fixture gave a false tag on a corked pink bottle): normalize.
@@ -1353,13 +1439,27 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         // Layers list is mutable and filled by resolveColors after adaptive
         // clustering across the whole frame.
         val layers = samples.map { UNKNOWN }.toMutableList()
+        if (ambiguousSack) {
+            // Borderline sack evidence: keep sampled layers, mark
+            // locked with LOW confidence — planningBoard treats it as
+            // revealed so it cannot stall a completion move.
+            return DetectedObject(ObjectKind.COVERED_BOTTLE, c.left, c.top, c.right, c.bottom,
+                bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor, locked = true),
+                note = "ambiguous sack (low lock confidence, plans as revealed) [$sackEvidence]",
+                samples = samples,
+                tagConfidence = tagConfidence, tagVotes = tagVotes,
+                lockConfidence = 0.45, sackEvidence = sackEvidence)
+        }
         return DetectedObject(ObjectKind.LIQUID_BOTTLE, c.left, c.top, c.right, c.bottom,
             bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor),
-            note = if (tagged) "tagged bottle onlyColor=${Palette.name(onlyColor ?: UNKNOWN)}" +
-                " tagConf=${"%.2f".format(tagConfidence)} votes=[$tagVotes]" else "",
+            note = (if (tagged) "tagged bottle onlyColor=${Palette.name(onlyColor ?: UNKNOWN)}" +
+                " tagConf=${"%.2f".format(tagConfidence)} votes=[$tagVotes]" else "") +
+                if (sackCandidate) " revealed-not-sack [$sackEvidence]" else "",
             samples = samples,
             tagConfidence = tagConfidence,
-            tagVotes = tagVotes)
+            tagVotes = tagVotes,
+            lockConfidence = if (sackCandidate) 0.05 else -1.0,
+            sackEvidence = if (sackCandidate) sackEvidence else "")
     }
 
     /** Sample layer colors bottom-to-top. Multiple columns avoiding the

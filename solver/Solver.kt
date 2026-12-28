@@ -344,9 +344,12 @@ object Solver {
             apply(b, m).bottles[m.to].isComplete && !b.bottles[m.to].isComplete
         fun immediateDeadEnd(b: Board, m: Move): Boolean {
             val after = apply(b, m)
-            // Exposing a hidden "?" layer changes the board on re-read;
-            // never a proven dead end (same logic as sack-unlock completion).
-            if (after.bottles[m.from].top == UNKNOWN) return false
+            // A hidden "?" layer on ANY top changes the board on
+            // re-read (revealed color may unlock moves); never a
+            // proven dead end (same logic as sack-unlock completion).
+            // v0.10: source-only check asymmetrically killed the
+            // purple-completion-first line on the v0.9 stuck board.
+            if (after.bottles.any { !it.locked && it.top == UNKNOWN }) return false
             val unfinished = after.bottles.any {
                 !it.locked && !it.isEmpty && !it.isComplete }
             if (!unfinished || completes(b, m)) return false
@@ -361,44 +364,97 @@ object Solver {
         data class State(val board: Board, val first: Move, val depth: Int,
                          val score: Double, val prev: Move?)
         fun stateScore(b: Board, depth: Int): Double {
-            var s = boardScore(b, targetColors) - depth * 2.0
+            // Depth discount (v0.10): completing sooner / preserving
+            // mobility now beats the same peak reached later.
+            var s = boardScore(b, targetColors) - depth * 15.0
             if (b.canonical() in history) s -= 600.0
             return s
+        }
+        // Survival-aware scoring (v0.10, watcher brute-force at relay
+        // move 9): peak intermediate score let greedy consolidations
+        // that die 3 moves later win. Track best SURVIVING line per
+        // first move (reaches horizon, goal, or a reveal-pending
+        // unknown top) separately from peak; a first move whose
+        // lines all die inside the horizon is penalized, however
+        // pretty the intermediate board looked.
+        fun survivingTerminal(b: Board): Boolean =
+            b.isGoal() || b.bottles.any { !it.locked && it.top == UNKNOWN }
+        val bestPeakByFirst = HashMap<Move, Double>()
+        val bestSurvivingByFirst = HashMap<Move, Double>()
+        fun record(state: State, surviving: Boolean) {
+            if (state.score > (bestPeakByFirst[state.first]
+                    ?: Double.NEGATIVE_INFINITY))
+                bestPeakByFirst[state.first] = state.score
+            if (surviving && state.score > (bestSurvivingByFirst[state.first]
+                    ?: Double.NEGATIVE_INFINITY))
+                bestSurvivingByFirst[state.first] = state.score
         }
         var frontier = viable.map { m ->
             val after = apply(board, m)
             State(after, m, 1, stateScore(after, 1), m)
         }
-        val bestByFirst = HashMap<Move, Double>()
-        for (s in frontier) bestByFirst[s.first] =
-            maxOf(bestByFirst[s.first] ?: Double.NEGATIVE_INFINITY, s.score)
+        for (s in frontier) record(s, survivingTerminal(s.board) || effDepth <= 1)
         var depth = 1
         while (depth < effDepth && frontier.isNotEmpty() &&
                 System.currentTimeMillis() - t0 < maxMillis) {
             val next = ArrayList<State>()
             for (s in frontier) {
+                var expanded = false
                 for (m in legalMoves(s.board)) {
                     val prev = s.prev
                     if (prev != null && m.from == prev.to && m.to == prev.from) continue
                     if (immediateDeadEnd(s.board, m)) continue
+                    expanded = true
                     val after = apply(s.board, m)
-                    val sc = stateScore(after, depth + 1)
-                    next.add(State(after, s.first, depth + 1, sc, m))
-                    if (sc > (bestByFirst[s.first] ?: Double.NEGATIVE_INFINITY))
-                        bestByFirst[s.first] = sc
+                    val child = State(after, s.first, depth + 1,
+                        stateScore(after, depth + 1), m)
+                    next.add(child)
+                    record(child, survivingTerminal(after) || depth + 1 >= effDepth)
                 }
+                if (!expanded && survivingTerminal(s.board)) record(s, true)
+                // !expanded && !survivingTerminal: line died inside
+                // the horizon — peak stands, no surviving credit.
             }
             if (next.isEmpty()) break
-            // Beam: best states, deduped by canonical form.
+            // Beam: best states, deduped by canonical form. Keep the
+            // best state per first move regardless of beam cut so a
+            // surviving line is not pruned by another first move's
+            // peak states.
             val seen = HashSet<String>()
-            frontier = next.sortedByDescending { it.score }
+            val sorted = next.sortedByDescending { it.score }
                 .filter { seen.add(it.board.canonical()) }
-                .take(effBeam)
+            val kept = ArrayList<State>()
+            val keptFirsts = HashSet<Move>()
+            for (st in sorted) {
+                if (keptFirsts.add(st.first)) kept.add(st)
+            }
+            for (st in sorted) {
+                if (kept.size >= effBeam) break
+                if (st !in kept) kept.add(st)
+            }
+            frontier = kept
             depth++
         }
+        // Time-cap / horizon frontier with legal moves left is not
+        // proven dead: surviving credit at its (discounted) score.
+        if (depth >= effDepth || System.currentTimeMillis() - t0 >= maxMillis) {
+            for (s in frontier) {
+                if (survivingTerminal(s.board) || legalMoves(s.board).isNotEmpty())
+                    record(s, true)
+            }
+        }
         val alternatives = viable.map { m ->
-            ScoredMove(m, bestByFirst[m] ?: stateScore(apply(board, m), 1),
-                moveReasons(board, m, apply(board, m), targetColors))
+            val peak = bestPeakByFirst[m] ?: stateScore(apply(board, m), 1)
+            val surviving = bestSurvivingByFirst[m]
+            // All lines die inside horizon: heavy penalty vs any
+            // surviving alternative; among dying lines, peak (with
+            // depth discount = dies later / higher) still ranks.
+            val score = surviving ?: (peak - 1500.0)
+            ScoredMove(m, score,
+                moveReasons(board, m, apply(board, m), targetColors) +
+                    if (surviving == null)
+                        listOf("WARNING: all lines die within horizon")
+                    else emptyList())
         }.sortedByDescending { it.score }
         val chosen = alternatives.first()
         val after = apply(board, chosen.move)

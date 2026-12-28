@@ -214,7 +214,10 @@ class Executor(private val context: Context) {
                 // unlock a covered sack tagged "1". Log what actually
                 // happens and adapt (keep consolidating/completing) either
                 // way; never assume.
-                val coveredNow = reading.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE }
+                // Only high-confidence sacks count as covered (v0.10):
+                // low-confidence "locked" bottles plan as revealed.
+                val coveredNow = reading.bottles.count {
+                    it.kind == ObjectKind.COVERED_BOTTLE && it.lockConfidence > 0.67 }
                 val completedNow = board.bottles.count { !it.locked && it.isComplete }
                 if (prevCovered >= 0 && coveredNow < prevCovered)
                     AgentBus.log("Unlock observed: covered $prevCovered -> $coveredNow " +
@@ -236,6 +239,12 @@ class Executor(private val context: Context) {
                 // Confidence-aware planning (v0.9): low-confidence
                 // consensus layers plan as UNKNOWN, not hard facts.
                 val planBoard = BoardConsensus.planningBoard(reading)
+                reading.bottles.forEachIndexed { i, o ->
+                    if (o.kind == ObjectKind.COVERED_BOTTLE && o.lockConfidence in 0.0..0.67)
+                        AgentBus.log("Low-confidence locked bottle[$i] " +
+                            "(lockConf=${"%.2f".format(o.lockConfidence)} ${o.sackEvidence}) " +
+                            "— planning as revealed ${planBoard.bottles.getOrNull(i)?.layers?.map { Palette.name(it) }}")
+                }
                 if (planBoard.hasUnknown && !board.hasUnknown)
                     AgentBus.log("Low-confidence layers treated as unknown for planning " +
                         "(read conf=${"%.2f".format(reading.confidence)})")
@@ -250,7 +259,7 @@ class Executor(private val context: Context) {
                 }
                 // All visible bottles done but sacks still locked: nothing
                 // legal to pour; unlock mechanic needs Sonam/HAL eyes.
-                if (coveredNow > 0 && board.bottles.all {
+                if (coveredNow > 0 && planBoard.bottles.all {
                         it.locked || it.isEmpty || it.isComplete }) {
                     sendFrameForce("stuck-visible-complete-sacks-locked")
                     stop("stuck: visible bottles complete but $coveredNow covered sack(s) " +
@@ -307,9 +316,13 @@ class Executor(private val context: Context) {
                 if (plan.isEmpty()) { stop("empty plan"); return }
                 history.add(board.canonical())
                 val move = plan.first()
-                val expectedSrc = board.bottles[move.from]
-                val expectedDst = board.bottles[move.to]
-                val expectedAfter = Solver.apply(board, move)
+                // Expected identity from the PLANNING board (v0.10):
+                // a low-confidence locked source is unlocked there
+                // with sampled layers, matching its revealed form in
+                // fresh reads (tappable via low lock confidence).
+                val expectedSrc = planBoard.bottles[move.from]
+                val expectedDst = planBoard.bottles[move.to]
+                val expectedAfter = Solver.apply(planBoard, move)
                 AgentBus.log("Move ${describeMoves(listOf(move))}: " +
                     "${Palette.name(move.color)} x${move.amount}")
 
@@ -412,7 +425,7 @@ class Executor(private val context: Context) {
                     // stop-unreadable. Popup handled above; repeated
                     // identical stuck state is the loop guard's job.
                     val (decision, reason) = BoardMatching.assessAfterPour(
-                        board, expectedAfter, after.board, move,
+                        planBoard, expectedAfter, after.board, move,
                         reading.obstacles.count { it.kind == ObjectKind.RACK },
                         after.obstacles.count { it.kind == ObjectKind.RACK })
                     when (decision) {

@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.9)
+# Magic Sort Agent (v0.10)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -586,3 +586,53 @@ resume the same board (green already poured into bottle[2]); HAL
 tails relay live. Expect: no divergence stops; refinements logged
 and replanned through. Honest limit: v0.9 untested on-device;
 consensus adds ~0.7-1.4s per main/post-pour read.
+
+
+## v0.10: sack positive evidence + survival scoring (Dec 28, 2026)
+
+v0.9 run (relay 229-359): tolerant reading worked — 12 verified
+moves, blue/green/red completed, sack unlock, rack phase transition
+8->10 bottles racks 2->1, zero divergence stalls. Then stuck, no
+legal move: bottle[3] `[?,yellow,?,purple]` was read as a locked
+covered sack, hiding purple 3->5 onto purple x3 (completes the rack
+target). Root cause: the old sack test (purple fraction + bottom
+purple + gold count) fires on a revealed ?-bottle — dark "?" layers
+are purple-hue, the yellow layer counts as gold.
+
+- **Sack requires positive evidence**: BRIGHT purple fabric
+  full-height (bright-purple thirds; real sack measured
+  0.78/0.35/1.00, ?-bottle 0.85/0.15/0.01), gold medallion in the
+  MIDDLE third (yellow liquid band sits low), low near-black
+  fraction (sack 0.03 vs ?-layers 0.38). Evidence string logged
+  per candidate (`brightPurple/thirds/goldThirds/dark`).
+- **Lock confidence**: strong sack 0.95 (never tapped);
+  borderline candidate = locked at 0.45 with sampled layers;
+  clear revealed evidence = liquid at 0.05. Consensus locked 2/3
+  also yields low lock confidence. `planningBoard` treats
+  low-confidence (<=2/3) locked as revealed with sampled layers,
+  executor identity/tappable follow the planning board — one sack
+  misclassification cannot stall a completion move again.
+- **Survival-aware planner** (watcher brute-force, relay move 9):
+  peak intermediate score let greedy consolidations that die 3
+  moves later win. Beam now tracks best SURVIVING line per first
+  move (horizon / goal / reveal-pending unknown top); first moves
+  whose lines all die inside the horizon take -1500 and log
+  "all lines die within horizon". Depth discount 15/move prefers
+  completing sooner. Unknown top on ANY bottle is reveal-pending,
+  not a proven dead end. Move-9 board (as read, empty present, all
+  lines die): planner preserves the empty (8->4 brown into
+  brown-tagged) over spending it (0->5 purple). V0.9 stuck board:
+  completes purple first (3->5).
+
+Tests: fixture suite PASS (154 checks) incl. v09stuck exact parse
+(bottles=10 covered=0 racks=1 ad=1, bottle[3] `[?,yellow,?,purple]`
+revealed lockConf 0.05, tags brown+slate, target purple, planner
+3->5), low/high lock-confidence planning, consensus 2/3 lock.
+Solver suite ALL PASS (41 checks) incl. move-9 survival choice +
+dying-line flags, purple-first completion.
+
+Retest: install `magicsortagent10.apk` over v0.9 (grants persist,
+accessibility-screenshot capture, no consent prompt), Start —
+resume the same board; first move should complete purple 3->5 and
+likely open the last rack. HAL tails relay live; 2-minute watcher
+keeps iterating. Honest limit: v0.10 untested on-device.

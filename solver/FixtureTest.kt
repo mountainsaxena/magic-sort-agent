@@ -814,6 +814,129 @@ fun main(args: Array<String>) {
         }
     }
 
+
+    // ---- v0.10: ?-layer bottle misread as covered sack (v0.9 stuck) ----
+    // Relay 229-359: 12 verified moves, blue/green/red completed,
+    // phase transition 8->10 racks 2->1, then stuck no legal move.
+    // Bottle[3] [?,yellow,?,purple] read locked covered (dark "?"
+    // layers count purple-hue, yellow counts gold); purple 3->5
+    // completing purple was invisible. Sack now needs positive
+    // evidence: bright fabric thirds + middle medallion + low dark.
+    ColorRegistry.reset()
+    val r7 = readFixture("board-level174-v09stuck.png")
+    println("note: ${r7.note}")
+    r7.bottles.forEachIndexed { i, b ->
+        println("v09stuck bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} locked=${b.bottle?.locked} " +
+            "lockConf=${"%.2f".format(b.lockConfidence)} ${b.note} " +
+            "samples=${b.samples.map { it.describe() }}")
+    }
+    r7.obstacles.forEach { o ->
+        println("v09stuck obstacle ${o.kind} targets=${o.targetColors.map { Palette.name(it) }} ${o.note}")
+    }
+    check("v09stuck bottles=10 covered=0 racks=1 ad=1",
+        r7.screen == ScreenKind.BOARD && r7.bottles.size == 10 &&
+            r7.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 0 &&
+            r7.obstacles.count { it.kind == ObjectKind.RACK } == 1 &&
+            r7.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+            r7.obstacles.none { it.tappable },
+        r7.note)
+    // ids: brown0 yellow1 orange2 red3 blue4 purple5 green7 light-blue8 slate16
+    val expected7 = listOf(
+        listOf(2, 2),                      // orange orange
+        listOf(4, 4, 4, 4),                // blue complete
+        listOf(7, 7, 7, 7),                // green complete
+        listOf(UNKNOWN, 1, UNKNOWN, 5),     // ? yellow ? purple (revealed!)
+        listOf(0, 0),                      // brown brown, brown-tagged
+        listOf(5, 5, 5),                   // purple x3
+        listOf(3, 3, 3, 3),                // red complete
+        listOf(16, 8, 16, 1),              // slate light-blue slate yellow
+        listOf(16, 8),                     // slate light-blue
+        listOf(16, 1, 8)                   // slate yellow light-blue, slate-tagged
+    )
+    expected7.forEachIndexed { i, exp ->
+        val got = r7.bottles.getOrNull(i)?.bottle?.layers
+        check("v09stuck bottle[$i] layers", got == exp,
+            "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+    }
+    check("v09stuck bottle[3] revealed not locked, low lock conf",
+        r7.bottles.getOrNull(3)?.kind == ObjectKind.LIQUID_BOTTLE &&
+            r7.bottles.getOrNull(3)?.bottle?.locked == false &&
+            (r7.bottles.getOrNull(3)?.lockConfidence ?: 1.0) <= 0.67,
+        "kind=${r7.bottles.getOrNull(3)?.kind} lockConf=${r7.bottles.getOrNull(3)?.lockConfidence} " +
+            "evidence=${r7.bottles.getOrNull(3)?.sackEvidence}")
+    check("v09stuck tags brown+slate, no false tags",
+        r7.bottles.getOrNull(4)?.bottle?.onlyColor == Palette.BROWN &&
+            r7.bottles.getOrNull(9)?.bottle?.onlyColor == 16 &&
+            r7.bottles.filterIndexed { i, _ -> i != 4 && i != 9 }
+                .all { it.bottle?.onlyColor == null },
+        "onlyColors=${r7.bottles.map { it.bottle?.onlyColor }}")
+    check("v09stuck rack target purple",
+        r7.targetColors.toSet() == setOf(Palette.PURPLE),
+        "targets=${r7.targetColors.map { Palette.name(it) }}")
+    run {
+        val pp = Solver.planProgress(
+            BoardConsensus.planningBoard(r7), r7.targetColors.toSet())
+        check("v09stuck planner chooses purple 3->5 (completes purple)",
+            pp != null && pp.move.from == 3 && pp.move.to == 5 &&
+                pp.move.color == Palette.PURPLE,
+            "move=${pp?.move} color=${pp?.move?.color?.let { Palette.name(it) }}")
+        ColorRegistry.reset()
+    }
+    // Low-confidence locked plans as revealed; high-confidence stays.
+    run {
+        fun readingWithLock(lockConf: Double) =
+            com.sonam.magicsortagent.BoardReading(ScreenKind.BOARD,
+                Board(listOf(
+                    Bottle(listOf(UNKNOWN, 1, UNKNOWN, 5), locked = true),
+                    Bottle(listOf(5, 5, 5)), Bottle(listOf(2, 2)),
+                    Bottle(emptyList()))),
+                listOf(
+                    DetectedObject(ObjectKind.COVERED_BOTTLE, 0, 0, 100, 340,
+                        bottle = Bottle(listOf(UNKNOWN, 1, UNKNOWN, 5), locked = true),
+                        lockConfidence = lockConf),
+                    DetectedObject(ObjectKind.LIQUID_BOTTLE, 120, 0, 220, 340,
+                        bottle = Bottle(listOf(5, 5, 5))),
+                    DetectedObject(ObjectKind.LIQUID_BOTTLE, 240, 0, 340, 340,
+                        bottle = Bottle(listOf(2, 2))),
+                    DetectedObject(ObjectKind.EMPTY_BOTTLE, 360, 0, 460, 340,
+                        bottle = Bottle(emptyList()))),
+                emptyList(), "sim-lock", listOf(Palette.PURPLE))
+        val lowPlan = BoardConsensus.planningBoard(readingWithLock(0.45))
+        check("low-confidence locked plans as revealed with sampled layers",
+            !lowPlan.bottles[0].locked &&
+                lowPlan.bottles[0].layers == listOf(UNKNOWN, 1, UNKNOWN, 5),
+            "plan=${lowPlan.bottles.map { it.layers to it.locked }}")
+        val pp = Solver.planProgress(lowPlan, setOf(Palette.PURPLE))
+        check("low-confidence locked planner pours purple 0->1",
+            pp != null && pp.move.from == 0 && pp.move.to == 1 &&
+                pp.move.color == Palette.PURPLE, "move=${pp?.move}")
+        check("low-confidence covered object is tappable, high is not",
+            readingWithLock(0.45).bottles[0].tappable &&
+                !readingWithLock(0.95).bottles[0].tappable)
+        val highPlan = BoardConsensus.planningBoard(readingWithLock(0.95))
+        check("high-confidence sack stays locked in planning",
+            highPlan.bottles[0].locked, "plan=${highPlan.bottles.map { it.locked }}")
+        // Consensus locked 2/3 -> lock confidence <= 2/3 -> revealed.
+        val revealed = readingWithLock(-1.0).let { r ->
+            r.copy(board = Board(r.board!!.bottles.mapIndexed { i, b ->
+                if (i == 0) b.copy(locked = false) else b }),
+                bottles = r.bottles.mapIndexed { i, o ->
+                    if (i == 0) o.copy(kind = ObjectKind.LIQUID_BOTTLE,
+                        bottle = o.bottle!!.copy(locked = false),
+                        lockConfidence = -1.0) else o })
+        }
+        val mergedLock = BoardConsensus.merge(
+            listOf(readingWithLock(0.95), readingWithLock(0.95), revealed))
+        check("consensus locked 2/3 has low lock confidence",
+            mergedLock.bottles[0].bottle?.locked == true &&
+                mergedLock.bottles[0].lockConfidence <= 0.67,
+            "locked=${mergedLock.bottles[0].bottle?.locked} " +
+                "lockConf=${mergedLock.bottles[0].lockConfidence}")
+        check("consensus low-confidence locked plans revealed",
+            !BoardConsensus.planningBoard(mergedLock).bottles[0].locked)
+    }
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
