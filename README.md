@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.13)
+# Magic Sort Agent (v0.15)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -868,3 +868,39 @@ ad=1 targets=pink,brown,purple, tall cap=10 sinkOnly pink x4 +
 purple x4, planner legal move exists, clay never a source, only
 matching color into clay. Fixture suite 228 checks, solver suite
 60 checks, both PASS.
+
+## v0.15: overlay pause/restart + phantom-layer invariant (Dec 28, 2026)
+
+Overlay controls (Sonam: "Add a pause, restart button also in the
+overlay"): floating row top-right, clear of bottles/boosters —
+**⏸ PAUSE / ▶ RESUME** toggle, **↻ RESTART**, **■ STOP**.
+Pause halts the executor between moves (checked at loop top and
+before any tap; a pour in flight finishes verifying), no taps
+while paused, resume replans from a fresh read. Restart resets
+run state in place (move count, loop/progress guards, known
+total, pending reading; color registry kept for stable ids) and
+fresh-reads/plans without leaving the game. STOP latch still
+wins: after a local STOP, restart is ignored until Start in the
+app. Relay events: `agent_paused` / `agent_resumed` /
+`agent_restarted` (+ log lines); relay pause/resume commands use
+the same paths and sync the overlay label.
+
+Level 176 v0.14 run (relay 1084-1277): 16 moves, clay pink 9/10
+purple 9/10, stuck "no legal move". Final read bottle[2]
+[purple brown pink ?] — truth 3 layers [purple brown pink],
+space 1, top pink; legal pink 2->clay completes pink. The
+phantom top "?" came from fill-height rounding (surface
+highlight / glyph-like glass rows above the liquid). Clay purple
+bottom band also read "?" (stone shadow).
+
+Fix — layer-stack invariant (`LayerSanitizer`): hidden "?" layers
+are always a contiguous run at the BOTTOM, under every revealed
+layer. An UNKNOWN above a known layer is impossible and is
+trimmed in the reader and consensus merge. Clay sinks are
+single-color by construction, so an UNKNOWN anywhere in a sink
+fills with the known sink color. (Planning-board low-confidence
+UNKNOWN top is NOT trimmed: that is a real layer of uncertain
+color, not a phantom band.) Fixture `board-level176-v14stuck.png`
+parses exactly: bottles=8 racks=2 ad=1, clay pink x9 + purple
+x9 cap=10, bottle[2] [purple brown pink], planner pink 2->clay.
+Fixture suite 236 checks, solver suite 60 checks, both PASS.

@@ -847,6 +847,27 @@ object BoardMatching {
  *  index within the modal bottle count (layout is stable across a
  *  settle window; count changes are phase transitions handled by
  *  re-reading, not merging across counts). */
+/** Layer-stack invariant (v0.15). Hidden "?" layers are always a
+ *  contiguous run at the BOTTOM of a bottle, under every revealed
+ *  layer. An UNKNOWN above a known layer is physically impossible:
+ *  it is a phantom band from fill-height rounding (surface highlight
+ *  / glyph-like glass rows above the liquid made topY round a
+ *  3-layer bottle up to 4; live Level 176 bottle[2] read
+ *  [purple brown pink ?], top unknown blocked the pink->clay
+ *  completion and the agent stuck with a legal move on screen).
+ *  Trim unknown layers above the highest known layer. Clay sink
+ *  bottles are single-color by construction, so an UNKNOWN anywhere
+ *  in a sink (stone-shadow bottom band read "?") fills with the
+ *  known sink color. Pure logic for JVM tests. */
+object LayerSanitizer {
+    fun sanitize(layers: List<Int>, sinkOnly: Boolean = false): List<Int> {
+        val known = layers.lastOrNull { it != UNKNOWN } ?: return layers
+        if (sinkOnly) return layers.map { if (it == UNKNOWN) known else it }
+        val highestKnown = layers.indexOfLast { it != UNKNOWN }
+        return layers.take(highestKnown + 1)
+    }
+}
+
 object BoardConsensus {
 
     fun merge(readings: List<BoardReading>): BoardReading {
@@ -927,7 +948,8 @@ object BoardConsensus {
             bottles.add(rep.copy(
                 kind = if (!locked && kind == ObjectKind.COVERED_BOTTLE)
                     ObjectKind.LIQUID_BOTTLE else kind,
-                bottle = Bottle(layers.toMutableList(),
+                bottle = Bottle(
+                    LayerSanitizer.sanitize(layers, sinkOnly).toMutableList(),
                     capacity, onlyColor = tag, locked = locked,
                     sinkOnly = sinkOnly),
                 note = (rep.note + " consensus$n").trim(),
@@ -962,6 +984,11 @@ object BoardConsensus {
         val board = reading.board ?: return Board(emptyList())
         return Board(board.bottles.mapIndexed { i, b ->
             val confs = reading.layerConfidence.getOrNull(i)
+            // NOTE: no LayerSanitizer here — a low-confidence TOP
+            // layer becoming UNKNOWN is a real layer of uncertain
+            // color, not a phantom band. Phantom unknowns are
+            // trimmed in the reader/consensus merge, where the
+            // unknown came from sampling, not from confidence.
             val layers = if (confs == null) b.layers else b.layers.mapIndexed { j, c ->
                 if ((confs.getOrNull(j) ?: 1.0) <= 0.67) UNKNOWN else c
             }
@@ -1332,7 +1359,9 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         for (o in objects) {
             val b = o.bottle ?: continue
             if (o.samples.isEmpty()) continue
-            val layers = o.samples.map { if (it.gray) UNKNOWN else it.colorId }
+            val layers = LayerSanitizer.sanitize(
+                o.samples.map { if (it.gray) UNKNOWN else it.colorId },
+                sinkOnly = b.sinkOnly)
             // Bottle is immutable; DetectedObject holds it by val. We stored
             // a MutableBottleLayers-backed copy trick: layers list instance
             // is shared and filled in classify. Update it in place.

@@ -53,6 +53,8 @@ class Executor(private val context: Context) {
 
     @Volatile private var stopRequested = false
     @Volatile var paused = false; private set
+    /** Overlay RESTART (v0.15): reset run state at top of loop. */
+    @Volatile private var restartRequested = false
     private var thread: Thread? = null
     @Volatile private var overrideMove: Pair<Int, Int>? = null
     @Volatile private var lastBoardHash: Int = 0
@@ -86,16 +88,35 @@ class Executor(private val context: Context) {
 
     val isRunning get() = thread?.isAlive == true && !stopRequested
 
-    fun start() {
-        if (thread?.isAlive == true) return
-        stopRequested = false
-        paused = false
-        ColorRegistry.reset() // stable color ids for this session
+    /** Reset per-run state (v0.15 restart): move/loop/progress
+     *  guards, known total, pending reading. ColorRegistry is KEPT
+     *  on overlay restart (stable color ids mid-level); only a
+     *  fresh Start resets it. */
+    private fun resetRunState() {
+        history.clear()
+        stateVisits.clear()
+        bestScore = Double.NEGATIVE_INFINITY
+        movesSinceBest = 0
+        prevCovered = -1
+        prevCompleted = -1
+        identityFailStreak = 0
+        stuckRecoveredStates.clear()
+        overrideMove = null
         knownBottleTotal = -1
         knownCompletedCount = 0
         knownRackCount = -1
         lastFullReading = null
         pendingReading = null
+    }
+
+    fun start() {
+        if (thread?.isAlive == true) return
+        stopRequested = false
+        paused = false
+        restartRequested = false
+        AgentBus.pausedListener?.invoke(false)
+        ColorRegistry.reset() // stable color ids for this session
+        resetRunState()
         RelayClient.localStopLatch = false
         AgentBus.log("Capture source: " + (AgentBus.frameSource()?.description
             ?: "NONE (${AgentBus.captureFailureReason ?: "accessibility not connected"})"))
@@ -124,17 +145,59 @@ class Executor(private val context: Context) {
         stop("user stop (local latch; relay commands ignored until Start)")
     }
 
+    // ---------- overlay controls (v0.15) ----------
+
+    /** Pause between moves: executor waits before reading/tapping;
+     *  a pour already in flight finishes verifying first. */
+    fun pause(source: String = "overlay") {
+        if (paused) return
+        paused = true
+        AgentBus.pausedListener?.invoke(true)
+        AgentBus.log("Paused ($source) — no taps while paused; RESUME to continue")
+        RelayClient.event("agent_paused", "paused via $source")
+    }
+
+    fun resume(source: String = "overlay") {
+        val wasPaused = paused
+        paused = false
+        AgentBus.pausedListener?.invoke(false)
+        if (!isRunning && !RelayClient.localStopLatch) start()
+        AgentBus.log("Resumed ($source) — replanning from fresh read")
+        if (wasPaused) RelayClient.event("agent_resumed", "resumed via $source")
+    }
+
+    fun togglePause(source: String = "overlay") {
+        if (paused) resume(source) else pause(source)
+    }
+
+    /** Restart the run in place: reset move count, loop/progress
+     *  guards and known total, then fresh read/plan — without
+     *  leaving the game. STOP latch still wins: after a local
+     *  STOP, only Start (in the app) re-arms the agent. */
+    fun restart(source: String = "overlay") {
+        if (RelayClient.localStopLatch) {
+            AgentBus.log("Restart ignored: STOP latch set — press Start in the app")
+            return
+        }
+        paused = false
+        AgentBus.pausedListener?.invoke(false)
+        AgentBus.log("Restart ($source) — resetting run state, fresh read/plan")
+        RelayClient.event("agent_restarted", "restarted via $source")
+        if (isRunning) restartRequested = true else start()
+    }
+
+    /** Block while paused (checked at loop top and before taps). */
+    private fun waitIfPaused() {
+        while (paused && !stopRequested && !restartRequested) sleep(250)
+    }
+
     // ---------- relay command handling ----------
 
     fun handleRelayCommand(cmd: RelayClient.Command): String {
         return when (cmd.type) {
             "stop" -> { stop("relay stop"); "stopped" }
-            "pause" -> { paused = true; AgentBus.log("Paused by relay"); "paused" }
-            "resume" -> {
-                paused = false
-                if (!isRunning) start()
-                AgentBus.log("Resumed by relay"); "resumed"
-            }
+            "pause" -> { pause("relay"); "paused" }
+            "resume" -> { resume("relay"); "resumed" }
             "retry-read" -> {
                 paused = false
                 if (!isRunning) { start(); "executor restarted, re-reading board" }
@@ -184,8 +247,14 @@ class Executor(private val context: Context) {
         try {
             var movesMade = 0
             while (!stopRequested && movesMade < 200) {
-                while (paused && !stopRequested) sleep(300)
+                waitIfPaused()
                 if (stopRequested) break
+                if (restartRequested) {
+                    restartRequested = false
+                    movesMade = 0
+                    resetRunState()
+                    AgentBus.log("Run state reset — fresh read/plan (move count 0)")
+                }
                 cycleStartMs = System.currentTimeMillis()
                 val readT0 = cycleStartMs
                 // Adaptive consensus (v0.12): reuse the verified
@@ -407,6 +476,10 @@ class Executor(private val context: Context) {
                 var outcome: String? = null // verified | unlock | divergence | identity
                 var attempt = 0
                 while (attempt < 3 && outcome == null && !stopRequested) {
+                    // Pause pressed during planning: no tap until
+                    // RESUME; restart abandons this plan entirely.
+                    waitIfPaused()
+                    if (restartRequested) { outcome = "identity"; break }
                     attempt++
                     // Inter-tap ~400ms (v0.12; was 750ms), retry
                     // escalates. Tap duration unchanged (~95ms) and

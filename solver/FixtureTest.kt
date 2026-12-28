@@ -3,6 +3,7 @@ package magicsort.solver
 import com.sonam.magicsortagent.BoardConsensus
 import com.sonam.magicsortagent.BoardMatching
 import com.sonam.magicsortagent.BoardTotalGuard
+import com.sonam.magicsortagent.LayerSanitizer
 import com.sonam.magicsortagent.ColorRegistry
 import com.sonam.magicsortagent.isMostlyBlack
 import com.sonam.magicsortagent.BoardReader
@@ -1306,6 +1307,66 @@ fun main(args: Array<String>) {
             "clay=${planBoard.bottles.filter { it.sinkOnly }}")
         ColorRegistry.reset()
     }
+
+    // ---- v0.15: Level 176 v0.14 stuck (relay 1084-1277) ----
+    // 16 moves, clay pink 9/10 purple 9/10, stuck no legal move.
+    // Final read bottle[2] [purple brown pink ?] 4 layers; truth is
+    // 3 layers [purple brown pink] space 1 top pink — phantom unknown
+    // layer above the liquid surface blocked pink 2->clay completing
+    // pink. Clay purple bottom layer also read ? (purple sample gray).
+    val r12 = readFixture("board-level176-v14stuck.png")
+    println("note: ${r12.note}")
+    r12.bottles.forEachIndexed { i, b ->
+        println("v14stuck bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
+            "layers=${b.bottle?.layers?.map { Palette.name(it) }} cap=${b.bottle?.capacity} " +
+            "sinkOnly=${b.bottle?.sinkOnly} onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} " +
+            "${b.note} samples=${b.samples.map { it.describe() }}")
+    }
+    check("v14stuck bottles=8 racks=2 ad=1",
+        r12.bottles.size == 8 &&
+            r12.obstacles.count { it.kind == ObjectKind.RACK } == 2 &&
+            r12.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r12.note)
+    run {
+        val clay = r12.bottles.filter { it.bottle?.sinkOnly == true }
+        check("v14stuck clay pink9 purple9 cap10 no unknown",
+            clay.size == 2 && clay.all {
+                it.bottle?.capacity == 10 && it.bottle?.layers?.size == 9 &&
+                    it.bottle?.layers?.distinct()?.size == 1 },
+            "clay=${clay.map { it.bottle?.layers?.map { c -> Palette.name(c) } }}")
+        val pinkClayIdx = r12.bottles.indexOfFirst {
+            it.bottle?.sinkOnly == true && it.bottle?.top == Palette.PINK }
+        val srcIdx = r12.bottles.indexOfFirst {
+            it.bottle?.sinkOnly != true &&
+                it.bottle?.layers == listOf(Palette.PURPLE, Palette.BROWN, Palette.PINK) }
+        check("v14stuck bottle2 is 3 layers [purple brown pink] space1",
+            srcIdx >= 0, "srcIdx=$srcIdx bottles=" +
+                r12.bottles.map { it.bottle?.layers?.map { c -> Palette.name(c) } })
+        val planBoard = BoardConsensus.planningBoard(r12)
+        val pp = Solver.planProgress(planBoard, r12.targetColors.toSet())
+        println("v14stuck planner move=${pp?.move} src=$srcIdx pinkClay=$pinkClayIdx")
+        println("v14stuck planBoard:\n${Palette.describeBoard(planBoard)}")
+        check("v14stuck planner pink 2->clay completes pink",
+            pp != null && pp.move.from == srcIdx && pp.move.to == pinkClayIdx &&
+                pp.move.color == Palette.PINK,
+            "move=${pp?.move} src=$srcIdx clay=$pinkClayIdx")
+        ColorRegistry.reset()
+    }
+    // LayerSanitizer invariant (live phantom reads, relay 1084-1277):
+    check("sanitize trims phantom unknown above known",
+        LayerSanitizer.sanitize(listOf(Palette.PURPLE, Palette.BROWN,
+            Palette.PINK, UNKNOWN)) ==
+            listOf(Palette.PURPLE, Palette.BROWN, Palette.PINK))
+    check("sanitize keeps bottom hidden run",
+        LayerSanitizer.sanitize(listOf(UNKNOWN, UNKNOWN, 16)) == // 16=slate
+            listOf(UNKNOWN, UNKNOWN, 16))
+    check("sanitize all-unknown unchanged",
+        LayerSanitizer.sanitize(listOf(UNKNOWN, UNKNOWN)) ==
+            listOf(UNKNOWN, UNKNOWN))
+    check("sanitize clay bottom unknown fills sink color",
+        LayerSanitizer.sanitize(
+            listOf(UNKNOWN) + List(8) { Palette.PURPLE }, sinkOnly = true) ==
+            List(9) { Palette.PURPLE })
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)

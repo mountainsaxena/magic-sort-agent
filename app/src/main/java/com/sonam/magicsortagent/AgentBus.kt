@@ -26,6 +26,8 @@ object AgentBus {
     @Volatile var executor: Executor? = null
 
     @Volatile var logListener: ((String) -> Unit)? = null
+    /** Overlay PAUSE/RESUME label sync (v0.15). */
+    @Volatile var pausedListener: ((Boolean) -> Unit)? = null
     private val logBuffer = ArrayDeque<String>()
 
     fun log(msg: String) {

@@ -35,7 +35,7 @@ class MainActivity : Activity() {
             setPadding(48, 64, 48, 48)
         }
         root.addView(TextView(this).apply {
-            text = "Magic Sort Agent v0.6"
+            text = "Magic Sort Agent v0.15"
             textSize = 26f
         })
         statusView = TextView(this).apply { textSize = 16f }
@@ -44,7 +44,7 @@ class MainActivity : Activity() {
         root.addView(button("1. Accessibility (tap + screenshot) — one-time, persists") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
-        root.addView(button("2. Overlay (STOP button) — one-time, persists") {
+        root.addView(button("2. Overlay (PAUSE/RESTART/STOP) — one-time, persists") {
             startActivity(Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")))
@@ -95,7 +95,7 @@ class MainActivity : Activity() {
         RelayClient.commandHandler = { cmd ->
             val exec = executor ?: Executor(applicationContext).also { executor = it }
             if (cmd.type == "resume" || cmd.type == "retry-read" || cmd.type == "tap-pair") {
-                Overlay.show(applicationContext) { stopAgent() }
+                showOverlay()
             }
             exec.handleRelayCommand(cmd)
         }
@@ -163,14 +163,22 @@ class MainActivity : Activity() {
         if (!Settings.canDrawOverlays(this)) { AgentBus.log("Grant overlay first (kill switch)"); return }
         val exec = Executor(applicationContext)
         executor = exec
-        Overlay.show(applicationContext) { stopAgent() }
-        AgentBus.log("Starting — switch to Magic Sort, open a level. STOP overlay is the kill switch.")
+        showOverlay()
+        AgentBus.log("Starting — switch to Magic Sort, open a level. Overlay: PAUSE/RESUME, RESTART, STOP (kill switch).")
         // Give Sonam a few seconds to switch to the game before first capture.
         Thread {
             Thread.sleep(4000)
             exec.start()
         }.start()
         refreshStatus()
+    }
+
+    private fun showOverlay() {
+        AgentBus.pausedListener = { p -> runOnUiThread { Overlay.setPaused(p) } }
+        Overlay.show(applicationContext,
+            onStop = { stopAgent() },
+            onPauseToggle = { executor?.togglePause("overlay") },
+            onRestart = { executor?.restart("overlay") })
     }
 
     private fun stopAgent() {
