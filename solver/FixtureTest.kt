@@ -1,6 +1,8 @@
 package magicsort.solver
 
 import com.sonam.magicsortagent.BoardMatching
+import com.sonam.magicsortagent.ColorRegistry
+import com.sonam.magicsortagent.isMostlyBlack
 import com.sonam.magicsortagent.BoardReader
 import com.sonam.magicsortagent.DetectedObject
 import com.sonam.magicsortagent.ObjectKind
@@ -230,6 +232,103 @@ fun main(args: Array<String>) {
     )
     val assign = BoardMatching.matchAssignment(prev, fresh)
     check("identity assignment stable", assign == mapOf(0 to 1, 1 to 2, 2 to 0), "got $assign")
+
+
+    // ---- v0.4: mid-level board after pink completion + unlocks ----
+    // v0.3 stopped here: bottle[3] "?" layers misread as purple, and
+    // light-blue flipped to teal between frames (benign rename stop).
+    ColorRegistry.reset()
+    val r3 = readFixture("board-level174-midlevel.png")
+    println("note: ${r3.note}")
+    r3.bottles.forEachIndexed { i, b ->
+        println("mid bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} samples=${b.samples.map { it.describe() }}")
+    }
+    r3.obstacles.forEach { o ->
+        println("mid obstacle ${o.kind} targets=${o.targetColors.map { Palette.name(it) }} ${o.note}")
+    }
+    check("mid board detected covered=0 racks=2 ad=1",
+        r3.screen == ScreenKind.BOARD && r3.bottles.size == 8 &&
+            r3.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 0 &&
+            r3.obstacles.count { it.kind == ObjectKind.RACK } == 2 &&
+            r3.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r3.note)
+    // ids bottom->top: orange2 green7 blue4 pink6 purple5 light-blue8 red3 yellow1
+    val expected3 = listOf(
+        listOf(2, 7, 4, 4),                    // orange green blue blue
+        listOf(6, 6, 6, 6),                    // pink completed + corked
+        listOf(5, 5, 5),                       // purple x3
+        listOf(UNKNOWN, 8, UNKNOWN, 8),        // ? light-blue ? light-blue
+        listOf(3),                             // red-tagged, single red
+        listOf(4, 4, 5),                       // blue blue purple
+        listOf(1)                              // yellow single
+        // bottle[7] slate layer checked separately below
+    )
+    expected3.forEachIndexed { i, exp ->
+        val got = r3.bottles.getOrNull(i)?.bottle?.layers
+        check("mid bottle[$i] layers", got == exp,
+            "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+    }
+    check("mid ? layers are UNKNOWN not purple",
+        r3.bottles.getOrNull(3)?.bottle?.layers?.count { it == UNKNOWN } == 2 &&
+            r3.bottles.getOrNull(3)?.bottle?.layers?.none { it == Palette.PURPLE } == true,
+        "layers=${r3.bottles.getOrNull(3)?.bottle?.layers}")
+    check("mid tagged tag=red", r3.bottles.getOrNull(4)?.bottle?.onlyColor == Palette.RED,
+        "onlyColor=${r3.bottles.getOrNull(4)?.bottle?.onlyColor}")
+    check("mid rack targets blue/purple",
+        r3.targetColors.toSet() == setOf(4, Palette.PURPLE),
+        "targets=${r3.targetColors.map { Palette.name(it) }}")
+    run {
+        val b7 = r3.bottles.getOrNull(7)?.bottle?.layers
+        check("mid bottle[7] slate is a real color, not hidden",
+            b7 != null && b7.size == 4 && b7[0] == 0 && b7[2] == 2 && b7[3] == 1 &&
+                b7[1] != UNKNOWN,
+            "layers=${b7?.map { Palette.name(it) }}")
+        // Planner acts on this exact mid-level state (resume as-is).
+        val pp = Solver.planProgress(r3.board!!, r3.targetColors.toSet())
+        check("mid partial planner moves (resume mid-level)", pp != null,
+            "move=${pp?.move} color=${pp?.move?.color?.let { Palette.name(it) }}")
+    }
+    // Registry stability: same frame re-read in same session, same ids.
+    run {
+        val again = readFixture("board-level174-midlevel.png")
+        check("registry stable ids across frames",
+            again.bottles.map { it.bottle?.layers } == r3.bottles.map { it.bottle?.layers },
+            "first=${r3.bottles.map { it.bottle?.layers }} again=${again.bottles.map { it.bottle?.layers }}")
+        ColorRegistry.reset()
+    }
+
+    // Benign rename divergence: light-blue(8) read as teal(9) continues;
+    // a real color change still stops.
+    run {
+        val expected = Board(listOf(
+            Bottle(listOf(UNKNOWN, 8, UNKNOWN, 8)),
+            Bottle(listOf(2, 7, 4, 4)), Bottle(listOf(3), onlyColor = 3)))
+        val renamed = Board(listOf(
+            Bottle(listOf(2, 7, 4, 4)), Bottle(listOf(3), onlyColor = 3),
+            Bottle(listOf(UNKNOWN, 9, UNKNOWN, 9))))
+        val map = BoardMatching.renameMatch(expected, renamed)
+        check("rename light-blue->teal tolerated", map != null && map[8] == 9, "map=$map")
+        val realChange = Board(listOf(
+            Bottle(listOf(UNKNOWN, 8, UNKNOWN, 8)),
+            Bottle(listOf(2, 7, 4, 5)), Bottle(listOf(3), onlyColor = 3)))
+        check("rename real change rejected (blue->purple layer)",
+            BoardMatching.renameMatch(expected, realChange) == null)
+        val inconsistent = Board(listOf(
+            Bottle(listOf(UNKNOWN, 9, UNKNOWN, 4)),
+            Bottle(listOf(2, 7, 4, 4)), Bottle(listOf(3), onlyColor = 3)))
+        check("rename inconsistent bijection rejected",
+            BoardMatching.renameMatch(expected, inconsistent) == null)
+        check("palette canonical teal=light-blue",
+            Palette.canonical(9) == 8 && Palette.name(9) == "light-blue" &&
+                Palette.match(2, 153, 216).id == 8,
+            "match=${Palette.match(2, 153, 216)}")
+    }
+
+    // Black-frame detection (screenshot fallback trigger).
+    check("isMostlyBlack black frame", isMostlyBlack(200, 400) { _, _ -> 0xFF000000.toInt() })
+    check("isMostlyBlack game frame", !isMostlyBlack(200, 400) { x, y ->
+        if ((x + y) % 3 == 0) 0xFF03102E.toInt() else 0xFFFE70D8.toInt() })
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)

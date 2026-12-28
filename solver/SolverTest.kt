@@ -243,6 +243,72 @@ fun main() {
         check("partial planner acts on hidden layers", pp != null, "move=${pp?.move}")
     }
 
+
+    // 20. Simulated full level: unlock + hidden ? reveal, replanning to goal.
+    run {
+        // Covered sack unlocks on first completion revealing a bottle with
+        // hidden layers; pouring its top off reveals ? contents (simulated
+        // by replacing UNKNOWN with true colors when it becomes top).
+        val truth = mutableMapOf<Int, List<Int>>() // bottle index -> true layers
+        var board = Board(listOf(
+            Bottle(listOf(0, 0, 1, 1)),
+            Bottle(listOf(1, 1, 0, 0)),
+            Bottle(listOf(2, 2, 3, 3)),
+            Bottle(List(4) { UNKNOWN }, locked = true),
+            Bottle(emptyList()), Bottle(emptyList())
+        ))
+        val history = HashSet<String>()
+        var unlocked = false; var revealed = false; var moves = 0
+        while (!board.isGoal() && moves < 80) {
+            val move: Move? =
+                if (board.bottles.none { it.locked } && !board.hasUnknown) {
+                    (Solver.solve(board) as? SolveResult.Solved)?.moves?.firstOrNull()
+                        ?: Solver.planProgress(board, history = history)?.move
+                } else Solver.planProgress(board, history = history)?.move
+            if (move == null) break
+            history.add(board.canonical())
+            val completedBefore = board.bottles.count { it.isFullSingleColor }
+            board = Solver.apply(board, move); moves++
+            val completedAfter = board.bottles.count { it.isFullSingleColor }
+            if (!unlocked && completedAfter > completedBefore &&
+                board.bottles.any { it.locked }) {
+                board = Board(board.bottles.mapIndexed { i, b ->
+                    if (b.locked) {
+                        truth[i] = listOf(3, 3, 2, 2) // true bottom->top
+                        Bottle(listOf(UNKNOWN, UNKNOWN, 2, 2))
+                    } else b })
+                unlocked = true
+                println("      sim unlock+hidden after $moves moves")
+            }
+            // Reveal: any bottle whose top is UNKNOWN shows its true top
+            // group color (game reveals ? when layer above poured off;
+            // here also when it first becomes top after unlock pours).
+            board = Board(board.bottles.mapIndexed { i, b ->
+                val t = truth[i]
+                if (t != null && b.top == UNKNOWN && b.layers.isNotEmpty()) {
+                    revealed = true
+                    val trueTop = t[b.layers.size - 1]
+                    // Reveal contiguous true-color group from top down.
+                    var layers = b.layers
+                    var idx = layers.size - 1
+                    while (idx >= 0 && layers[idx] == UNKNOWN && t[idx] == trueTop) {
+                        layers = layers.toMutableList().also { it[idx] = trueTop }
+                        idx--
+                    }
+                    b.copy(layers = layers)
+                } else b })
+            // Solver needs empties to finish 2/3 sorting; if board has a
+            // completed bottle it stays. Continue loop.
+            if (unlocked && board.bottles.all {
+                    it.isEmpty || it.isFullSingleColor ||
+                    (it.layers.all { l -> l == UNKNOWN } ) }) break
+        }
+        println("      sim unlock+hidden: unlocked=$unlocked revealed=$revealed moves=$moves goal=${board.isGoal()}")
+        println(board)
+        check("simulated unlock+hidden reveal completes level",
+            unlocked && revealed && board.isGoal(),
+            "unlocked=$unlocked revealed=$revealed moves=$moves goal=${board.isGoal()}")
+    }
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

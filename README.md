@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.3)
+# Magic Sort Agent (v0.4)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -54,7 +54,10 @@ app/.../Executor.kt     One-move loop: capture -> detect -> plan ->
 app/.../AgentAccessibilityService.kt
                         Gesture taps; config limited to the game package,
                         foreground package re-checked before every tap.
-app/.../CaptureService.kt   MediaProjection frame capture (foreground svc).
+app/.../FrameSource.kt  Capture abstraction: accessibility screenshot
+                        (primary, persistent grant) vs MediaProjection
+                        fallback; black-frame detection.
+app/.../CaptureService.kt   MediaProjection fallback capture (foreground svc).
 app/.../Overlay.kt      Floating STOP kill switch.
 app/.../MainActivity.kt Setup checklist: Accessibility, overlay, capture,
                         arm-Level-tap, Start/Stop, live log.
@@ -294,3 +297,65 @@ bottle, with a beam sequence completing the three rack-target colors
 `magicsortagent03.apk` over v0.2 (grants persist), open a level, Start;
 watch the log for "Partial plan (uncertainty)" + alternatives, and HAL
 can tail the relay live.
+
+## v0.4: benign-rename stop, hidden "?" layers, grant persistence (Dec 28, 2026)
+
+v0.3 live run: partial planner worked — 6 verified moves, pink completed,
+both sacks unlocked ("Unlock observed: covered 2->1", then 1->0) — then
+stopped on "contents diverged" after a pour that had actually succeeded.
+Only divergence: bottle[3] flipped "purple light-blue purple light-blue"
+-> "purple teal purple teal". Two root causes + Sonam's grant question:
+
+- **Color identity stability**: the game's light-blue (~rgb 2,153,216)
+  scored within ~5 points of BOTH palette light-blue and teal, flipping
+  by gradient. Palette light-blue corrected to the true rgb, teal aliased
+  canonical->light-blue and excluded from matching. A persistent
+  per-session ColorRegistry keeps a physical color's id across frames
+  (centroid proximity + EMA drift; strong palette match adapts centroid).
+  Slate added as a real liquid color (mid-level bottle[7]).
+- **Benign divergence recovery**: post-move read matching expectation
+  under a consistent color-rename bijection (pairs must be idsClose)
+  logs "Benign color rename ... pour verified, replanning" and continues.
+  Real content changes / inconsistent renames still stop.
+- **Hidden "?" layers**: dark near-black base (v<60; darkest real liquid
+  v>100) + gray-lavender glyph now reads UNKNOWN, never purple (glyph
+  rgb ~101,95,129 matched purple at 81.8 <= 85). Band geometry now from
+  bottle interior, not visible extent — a dark bottom layer had shrunk
+  extent and the ? bottle counted 3 layers. Fixture
+  `fixtures/board-level174-midlevel.png` parses exactly:
+  `[?, light-blue, ?, light-blue]`, pink completed, covered=0, tag=red,
+  targets blue/purple; planner moves from that exact state (resume
+  mid-level as-is). Planner: pouring the layer covering a "?" is never a
+  proven dead end (sim found it refusing); simulated unlock+hidden-reveal
+  level completes to goal.
+- **Animation guard**: bottle-count jumps vs last settled read (live
+  transient bottles=6/racks=3 mid-unlock) trigger settle re-reads until
+  two consecutive reads agree before planning.
+- **Grant persistence (Sonam: "don't have to grant access again?")**:
+  - Same package (`com.sonam.magicsortagent`) + same signing key every
+    build (persistent `debug.keystore`, gitignored; cert SHA-256
+    `fffb1c7d...dfa8b` verified identical v0.3 -> v0.4). Android keeps
+    Accessibility + overlay grants across such updates. Restricted-
+    settings allowance was one-time for the first sideload.
+  - Capture no longer needs per-session consent: primary source is
+    `AccessibilityService.takeScreenshot()` (API 30+,
+    `canTakeScreenshot` in config), riding the persistent accessibility
+    grant. Rate-limited to >=650ms with cached frame (executor pace is
+    seconds/move); screenshots only while the game is foreground.
+  - MediaProjection is fallback ONLY if screenshots repeatedly error or
+    return black frames (secure surface): then the app logs/relays the
+    reason and the fallback consent button is the one prompt Android
+    forces (MediaProjection consent cannot persist by design).
+  - UI checklist shows persisted grants; Start works immediately when
+    Accessibility + overlay are already granted. Caveat: v0.4 adds the
+    screenshot capability to the accessibility config — if Android asks
+    to re-enable the service once for the new capability, that is the
+    last re-grant; it persists thereafter. On-device verification is
+    Sonam's retest (capture path logic + black-frame check unit-tested
+    offline; takeScreenshot itself cannot run in the sandbox).
+
+Retest: install `magicsortagent04.apk` over v0.3, open the agent —
+Accessibility/Overlay should already show ✓ and Capture "✓ accessibility
+screenshot (no prompt)" with NO capture-consent dialog. Start, switch to
+Magic Sort (same mid-level board resumes as-is if still open). HAL tails
+the relay live.

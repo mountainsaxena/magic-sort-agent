@@ -15,8 +15,11 @@ import android.widget.TextView
 
 /**
  * Setup checklist + Start/Stop. Framework views only (manual APK pipeline).
- * Flow: grant Accessibility -> grant overlay -> grant screen capture ->
- * open Magic Sort on a level -> come back / use overlay STOP as kill switch.
+ * v0.4 grant persistence: Accessibility + overlay grants persist across
+ * updates (same package + signing key) and capture uses
+ * AccessibilityService.takeScreenshot, so after the one-time setup
+ * Start works immediately — no per-session capture consent. The
+ * MediaProjection button is fallback only if screenshots fail/black.
  */
 class MainActivity : Activity() {
 
@@ -31,21 +34,21 @@ class MainActivity : Activity() {
             setPadding(48, 64, 48, 48)
         }
         root.addView(TextView(this).apply {
-            text = "Magic Sort Agent v0.3"
+            text = "Magic Sort Agent v0.4"
             textSize = 26f
         })
         statusView = TextView(this).apply { textSize = 16f }
         root.addView(statusView)
 
-        root.addView(button("1. Grant Accessibility (tap service)") {
+        root.addView(button("1. Accessibility (tap + screenshot) — one-time, persists") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
-        root.addView(button("2. Grant overlay (STOP button)") {
+        root.addView(button("2. Overlay (STOP button) — one-time, persists") {
             startActivity(Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")))
         })
-        root.addView(button("3. Grant screen capture") {
+        root.addView(button("Fallback only: screen-capture consent (if screenshots fail)") {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             @Suppress("DEPRECATION") startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
         })
@@ -93,9 +96,14 @@ class MainActivity : Activity() {
     private fun refreshStatus() {
         val a11y = if (AgentBus.accessibility != null) "✓" else "✗"
         val overlay = if (Settings.canDrawOverlays(this)) "✓" else "✗"
-        val capture = if (AgentBus.capture != null) "✓" else "✗"
+        val capture = when {
+            AgentBus.accessibility?.screenshotSource?.failed == false ->
+                "✓ accessibility screenshot (no prompt)"
+            AgentBus.capture != null -> "✓ MediaProjection fallback"
+            else -> "✗ (fallback consent needed)"
+        }
         val running = if (AgentBus.running) "RUNNING" else "idle"
-        statusView.text = "Accessibility $a11y   Overlay $overlay   Capture $capture   Agent: $running\n" +
+        statusView.text = "Accessibility $a11y   Overlay $overlay   Capture: $capture   Agent: $running\n" +
             RelayClient.statusLine() + "\n" +
             "Guardrails: taps only inside Magic Sort, never spends coins, stops on popups/divergence."
     }
@@ -118,7 +126,12 @@ class MainActivity : Activity() {
 
     private fun startAgent() {
         if (AgentBus.accessibility == null) { AgentBus.log("Grant Accessibility first"); return }
-        if (AgentBus.capture == null) { AgentBus.log("Grant screen capture first"); return }
+        if (AgentBus.frameSource() == null) {
+            AgentBus.log("No capture path: " +
+                (AgentBus.captureFailureReason ?: "accessibility not connected") +
+                " — use the fallback capture-consent button")
+            return
+        }
         if (!Settings.canDrawOverlays(this)) { AgentBus.log("Grant overlay first (kill switch)"); return }
         val exec = Executor(applicationContext)
         executor = exec

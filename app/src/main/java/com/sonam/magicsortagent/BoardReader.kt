@@ -87,7 +87,7 @@ object Palette {
     val names = listOf(
         "brown", "yellow", "orange", "red", "blue", "purple",
         "pink", "green", "light-blue", "teal", "lime", "magenta", "gold",
-        "gray", "white", "black"
+        "gray", "white", "black", "slate"
     )
     private val rgb = listOf(
         intArrayOf(113, 50, 43),   // 0 brown
@@ -98,28 +98,36 @@ object Palette {
         intArrayOf(94, 30, 142),   // 5 purple
         intArrayOf(254, 112, 216), // 6 pink
         intArrayOf(113, 165, 2),   // 7 green
-        intArrayOf(70, 170, 240),  // 8 light-blue
+        intArrayOf(5, 155, 220),   // 8 light-blue (v0.4: actual game rgb; pale entry flipped vs teal)
         intArrayOf(0, 160, 160),   // 9 teal
         intArrayOf(175, 225, 55),  // 10 lime
         intArrayOf(215, 0, 175),   // 11 magenta
         intArrayOf(195, 145, 35),  // 12 gold
         intArrayOf(140, 140, 145), // 13 gray (named only)
         intArrayOf(245, 245, 245), // 14 white (named only)
-        intArrayOf(25, 25, 30)     // 15 black (named only)
+        intArrayOf(25, 25, 30),    // 15 black (named only)
+        intArrayOf(95, 100, 160)   // 16 slate (v0.4: real liquid, mid-level bottle[7])
     )
     // Gold (12) also named-only: it steals desaturated yellow/orange
     // cluster centroids (fixture desat variant) and gold is trim/tag
     // color, not a liquid color in observed levels.
-    private val matchable = (0..11).toList()
+    // v0.4: teal (9) excluded from matching and aliased to light-blue (8).
+    // Live run: the game's light-blue (~rgb 2,153,216) scored within ~5
+    // points of BOTH palette entries, so the name flipped light-blue<->
+    // teal between frames and the executor stopped on a benign rename.
+    private val matchable = (0..11).filter { it != 9 } + 16
     const val RED = 3
     const val PURPLE = 5
     const val YELLOW = 1
     const val PINK = 6
     const val GREEN = 7
 
+    /** Canonical id: aliases collapse to one identity everywhere. */
+    fun canonical(id: Int): Int = if (id == 9) 8 else id
+
     fun name(id: Int): String = when {
         id == UNKNOWN -> "?"
-        id in names.indices -> names[id]
+        canonical(id) in names.indices -> names[canonical(id)]
         id >= 100 -> "hue${(id - 100) * 6}"
         else -> "color$id"
     }
@@ -172,7 +180,7 @@ object Palette {
         }
         // No ambiguity rejection: cluster centroids are stable, and a
         // synthetic id for a known color is worse than best-match.
-        return if (bestS <= maxScore) Match(best, bestS, secondS)
+        return if (bestS <= maxScore) Match(canonical(best), bestS, secondS)
         else Match(100 + (hsv(r, g, b).first / 6).toInt().coerceIn(0, 59), bestS, secondS)
     }
 
@@ -180,11 +188,108 @@ object Palette {
     fun sampleScore(a: LayerSample, b: LayerSample): Double =
         colorScore(a.r, a.g, a.b, b.r, b.g, b.b)
 
+    /** Representative RGB for an id (synthetic ids approximated by hue). */
+    fun rgbOf(id: Int): IntArray {
+        val c = canonical(id)
+        if (c in rgb.indices) return rgb[c]
+        if (id >= 100) {
+            val hue = (id - 100) * 6.0
+            val x = 1 - abs((hue / 60) % 2 - 1)
+            val (r, g, b) = when {
+                hue < 60 -> Triple(1.0, x, 0.0); hue < 120 -> Triple(x, 1.0, 0.0)
+                hue < 180 -> Triple(0.0, 1.0, x); hue < 240 -> Triple(0.0, x, 1.0)
+                hue < 300 -> Triple(x, 0.0, 1.0); else -> Triple(1.0, 0.0, x)
+            }
+            return intArrayOf((r * 200).toInt(), (g * 200).toInt(), (b * 200).toInt())
+        }
+        return intArrayOf(128, 128, 128)
+    }
+
+    /** Two ids plausibly the same physical color (rename tolerance):
+     *  canonical-equal, or palette representatives close in colorScore.
+     *  Threshold 95: light-blue/teal representatives score ~55; distinct
+     *  game colors (blue vs purple ~110+, pink vs purple ~97) stay apart
+     *  or borderline — renameMatch additionally requires a consistent
+     *  bijection across the whole board, so borderline pairs cannot
+     *  silently merge two real colors present at once. */
+    fun idsClose(a: Int, b: Int): Boolean {
+        if (a == UNKNOWN || b == UNKNOWN) return false
+        if (canonical(a) == canonical(b)) return true
+        val ra = rgbOf(a); val rb = rgbOf(b)
+        return colorScore(ra[0], ra[1], ra[2], rb[0], rb[1], rb[2]) <= 95.0
+    }
+
     fun dist(r1: Int, g1: Int, b1: Int, r2: Int, g2: Int, b2: Int): Double {
         val dr = r1 - r2; val dg = g1 - g2; val db = b1 - b2
         return sqrt((dr * dr + dg * dg + db * db).toDouble())
     }
 }
+
+/** Persistent per-session color cluster registry (v0.4): a physical color
+ *  keeps its id across frames even if per-frame clustering/palette
+ *  matching would rename it (light-blue<->teal flip stopped v0.3).
+ *  Clusters are matched to registry centroids by colorScore; centroids
+ *  drift slowly (EMA) with rendering. Reset at executor start. */
+object ColorRegistry {
+    private data class Entry(var r: Double, var g: Double, var b: Double, val id: Int)
+    private val entries = ArrayList<Entry>()
+    @Volatile var mergeScore: Double = 55.0
+
+    @Synchronized fun reset() { entries.clear() }
+
+    @Synchronized fun assign(r: Int, g: Int, b: Int, paletteId: Int, paletteScore: Double = 999.0): Int {
+        var best: Entry? = null; var bestScore = Double.MAX_VALUE
+        for (e in entries) {
+            val sc = Palette.colorScore(r, g, b, e.r.toInt(), e.g.toInt(), e.b.toInt())
+            if (sc < bestScore) { bestScore = sc; best = e }
+        }
+        if (best != null && bestScore <= mergeScore) {
+            best.r = best.r * 0.7 + r * 0.3
+            best.g = best.g * 0.7 + g * 0.3
+            best.b = best.b * 0.7 + b * 0.3
+            return best.id
+        }
+        // Strong palette match wins even if lighting shifted the centroid
+        // far from the registered one (desat variant): adopt + adapt.
+        if (paletteId < 100 && paletteScore <= 85.0) {
+            val existing = entries.firstOrNull { it.id == Palette.canonical(paletteId) }
+            if (existing != null) {
+                existing.r = existing.r * 0.5 + r * 0.5
+                existing.g = existing.g * 0.5 + g * 0.5
+                existing.b = existing.b * 0.5 + b * 0.5
+                return existing.id
+            }
+        }
+        // New cluster: use palette id unless another far-away entry already
+        // owns it (two distinct colors matching one palette entry) — then
+        // a synthetic hue id keeps them distinct.
+        val conflict = entries.any { it.id == Palette.canonical(paletteId) }
+        val id = if (conflict && paletteId < 100)
+            100 + (Palette.hsv(r, g, b).first / 6).toInt().coerceIn(0, 59)
+        else Palette.canonical(paletteId)
+        entries.add(Entry(r.toDouble(), g.toDouble(), b.toDouble(), id))
+        return id
+    }
+}
+
+/** Pure black-frame check (unit-testable): >98% near-black samples. */
+fun isMostlyBlack(width: Int, height: Int, getPixel: (Int, Int) -> Int): Boolean {
+    if (width <= 0 || height <= 0) return true
+    var black = 0; var total = 0
+    var y = height / 20
+    while (y < height) {
+        var x = width / 20
+        while (x < width) {
+            val c = getPixel(x, y)
+            val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF; val b = c and 0xFF
+            if (maxOf(r, g, b) < 12) black++
+            total++; x += maxOf(8, width / 40)
+        }
+        y += maxOf(8, height / 40)
+    }
+    return total > 0 && black.toFloat() / total > 0.98f
+}
+
 
 data class Calibration(
     val areaTopFrac: Float = 0.25f,       // below header/banner
@@ -253,7 +358,7 @@ object BoardMatching {
         if (a.capacity != b.capacity) return false
         if (a.onlyColor != null && b.onlyColor != null && a.onlyColor != b.onlyColor) return false
         if (a.layers.size != b.layers.size) return false
-        return a.layers.zip(b.layers).all { (x, y) -> x == y || x == UNKNOWN || y == UNKNOWN }
+        return a.layers.zip(b.layers).all { (x, y) -> x == y || x == UNKNOWN || y == UNKNOWN || Palette.idsClose(x, y) }
     }
 
     fun exactBottle(a: Bottle, b: Bottle): Boolean =
@@ -280,6 +385,52 @@ object BoardMatching {
             return false
         }
         return assign(0)
+    }
+
+    /** Benign-rename board match (v0.4): [read] equals [expected] under a
+     *  consistent color-id bijection where every renamed pair is
+     *  Palette.idsClose (e.g. light-blue->teal), UNKNOWN refinement
+     *  allowed, layer counts/tags/locked exact. Returns the rename map
+     *  (expected id -> read id, only differing pairs) or null on any real
+     *  content change. Executor uses this to continue after a verified
+     *  pour instead of stopping on a rename. */
+    fun renameMatch(expected: Board, read: Board): Map<Int, Int>? {
+        if (expected.bottles.size != read.bottles.size) return null
+        val used = BooleanArray(read.bottles.size)
+        fun bottleRename(e: Bottle, r: Bottle, map: MutableMap<Int, Int>): Boolean {
+            if (e.locked != r.locked || e.capacity != r.capacity) return false
+            if (e.layers.size != r.layers.size) return false
+            if (e.onlyColor != null && r.onlyColor != null &&
+                e.onlyColor != r.onlyColor && !Palette.idsClose(e.onlyColor, r.onlyColor))
+                return false
+            val local = HashMap(map)
+            for ((x, y) in e.layers.zip(r.layers)) {
+                if (x == UNKNOWN || y == UNKNOWN || x == y) continue
+                if (!Palette.idsClose(x, y)) return false
+                val prev = local[x]
+                if (prev != null && prev != y) return false
+                if (local.entries.any { it.key != x && it.value == y }) return false
+                local[x] = y
+            }
+            map.clear(); map.putAll(local)
+            return true
+        }
+        fun assign(i: Int, map: MutableMap<Int, Int>): MutableMap<Int, Int>? {
+            if (i == expected.bottles.size) return map
+            for (j in read.bottles.indices) {
+                if (used[j]) continue
+                val trial = HashMap(map)
+                if (bottleRename(expected.bottles[i], read.bottles[j], trial)) {
+                    used[j] = true
+                    val res = assign(i + 1, trial)
+                    if (res != null) return res
+                    used[j] = false
+                }
+            }
+            return null
+        }
+        val map = assign(0, HashMap()) ?: return null
+        return map.filter { it.key != it.value }
     }
 
     /** Greedy nearest-neighbor assignment prev->fresh by position, with a
@@ -503,8 +654,11 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         for (cl in clusters) {
             val rs = cl.map { it.r }.sorted(); val gs = cl.map { it.g }.sorted(); val bs = cl.map { it.b }.sorted()
             val m = Palette.match(rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2], cal.paletteMaxScore)
+            ColorRegistry.mergeScore = cal.clusterMergeScore
+            val stableId = ColorRegistry.assign(
+                rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2], m.id, m.score)
             for (s in cl) {
-                s.colorId = m.id
+                s.colorId = stableId
                 s.matchScore = Palette.colorScore(s.r, s.g, s.b,
                     rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2])
             }
@@ -747,7 +901,12 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 sat > 0.30f && v > 55 &&
                     Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55 &&
                     Palette.match(r, g, b, 100.0).score <= 100.0 -> 1
-                sat < 0.18f && v in 70..215 -> 2
+                // "?" glyph: gray-lavender, low saturation, mid value.
+                // v0.4: sat threshold widened (glyph rgb ~101,95,129,
+                // sat 0.26) — v0.3 required <0.18 so glyph rows fell
+                // through and the dark layer matched purple.
+                sat < 0.40f && v in 55..200 &&
+                    Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 40 -> 2
                 else -> 0
             }
             rows.add(RowInfo(y, r, g, b, kind))
@@ -755,17 +914,21 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         }
         val liquidRows = rows.filter { it.kind != 0 }
         if (liquidRows.isEmpty()) return emptyList()
-        val topY = liquidRows.first().y; val bottomY = liquidRows.last().y
-        val extent = max(1, bottomY - topY)
-        // Full bottle extent ~ ch*0.82; layer count from extent ratio.
-        val fullExtent = ch * 0.82f
+        val topY = liquidRows.first().y
+        // v0.4: band geometry from bottle INTERIOR, not visible extent.
+        // A hidden dark bottom layer is invisible to extent (mid-level
+        // ? bottle counted 3 layers, bottom ? merged away). Liquid fills
+        // from interiorBottom up; layer count from topY position.
+        val interiorTop = c.top + ch * 17 / 100
+        val interiorBottom = c.bottom - ch * 2 / 100
+        val layerH = max(1, (interiorBottom - interiorTop) / cal.capacity)
         val count = max(1, min(cal.capacity,
-            Math.round(cal.capacity * extent / fullExtent)))
+            Math.round((interiorBottom - topY).toFloat() / layerH)))
         val samples = ArrayList<LayerSample>()
         for (i in 0 until count) {
             // Band i from bottom; sample only the middle 55% of the band.
-            val bandTop = bottomY - extent * (i + 1) / count
-            val bandBottom = bottomY - extent * i / count
+            val bandBottom = interiorBottom - i * layerH
+            val bandTop = bandBottom - layerH
             val bandH = max(1, bandBottom - bandTop)
             val midTop = bandTop + bandH * 22 / 100
             val midBottom = bandBottom - bandH * 22 / 100
@@ -775,6 +938,15 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 samples.add(LayerSample(0, 0, 0, gray = true)); continue
             }
             val grayFrac = band.count { it.kind == 2 }.toFloat() / band.size
+            // Hidden "?" layer (v0.4): near-black base (v<60; darkest real
+            // liquid observed v>100) with a light glyph. Judge over ALL
+            // rows in the band middle, not just liquid/glyph rows: the
+            // dark base rows are kind 0. A uniform slate/gray liquid
+            // (v~125) has darkFrac ~0 and stays a real color.
+            val allBand = rows.filter { it.y in midTop..midBottom }
+            val darkFrac = if (allBand.isEmpty()) 0f
+                else allBand.count { maxOf(it.r, it.g, it.b) < 60 }.toFloat() / allBand.size
+            val hidden = darkFrac > 0.45f
             val liquidBand = band.filter { it.kind == 1 }.ifEmpty { band }
             val rowClusters = ArrayList<MutableList<RowInfo>>()
             for (row in liquidBand) {
@@ -787,7 +959,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             val rs = main.map { it.r }.sorted(); val gs = main.map { it.g }.sorted(); val bs = main.map { it.b }.sorted()
             samples.add(LayerSample(
                 rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2],
-                gray = grayFrac > 0.6f))
+                gray = hidden || grayFrac > 0.6f))
         }
         return samples
     }

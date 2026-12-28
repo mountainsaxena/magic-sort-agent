@@ -23,7 +23,8 @@ import android.view.WindowManager
  * executor can grab on demand. Foreground service (mediaProjection type),
  * started only from MainActivity after the user grants capture consent.
  */
-class CaptureService : Service() {
+class CaptureService : Service(), FrameSource {
+    override val description: String = "MediaProjection fallback (per-session consent)"
 
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -33,7 +34,7 @@ class CaptureService : Service() {
     /** Monotonic frame counter + timestamp: executor waits for a NEW frame
      *  after tapping so it never verifies against a stale pre-pour frame
      *  (v1 divergence suspect). */
-    @Volatile var frameSeq: Long = 0; private set
+    @Volatile override var frameSeq: Long = 0; private set
     @Volatile var frameTimeMs: Long = 0; private set
     @Volatile var frameWidth = 0; private set
     @Volatile var frameHeight = 0; private set
@@ -89,12 +90,12 @@ class CaptureService : Service() {
     }
 
     /** Latest frame copy, or null if none yet. Caller may keep/mutate it. */
-    fun grabFrame(): Bitmap? = latestFrame?.copy(Bitmap.Config.ARGB_8888, false)
+    override fun grabFrame(): Bitmap? = latestFrame?.copy(Bitmap.Config.ARGB_8888, false)
 
     /** Wait until a frame newer than [afterSeq] arrives (or timeout).
      *  Returns true if a fresh frame arrived. Static screens may not
      *  produce frames; caller proceeds with latest and logs staleness. */
-    fun waitForNewFrame(afterSeq: Long, timeoutMs: Long): Boolean {
+    override fun waitForNewFrame(afterSeq: Long, timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (frameSeq > afterSeq) return true

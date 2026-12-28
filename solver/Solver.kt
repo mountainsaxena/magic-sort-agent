@@ -233,7 +233,11 @@ object Solver {
             score += minOf(empties, 2) * 45.0
             if (empties == 0) score -= 320.0  // no working space: danger
         }
-        if (unfinished && legalMoves(board).isEmpty()) score -= 10000.0 // dead end
+        // Dead end only if no legal move AND no reveal pending: a bottle
+        // with UNKNOWN top will change when read again (v0.4 sim found
+        // the planner refusing to pour the layer covering a "?").
+        if (unfinished && legalMoves(board).isEmpty() &&
+            unlocked.none { it.top == UNKNOWN }) score -= 10000.0
         return score
     }
 
@@ -277,6 +281,9 @@ object Solver {
             apply(b, m).bottles[m.to].isFullSingleColor && !b.bottles[m.to].isFullSingleColor
         fun immediateDeadEnd(b: Board, m: Move): Boolean {
             val after = apply(b, m)
+            // Exposing a hidden "?" layer changes the board on re-read;
+            // never a proven dead end (same logic as sack-unlock completion).
+            if (after.bottles[m.from].top == UNKNOWN) return false
             val unfinished = after.bottles.any {
                 !it.locked && !it.isEmpty && !it.isFullSingleColor }
             return unfinished && legalMoves(after).isEmpty() && !completes(b, m)

@@ -64,6 +64,7 @@ class Executor(private val context: Context) {
     private var bestScore = Double.NEGATIVE_INFINITY
     private var movesSinceBest = 0
     private var prevCovered = -1
+    private var lastBottleCount = -1
     private var prevCompleted = -1
 
     val isRunning get() = thread?.isAlive == true && !stopRequested
@@ -72,6 +73,8 @@ class Executor(private val context: Context) {
         if (thread?.isAlive == true) return
         stopRequested = false
         paused = false
+        ColorRegistry.reset() // stable color ids for this session
+        lastBottleCount = -1
         RelayClient.localStopLatch = false
         AgentBus.running = true
         AgentBus.executor = this
@@ -158,7 +161,7 @@ class Executor(private val context: Context) {
                             stop("on home screen, not in a level — not tapping (arm start-from-home to allow Level tap)")
                             return
                         }
-                        val frame = AgentBus.capture?.grabFrame()
+                        val frame = AgentBus.frameSource()?.grabFrame()
                         if (frame == null) { stop("no frame for home tap"); return }
                         val (x, y) = BoardReader(LiveCalibration.snapshot())
                             .levelButtonCenter(frame.width, frame.height)
@@ -315,12 +318,12 @@ class Executor(private val context: Context) {
                     val dst2 = fresh2?.let {
                         BoardMatching.findByContents(it, expectedDst, dstObj)
                     } ?: dstObj
-                    val seqBeforeDstTap = AgentBus.capture?.frameSeq ?: 0
+                    val seqBeforeDstTap = AgentBus.frameSource()?.frameSeq ?: 0
                     if (!tapAndWait(dst2.centerX, dst2.centerY)) {
                         stop("tap refused (game not foreground?)"); return
                     }
                     sleep(1400) // pour animation
-                    val freshFrame = AgentBus.capture?.waitForNewFrame(seqBeforeDstTap, 2500) ?: false
+                    val freshFrame = AgentBus.frameSource()?.waitForNewFrame(seqBeforeDstTap, 2500) ?: false
                     if (!freshFrame) AgentBus.log(
                         "Warning: no new capture frame after pour (static screen?) — verifying on latest")
                     movesMade++
@@ -359,6 +362,33 @@ class Executor(private val context: Context) {
                             sleep(600)
                         }
                         else -> {
+                            // Benign rename (v0.4): pour verified, only
+                            // color names flipped (light-blue<->teal).
+                            // Continue replanning instead of stopping.
+                            val rename = BoardMatching.renameMatch(expectedAfter, after.board)
+                            val renameNoChange = if (rename == null)
+                                BoardMatching.renameMatch(board, after.board) else null
+                            if (rename != null) {
+                                AgentBus.log("Benign color rename after $move " +
+                                    "(${rename.entries.joinToString { "${Palette.name(it.key)}->${Palette.name(it.value)}" }})" +
+                                    " — pour verified, replanning")
+                                sendStateEvent(after)
+                                if (after.board.isGoal()) {
+                                    AgentBus.log("Level solved 🎉 ($movesMade moves)")
+                                    RelayClient.event("level_complete", "level solved in $movesMade moves")
+                                    return
+                                }
+                                outcome = "verified"
+                            } else if (renameNoChange != null) {
+                                AgentBus.log("No change after $move except color rename " +
+                                    "(attempt $attempt/3) — retrying with longer waits")
+                                if (attempt >= 3) {
+                                    sendFrameForce("no-change-after-3-attempts")
+                                    stop("pour had no effect after 3 attempts — tap timing/coords? Debug dump saved")
+                                    return
+                                }
+                                sleep(600)
+                            } else {
                             val unlockLike = after.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } <
                                 reading.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } ||
                                 after.board.bottles.sumOf { b -> b.layers.count { it < 0 } } <
@@ -374,6 +404,7 @@ class Executor(private val context: Context) {
                                 sendFrameForce("divergence")
                                 stop("contents diverged from expectation — stopping instead of tapping blind")
                                 return
+                            }
                             }
                         }
                     }
@@ -453,29 +484,75 @@ class Executor(private val context: Context) {
 
     private fun sendFrameForce(reason: String) {
         if (!AgentBus.running || !gameForeground()) return
-        AgentBus.capture?.grabFrame()?.let { RelayClient.sendFrame(it, reason, force = true) }
+        AgentBus.frameSource()?.grabFrame()?.let { RelayClient.sendFrame(it, reason, force = true) }
     }
 
     private fun maybePeriodicFrame() {
         if (!AgentBus.running || !gameForeground()) return
-        AgentBus.capture?.grabFrame()?.let { RelayClient.sendFrame(it, "periodic", force = false) }
+        AgentBus.frameSource()?.grabFrame()?.let { RelayClient.sendFrame(it, "periodic", force = false) }
     }
 
     // ---------- capture / debug ----------
 
     private fun captureAndRead(): BoardReading? {
-        val capture = AgentBus.capture ?: run { AgentBus.log("No capture service"); return null }
+        // Accessibility screenshots are taken only while the game is
+        // foreground (never other apps). After Start, give Sonam time to
+        // switch to Magic Sort instead of dying on the agent's own UI.
+        if (AgentBus.accessibility != null && AgentBus.capture == null) {
+            var waited = 0L
+            while (!stopRequested && AgentBus.accessibility?.gameInForeground() != true &&
+                waited < 20000) {
+                if (waited == 0L) AgentBus.log("Waiting for Magic Sort foreground…")
+                sleep(500); waited += 500
+            }
+        }
+        val capture = AgentBus.frameSource() ?: run {
+            AgentBus.log("No frame source: " +
+                (AgentBus.captureFailureReason ?: "accessibility service not connected"))
+            return null }
         val reader = BitmapBoardReader(BoardReader(LiveCalibration.snapshot()))
-        repeat(2) { attempt ->
+        var lastReading: BoardReading? = null
+        // Animation guard (v0.4): unlock/pour animations transiently
+        // misread (live: bottles=6 covered=1 racks=3 mid-unlock). If the
+        // bottle count jumps vs the last settled read, wait and re-read
+        // until two consecutive reads agree on bottle+covered counts
+        // (max 3 reads) before planning on it.
+        repeat(3) { attempt ->
             val frame = capture.grabFrame()
             if (frame != null) {
                 val reading = reader.read(frame)
                 saveDebug(frame, reading, reader)
-                if (reading.screen != ScreenKind.UNKNOWN_SCREEN) return reading
-            }
-            if (attempt == 0) sleep(700)
+                if (reading.screen == ScreenKind.BOARD) {
+                    val count = reading.bottles.size
+                    val covered = reading.bottles.count {
+                        it.kind == ObjectKind.COVERED_BOTTLE }
+                    val prev = lastReading
+                    val prevCoveredCount = prev?.bottles?.count {
+                        it.kind == ObjectKind.COVERED_BOTTLE } ?: -1
+                    val abrupt = lastBottleCount > 0 && count != lastBottleCount
+                    val agreesWithPrev = prev != null && prev.bottles.size == count &&
+                        prevCoveredCount == covered
+                    if (!abrupt || agreesWithPrev || attempt == 2) {
+                        if (abrupt && !agreesWithPrev)
+                            AgentBus.log("Bottle count $lastBottleCount -> $count persisted " +
+                                "after settle reads; accepting")
+                        lastBottleCount = count
+                        return reading
+                    }
+                    AgentBus.log("Bottle count jumped $lastBottleCount -> $count " +
+                        "(animation?) — settling and re-reading")
+                    lastReading = reading
+                    sleep(800)
+                } else if (reading.screen == ScreenKind.HOME) {
+                    return reading
+                } else {
+                    lastReading = reading
+                    if (attempt < 2) sleep(700)
+                }
+            } else if (attempt < 2) sleep(700)
         }
-        return null
+        val lr = lastReading
+        return if (lr != null && lr.screen != ScreenKind.UNKNOWN_SCREEN) lr else null
     }
 
     private fun saveDebug(frame: Bitmap, reading: BoardReading, reader: BitmapBoardReader) {
@@ -490,7 +567,7 @@ class Executor(private val context: Context) {
             }
             val sb = StringBuilder()
             sb.append("${reading.screen} ${reading.note}\n")
-            sb.append("frame ${frame.width}x${frame.height} seq=${AgentBus.capture?.frameSeq} " +
+            sb.append("frame ${frame.width}x${frame.height} seq=${AgentBus.frameSource()?.frameSeq} " +
                 "calibration paletteMaxScore=${LiveCalibration.paletteMaxScore} " +
                 "sampleShift=${LiveCalibration.sampleShiftFrac} " +
                 "clusterMerge=${LiveCalibration.clusterMergeScore}\n")

@@ -12,6 +12,12 @@ import android.view.accessibility.AccessibilityEvent
  */
 class AgentAccessibilityService : AccessibilityService() {
 
+    /** v0.4 primary capture: persistent accessibility grant, no
+     *  per-session MediaProjection consent prompt. */
+    val screenshotSource: AccessibilityScreenshotSource by lazy {
+        AccessibilityScreenshotSource(this)
+    }
+
     override fun onServiceConnected() {
         AgentBus.accessibility = this
         AgentBus.log("Accessibility service connected")

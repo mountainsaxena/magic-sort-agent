@@ -7,7 +7,18 @@ object AgentBus {
     const val GAME_PACKAGE = "com.grandgames.magicsort"
 
     @Volatile var accessibility: AgentAccessibilityService? = null
+    /** MediaProjection fallback capture (per-session consent; v0.4 fallback only). */
     @Volatile var capture: CaptureService? = null
+    @Volatile var captureFailureReason: String? = null
+
+    /** Primary frame source: accessibility screenshot (persistent grant,
+     *  no consent prompt). Falls back to MediaProjection only if the
+     *  screenshot path failed (black frames / repeated errors). */
+    fun frameSource(): FrameSource? {
+        val shot = accessibility?.screenshotSource
+        if (shot != null && !shot.failed) return shot
+        return capture
+    }
     @Volatile var running: Boolean = false
     /** Sonam explicitly armed one Level-button tap from home screen. */
     @Volatile var armedStartFromHome: Boolean = false
