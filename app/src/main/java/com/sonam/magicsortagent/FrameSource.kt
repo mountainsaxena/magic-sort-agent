@@ -41,6 +41,7 @@ class AccessibilityScreenshotSource(
     @Volatile var failed: Boolean = false; private set
     private var blackStreak = 0
     private var errorStreak = 0
+    private var loggedActive = false
 
     override val description: String
         get() = if (failed) "accessibility screenshot (FAILED, fallback needed)"
@@ -128,6 +129,11 @@ class AccessibilityScreenshotSource(
             return null
         }
         blackStreak = 0
+        if (!loggedActive) {
+            loggedActive = true
+            AgentBus.log("Capture source active: accessibility screenshot " +
+                "(persistent grant, no consent prompt)")
+        }
         latest = bmp
         frameSeq++
         return bmp.copy(Bitmap.Config.ARGB_8888, false)

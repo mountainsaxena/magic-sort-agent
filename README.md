@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.4)
+# Magic Sort Agent (v0.5)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -359,3 +359,61 @@ Accessibility/Overlay should already show ✓ and Capture "✓ accessibility
 screenshot (no prompt)" with NO capture-consent dialog. Start, switch to
 Magic Sort (same mid-level board resumes as-is if still open). HAL tails
 the relay live.
+
+## v0.5: rack phase transition (Dec 28, 2026)
+
+**Mechanic learned**: racks hold extra bottles behind them. Completing
+the rack-medallion target colors (pink, then purple, then blue on Level
+174) removed both racks and revealed 4 new bottles: board went
+8 -> 12 bottles, racks 2 -> 0, layout reflowed 4 -> 6 bottles/row,
+indices shifted. New bottles included more "?" bottles and a
+slate-tagged bottle. v0.4's pour had succeeded and every expected
+bottle was present in the 12-bottle read, but the divergence check
+demanded an exact-count match and stopped ("contents diverged").
+
+- **Phase-transition acceptance** (`BoardMatching.phaseTransition`):
+  post-move, if every expected bottle (contents+tag, rename/UNKNOWN-
+  refinement tolerant) is present in the read board as a multiset
+  subset and extra bottles / vanished racks / revealed covered bottles
+  explain the remainder, log "Board phase transition: bottles 8->12,
+  racks 2->0 — replanning" and continue. Identity by contents
+  multiset, never index (layout reflows). Real divergence still stops:
+  expected bottle missing/changed, known tag vanishing/changing, or no
+  phase evidence at all. Covered->revealed at same bottle count also
+  accepted when covered count dropped.
+- **Planner at 12 bottles**: beam depth 7 / width 200 above 10 bottles
+  plus a 3.5s hard time cap in `planProgress` (returns best-so-far).
+  Exact 12-bottle Read state plans in ~80ms on JVM: 9->8 yellow
+  (alternatives include 10->6 red onto the red-tagged bottle). No
+  empty bottle in phase 2 — partial bottles (orange/green, red single,
+  yellow single) provide the working space; tagged slate bottle and
+  "?" reveals handled by the same partial planner.
+- **Fixture** `fixtures/board-level174-phase2.png` parses exactly:
+  bottles=12 covered=0 racks=0 ad=1, all 12 layer stacks exact,
+  tags red+slate, completed pink/purple/blue. Tag-color vote is now
+  two-tier: saturated icons (red/purple) first, low-saturation slate
+  (sat ~0.44) only with no strong winner — a single loosened gate let
+  neck/rope pixels outvote red as slate.
+- **Capture source honesty**: v0.4 run used MediaProjection consent
+  with NO preceding takeScreenshot failure in the relay log
+  (Accessibility connected 10:31:08, consent granted 10:31:17) — the
+  fallback button was tapped unnecessarily, invited by status wording
+  ("✗ fallback consent needed" whenever Accessibility was not yet
+  connected). v0.5: fallback button disabled+labeled "not needed
+  (screenshot OK)" while accessibility screenshot is healthy, status
+  distinguishes waiting-for-Accessibility from screenshot-failed, and
+  the active capture source + fallback reason are logged explicitly
+  at Start and on first frame. Normal flow remains: no consent prompt.
+- **Animation guard**: settle re-reads extended (phase animation took
+  ~9s live, counts 8->7->10->7->9->12) until two consecutive reads
+  agree, max 6 reads.
+
+Tests: fixture suite 85 PASS (phase2 exact parse, transition
+subset+extras / missing / changed / rename+transition / tag-vanished /
+no-evidence / covered->revealed, 12-bottle planner legal+fast, all
+prior fixtures/variants); solver suite ALL PASS.
+
+Retest: install `magicsortagent05.apk` over v0.4 (grants persist, no
+capture consent), confirm Capture "✓ accessibility screenshot (no
+prompt)", Start, switch to Magic Sort — same 12-bottle board resumes
+as-is. HAL tails relay live.

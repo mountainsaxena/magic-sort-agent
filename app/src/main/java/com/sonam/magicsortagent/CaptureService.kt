@@ -85,7 +85,9 @@ class CaptureService : Service(), FrameSource {
             "magic-sort-agent", frameWidth, frameHeight, metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null)
         AgentBus.capture = this
-        AgentBus.log("Capture running ${frameWidth}x$frameHeight")
+        AgentBus.log("Capture source active: MediaProjection FALLBACK " +
+            "${frameWidth}x$frameHeight (reason: " +
+            (AgentBus.captureFailureReason ?: "fallback button tapped") + ")")
         return START_NOT_STICKY
     }
 

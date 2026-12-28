@@ -271,8 +271,15 @@ object Solver {
         targetColors: Set<Int> = emptySet(),
         history: Set<String> = emptySet(),
         maxDepth: Int = 8,
-        beamWidth: Int = 300
+        beamWidth: Int = 300,
+        maxMillis: Long = 3500
     ): PartialPlan? {
+        val t0 = System.currentTimeMillis()
+        // 12+ bottle boards (rack phase transition reveals extras):
+        // narrower/shallower beam + hard time cap keep planning snappy;
+        // executor replans after every pour anyway.
+        val effDepth = if (board.bottles.size > 10) minOf(maxDepth, 7) else maxDepth
+        val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 200) else beamWidth
         val firstMoves = legalMoves(board)
         if (firstMoves.isEmpty()) return null
         val before = boardScore(board, targetColors)
@@ -306,7 +313,8 @@ object Solver {
         for (s in frontier) bestByFirst[s.first] =
             maxOf(bestByFirst[s.first] ?: Double.NEGATIVE_INFINITY, s.score)
         var depth = 1
-        while (depth < maxDepth && frontier.isNotEmpty()) {
+        while (depth < effDepth && frontier.isNotEmpty() &&
+                System.currentTimeMillis() - t0 < maxMillis) {
             val next = ArrayList<State>()
             for (s in frontier) {
                 for (m in legalMoves(s.board)) {
@@ -325,7 +333,7 @@ object Solver {
             val seen = HashSet<String>()
             frontier = next.sortedByDescending { it.score }
                 .filter { seen.add(it.board.canonical()) }
-                .take(beamWidth)
+                .take(effBeam)
             depth++
         }
         val alternatives = viable.map { m ->

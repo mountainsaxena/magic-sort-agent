@@ -433,6 +433,103 @@ object BoardMatching {
         return map.filter { it.key != it.value }
     }
 
+    data class PhaseTransition(
+        val extras: Int,                 // read bottles beyond expected count
+        val revealedLocked: Int,         // locked expected bottles now revealed
+        val rename: Map<Int, Int>        // benign color renames, if any
+    )
+
+    /** Board phase-transition acceptance (v0.5): completing rack-target
+     *  colors can transform the board — racks disappear and reveal extra
+     *  bottles behind them (live Level 174: bottles 8->12, racks 2->0,
+     *  layout reflowed 4->6 per row, indices shifted). The pour itself
+     *  succeeded and every expected bottle is present in the read board
+     *  (contents+tag, rename/UNKNOWN-refinement tolerant) as a multiset
+     *  subset; extra bottles / vanished racks / revealed covered bottles
+     *  explain the remainder. Returns null on any real divergence (an
+     *  expected bottle missing or changed), or when there is no phase
+     *  evidence at all (same counts — renameMatch/boardsMatchRefined
+     *  already cover that). Identity is by contents multiset, never index. */
+    fun phaseTransition(
+        expected: Board, read: Board, racksBefore: Int, racksAfter: Int
+    ): PhaseTransition? {
+        if (read.bottles.size < expected.bottles.size) return null
+        val coveredBefore = expected.bottles.count { it.locked }
+        val coveredAfter = read.bottles.count { it.locked }
+        val extras = read.bottles.size - expected.bottles.size
+        if (extras == 0 && racksAfter >= racksBefore && coveredAfter >= coveredBefore)
+            return null // no phase evidence
+        val used = BooleanArray(read.bottles.size)
+        fun bottleMatch(e: Bottle, r: Bottle, map: MutableMap<Int, Int>): Boolean {
+            if (e.capacity != r.capacity || e.layers.size != r.layers.size) return false
+            // Tag: null->known is refinement (detection improved); a known
+            // tag vanishing or changing is a real change — stop.
+            if (e.onlyColor != null) {
+                if (r.onlyColor == null) return false
+                if (e.onlyColor != r.onlyColor &&
+                    !Palette.idsClose(e.onlyColor, r.onlyColor)) return false
+            }
+            val local = HashMap(map)
+            if (e.onlyColor != null && r.onlyColor != null && e.onlyColor != r.onlyColor) {
+                val prev = local[e.onlyColor]
+                if (prev != null && prev != r.onlyColor) return false
+                local[e.onlyColor] = r.onlyColor
+            }
+            for ((x, y) in e.layers.zip(r.layers)) {
+                if (x == UNKNOWN || y == UNKNOWN || x == y) continue
+                if (!Palette.idsClose(x, y)) return false
+                val prev = local[x]
+                if (prev != null && prev != y) return false
+                if (local.entries.any { it.key != x && it.value == y }) return false
+                local[x] = y
+            }
+            map.clear(); map.putAll(local)
+            return true
+        }
+        // Non-locked expected first (exact-preferring), locked last: a
+        // locked bottle may match a still-locked read bottle, or consume
+        // an unmatched read bottle as its revealed form when covered
+        // count dropped.
+        val order = expected.bottles.indices.sortedBy {
+            if (expected.bottles[it].locked) 1 else 0 }
+        fun assign(k: Int, map: MutableMap<Int, Int>, revealed: Int):
+                Pair<Map<Int, Int>, Int>? {
+            if (k == order.size) return map to revealed
+            val e = expected.bottles[order[k]]
+            val candidates = read.bottles.indices
+                .filter { !used[it] }
+                .sortedByDescending {
+                    if (exactBottle(e, read.bottles[it])) 1 else 0 }
+            for (j in candidates) {
+                val r = read.bottles[j]
+                if (!e.locked && !r.locked) {
+                    val trial = HashMap(map)
+                    if (bottleMatch(e, r, trial)) {
+                        used[j] = true
+                        val res = assign(k + 1, trial, revealed)
+                        if (res != null) return res
+                        used[j] = false
+                    }
+                } else if (e.locked && r.locked) {
+                    used[j] = true
+                    val res = assign(k + 1, map, revealed)
+                    if (res != null) return res
+                    used[j] = false
+                } else if (e.locked && !r.locked && coveredAfter < coveredBefore &&
+                    revealed < coveredBefore - coveredAfter) {
+                    used[j] = true
+                    val res = assign(k + 1, map, revealed + 1)
+                    if (res != null) return res
+                    used[j] = false
+                }
+            }
+            return null
+        }
+        val (map, revealed) = assign(0, HashMap(), 0) ?: return null
+        if (extras == 0 && racksAfter >= racksBefore && revealed == 0) return null
+        return PhaseTransition(extras, revealed, map.filter { it.key != it.value })
+    }
+
     /** Greedy nearest-neighbor assignment prev->fresh by position, with a
      *  large penalty for content-incompatible pairs. Stable identity even
      *  when row-major indices shuffle between frames. */
@@ -839,34 +936,42 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val samples = sampleLayers(c, px, bg)
         val tagged = creamTag > 55
         val onlyColor = if (tagged) {
-            // Vote palette colors over saturated pixels inside the cream
-            // tag bbox; the icon glyph is the only strongly colored thing
-            // there besides the dark neck glass (which matches nothing
-            // closely). Require a clear winner, else unknown tag color.
-            val votes = HashMap<Int, Int>()
+            // Two-tier tag-color vote (v0.5): strongly saturated icon
+            // colors (red/purple) vote first — loosening the gate for
+            // slate (sat ~0.44) let dark neck/rope pixels outvote a red
+            // icon as slate. Only with no strong winner do
+            // low-saturation votes (slate) decide, tighter score gate.
+            val votesStrong = HashMap<Int, Int>()
+            val votesWeak = HashMap<Int, Int>()
             var vy = creamMinY
             while (vy <= creamMaxY) {
                 var vx = creamMinX
                 while (vx <= creamMaxX) {
                     val col = px(vx, vy)
                     val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
-                    if (saturation(r, g, b) > 0.60f && maxOf(r, g, b) > 70) {
+                    val sat = saturation(r, g, b)
+                    if (maxOf(r, g, b) > 70 && sat > 0.32f) {
                         val m = Palette.match(r, g, b, 70.0)
-                        // Exclude brown (rope/shadow; dark-red icon pixels
-                        // match it), light-blue (neck glass highlight) and
-                        // gold (tag trim) — artifacts, not icon colors.
-                        if (m.id < 100 && m.score <= 70.0 &&
-                            m.id != 0 && m.id != 8 && m.id != 12)
-                            votes[m.id] = (votes[m.id] ?: 0) + 1
+                        // Exclude brown (rope/shadow), light-blue (neck
+                        // glass highlight), gold (tag trim) artifacts.
+                        if (m.id < 100 && m.id != 0 && m.id != 8 && m.id != 12) {
+                            if (sat > 0.60f && m.score <= 70.0)
+                                votesStrong[m.id] = (votesStrong[m.id] ?: 0) + 1
+                            if (m.score <= 50.0)
+                                votesWeak[m.id] = (votesWeak[m.id] ?: 0) + 1
+                        }
                     }
                     vx += 2
                 }
                 vy += 2
             }
-            val ranked = votes.entries.sortedByDescending { it.value }
-            if (ranked.isNotEmpty() && ranked[0].value >= 12 &&
-                (ranked.size == 1 || ranked[0].value > ranked[1].value * 1.3))
-                ranked[0].key else null
+            fun winner(votes: Map<Int, Int>, minVotes: Int): Int? {
+                val ranked = votes.entries.sortedByDescending { it.value }
+                return if (ranked.isNotEmpty() && ranked[0].value >= minVotes &&
+                    (ranked.size == 1 || ranked[0].value > ranked[1].value * 1.3))
+                    ranked[0].key else null
+            }
+            winner(votesStrong, 8) ?: winner(votesWeak, 8)
         } else null
         // Layers list is mutable and filled by resolveColors after adaptive
         // clustering across the whole frame.

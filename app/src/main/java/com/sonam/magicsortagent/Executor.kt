@@ -76,6 +76,8 @@ class Executor(private val context: Context) {
         ColorRegistry.reset() // stable color ids for this session
         lastBottleCount = -1
         RelayClient.localStopLatch = false
+        AgentBus.log("Capture source: " + (AgentBus.frameSource()?.description
+            ?: "NONE (${AgentBus.captureFailureReason ?: "accessibility not connected"})"))
         AgentBus.running = true
         AgentBus.executor = this
         RelayClient.start()
@@ -388,6 +390,34 @@ class Executor(private val context: Context) {
                                     return
                                 }
                                 sleep(600)
+                            } else if (BoardMatching.phaseTransition(
+                                    expectedAfter, after.board,
+                                    reading.obstacles.count { it.kind == ObjectKind.RACK },
+                                    after.obstacles.count { it.kind == ObjectKind.RACK }
+                                ) != null) {
+                                // v0.5 phase transition: completing rack
+                                // targets removed racks and revealed extra
+                                // bottles (live: 8->12 bottles, racks 2->0).
+                                // Every expected bottle is present in the
+                                // read board; extras explain the rest.
+                                val phase = BoardMatching.phaseTransition(
+                                    expectedAfter, after.board,
+                                    reading.obstacles.count { it.kind == ObjectKind.RACK },
+                                    after.obstacles.count { it.kind == ObjectKind.RACK })!!
+                                AgentBus.log("Board phase transition: bottles " +
+                                    "${expectedAfter.bottles.size}->${after.board.bottles.size}, racks " +
+                                    "${reading.obstacles.count { it.kind == ObjectKind.RACK }}->" +
+                                    "${after.obstacles.count { it.kind == ObjectKind.RACK }} " +
+                                    "(extras=${phase.extras} revealedLocked=${phase.revealedLocked}" +
+                                    (if (phase.rename.isNotEmpty()) " rename=${phase.rename}" else "") +
+                                    ") — replanning")
+                                sendStateEvent(after)
+                                if (after.board.isGoal()) {
+                                    AgentBus.log("Level solved 🎉 ($movesMade moves)")
+                                    RelayClient.event("level_complete", "level solved in $movesMade moves")
+                                    return
+                                }
+                                outcome = "verified"
                             } else {
                             val unlockLike = after.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } <
                                 reading.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } ||
@@ -517,7 +547,7 @@ class Executor(private val context: Context) {
         // bottle count jumps vs the last settled read, wait and re-read
         // until two consecutive reads agree on bottle+covered counts
         // (max 3 reads) before planning on it.
-        repeat(3) { attempt ->
+        repeat(6) { attempt ->
             val frame = capture.grabFrame()
             if (frame != null) {
                 val reading = reader.read(frame)
@@ -532,7 +562,7 @@ class Executor(private val context: Context) {
                     val abrupt = lastBottleCount > 0 && count != lastBottleCount
                     val agreesWithPrev = prev != null && prev.bottles.size == count &&
                         prevCoveredCount == covered
-                    if (!abrupt || agreesWithPrev || attempt == 2) {
+                    if (!abrupt || agreesWithPrev || attempt == 5) {
                         if (abrupt && !agreesWithPrev)
                             AgentBus.log("Bottle count $lastBottleCount -> $count persisted " +
                                 "after settle reads; accepting")
@@ -542,12 +572,12 @@ class Executor(private val context: Context) {
                     AgentBus.log("Bottle count jumped $lastBottleCount -> $count " +
                         "(animation?) — settling and re-reading")
                     lastReading = reading
-                    sleep(800)
+                    sleep(900)
                 } else if (reading.screen == ScreenKind.HOME) {
                     return reading
                 } else {
                     lastReading = reading
-                    if (attempt < 2) sleep(700)
+                    if (attempt < 2) sleep(700) else return lastReading
                 }
             } else if (attempt < 2) sleep(700)
         }

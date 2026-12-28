@@ -330,6 +330,132 @@ fun main(args: Array<String>) {
     check("isMostlyBlack game frame", !isMostlyBlack(200, 400) { x, y ->
         if ((x + y) % 3 == 0) 0xFF03102E.toInt() else 0xFFFE70D8.toInt() })
 
+
+    // ---- v0.5: rack phase transition (bottles 8->12, racks 2->0) ----
+    // Completing pink/purple/blue rack targets removed both racks and
+    // revealed 4 extra bottles behind them; layout reflowed 6/row.
+    // v0.4 stopped "contents diverged" though the pour succeeded and
+    // every expected bottle was present in the 12-bottle read.
+    ColorRegistry.reset()
+    val r4 = readFixture("board-level174-phase2.png")
+    println("note: ${r4.note}")
+    r4.bottles.forEachIndexed { i, b ->
+        println("phase2 bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }}")
+    }
+    r4.obstacles.forEach { o -> println("phase2 obstacle ${o.kind} ${o.note}") }
+    check("phase2 bottles=12 covered=0 racks=0 ad=1",
+        r4.screen == ScreenKind.BOARD && r4.bottles.size == 12 &&
+            r4.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 0 &&
+            r4.obstacles.count { it.kind == ObjectKind.RACK } == 0 &&
+            r4.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+            r4.obstacles.none { it.tappable },
+        r4.note)
+    // ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6 green7
+    // light-blue8 slate16; bottom->top, exact relay Read state.
+    val expected4 = listOf(
+        listOf(2, 7),                              // orange green
+        listOf(6, 6, 6, 6),                        // pink completed
+        listOf(5, 5, 5, 5),                        // purple completed
+        listOf(UNKNOWN, 8, UNKNOWN, 8),            // ? light-blue ? light-blue
+        listOf(UNKNOWN, 3, UNKNOWN, 2),            // ? red ? orange (new)
+        listOf(UNKNOWN, 16, UNKNOWN, 16),          // ? slate ? slate (new)
+        listOf(3),                                 // red-tagged single red
+        listOf(4, 4, 4, 4),                        // blue completed
+        listOf(1),                                 // yellow single
+        listOf(0, 16, 2, 1),                       // brown slate orange yellow
+        listOf(1, 1, 7, 3),                        // yellow yellow green red (new)
+        listOf(16, 8, 0, 2)                        // slate light-blue brown orange, slate-tagged (new)
+    )
+    expected4.forEachIndexed { i, exp ->
+        val got = r4.bottles.getOrNull(i)?.bottle?.layers
+        check("phase2 bottle[$i] layers", got == exp,
+            "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+    }
+    check("phase2 tags red+slate, no false tags",
+        r4.bottles.getOrNull(6)?.bottle?.onlyColor == Palette.RED &&
+            r4.bottles.getOrNull(11)?.bottle?.onlyColor == 16 &&
+            r4.bottles.filterIndexed { i, _ -> i != 6 && i != 11 }
+                .all { it.bottle?.onlyColor == null },
+        "onlyColors=${r4.bottles.map { it.bottle?.onlyColor }}")
+    check("phase2 completed pink/purple/blue",
+        listOf(1, 2, 7).all { r4.bottles[it].bottle?.isFullSingleColor == true })
+
+    // Phase-transition acceptance unit tests.
+    run {
+        val expected = Board(listOf(
+            Bottle(listOf(2, 7)), Bottle(listOf(6, 6, 6, 6)),
+            Bottle(listOf(UNKNOWN, 8, UNKNOWN, 8)), Bottle(listOf(3), onlyColor = 3),
+            Bottle(listOf(4, 4, 4, 4)), Bottle(listOf(1))))
+        val read12 = Board(listOf(
+            Bottle(listOf(UNKNOWN, 3, UNKNOWN, 2)), Bottle(listOf(2, 7)),
+            Bottle(listOf(6, 6, 6, 6)), Bottle(listOf(UNKNOWN, 8, UNKNOWN, 8)),
+            Bottle(listOf(3), onlyColor = 3), Bottle(listOf(4, 4, 4, 4)),
+            Bottle(listOf(1)), Bottle(listOf(16, 8, 0, 2), onlyColor = 16)))
+        val pt = BoardMatching.phaseTransition(expected, read12, racksBefore = 2, racksAfter = 0)
+        check("phase subset+extras accepted", pt != null && pt.extras == 2, "pt=$pt")
+        // Missing an expected bottle = real divergence, still stops.
+        val missing = Board(read12.bottles.filterIndexed { i, _ -> i != 1 } +
+            Bottle(listOf(0, 0)))
+        check("phase missing expected rejected",
+            BoardMatching.phaseTransition(expected, missing, 2, 0) == null)
+        // Changed expected bottle = real divergence.
+        val changed = Board(read12.bottles.mapIndexed { i, b ->
+            if (i == 1) Bottle(listOf(2, 4)) else b })
+        check("phase changed expected rejected",
+            BoardMatching.phaseTransition(expected, changed, 2, 0) == null)
+        // Rename + transition together (light-blue -> teal).
+        val renamed = Board(read12.bottles.map { b ->
+            Bottle(b.layers.map { if (it == 8) 9 else it }, onlyColor = b.onlyColor) })
+        val ptRename = BoardMatching.phaseTransition(expected, renamed, 2, 0)
+        check("phase rename+transition accepted",
+            ptRename != null && ptRename.rename[8] == 9, "pt=$ptRename")
+        // Tag vanishing is a real change, not a phase transition.
+        val tagGone = Board(read12.bottles.mapIndexed { i, b ->
+            if (i == 4) Bottle(b.layers) else b })
+        check("phase tag-vanished rejected",
+            BoardMatching.phaseTransition(expected, tagGone, 2, 0) == null)
+        // No phase evidence (same counts/racks): not a transition.
+        check("phase no-evidence rejected",
+            BoardMatching.phaseTransition(expected, expected, 2, 2) == null)
+        // Covered -> revealed, same bottle count, racks gone.
+        val expLocked = Board(listOf(
+            Bottle(listOf(6, 6, 6, 6)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN), locked = true),
+            Bottle(listOf(1))))
+        val readRevealed = Board(listOf(
+            Bottle(listOf(0, 2, 1, 3)), Bottle(listOf(6, 6, 6, 6)),
+            Bottle(listOf(1))))
+        val ptRev = BoardMatching.phaseTransition(expLocked, readRevealed, 1, 0)
+        check("phase covered->revealed accepted",
+            ptRev != null && ptRev.revealedLocked == 1, "pt=$ptRev")
+    }
+
+    // Planner on exact 12-bottle Read state: legal progress move, fast.
+    run {
+        val board = Board(expected4.mapIndexed { i, layers ->
+            Bottle(layers, onlyColor = when (i) { 6 -> 3; 11 -> 16; else -> null })
+        })
+        val t0 = System.currentTimeMillis()
+        val pp = Solver.planProgress(board, emptySet())
+        val ms = System.currentTimeMillis() - t0
+        println("      phase2 planner: move=${pp?.move} color=${pp?.move?.color?.let { Palette.name(it) }} " +
+            "score=${pp?.score} before=${pp?.boardScoreBefore} ${ms}ms alternatives=" +
+            (pp?.alternatives?.take(3)?.joinToString(" | ") {
+                "${it.move.from}->${it.move.to} ${Palette.name(it.move.color)}x${it.move.amount} " +
+                "score=${"%.0f".format(it.score)}" } ?: "none"))
+        check("phase2 planner legal progress move <3.5s",
+            pp != null && ms < 3500 &&
+                Solver.legalMoves(board).any {
+                    it.from == pp.move.from && it.to == pp.move.to &&
+                        it.amount == pp.move.amount },
+            "move=${pp?.move} ${ms}ms")
+        // Parsed fixture board plans too (resume same board as-is).
+        val pp2 = Solver.planProgress(r4.board!!, r4.targetColors.toSet())
+        check("phase2 parsed board planner moves", pp2 != null, "move=${pp2?.move}")
+        ColorRegistry.reset()
+    }
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

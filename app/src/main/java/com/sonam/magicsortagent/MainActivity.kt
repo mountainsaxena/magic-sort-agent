@@ -24,6 +24,7 @@ import android.widget.TextView
 class MainActivity : Activity() {
 
     private lateinit var statusView: TextView
+    private lateinit var fallbackButton: Button
     private lateinit var logView: TextView
     private var executor: Executor? = null
 
@@ -34,7 +35,7 @@ class MainActivity : Activity() {
             setPadding(48, 64, 48, 48)
         }
         root.addView(TextView(this).apply {
-            text = "Magic Sort Agent v0.4"
+            text = "Magic Sort Agent v0.5"
             textSize = 26f
         })
         statusView = TextView(this).apply { textSize = 16f }
@@ -48,10 +49,27 @@ class MainActivity : Activity() {
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")))
         })
-        root.addView(button("Fallback only: screen-capture consent (if screenshots fail)") {
+        // v0.5: v0.4 run used MediaProjection consent with NO preceding
+        // takeScreenshot failure in the relay log — the button was tapped
+        // unnecessarily (status wording invited it). Gate it: while the
+        // accessibility screenshot path is healthy the button is disabled
+        // and labeled not-needed; it enables only on real failure.
+        fallbackButton = button("Fallback capture consent — not needed (screenshot OK)") {
+            val shot = AgentBus.accessibility?.screenshotSource
+            if (shot != null && !shot.failed) {
+                AgentBus.log("Fallback consent not needed: accessibility " +
+                    "screenshot is the capture path (no prompt). Not launching consent.")
+                refreshStatus()
+                return@button
+            }
+            AgentBus.captureFailureReason = AgentBus.captureFailureReason
+                ?: "fallback button tapped (accessibility screenshot unavailable)"
+            AgentBus.log("Launching MediaProjection fallback consent: " +
+                AgentBus.captureFailureReason)
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             @Suppress("DEPRECATION") startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
-        })
+        }
+        root.addView(fallbackButton)
         root.addView(button("Arm one Level tap from home screen") {
             AgentBus.armedStartFromHome = true
             AgentBus.log("Armed: agent may tap Level button once from home")
@@ -96,11 +114,21 @@ class MainActivity : Activity() {
     private fun refreshStatus() {
         val a11y = if (AgentBus.accessibility != null) "✓" else "✗"
         val overlay = if (Settings.canDrawOverlays(this)) "✓" else "✗"
+        val shot = AgentBus.accessibility?.screenshotSource
         val capture = when {
-            AgentBus.accessibility?.screenshotSource?.failed == false ->
+            shot != null && !shot.failed ->
                 "✓ accessibility screenshot (no prompt)"
             AgentBus.capture != null -> "✓ MediaProjection fallback"
-            else -> "✗ (fallback consent needed)"
+            AgentBus.accessibility == null ->
+                "… waiting for Accessibility (screenshot rides that grant)"
+            else -> "✗ screenshot failed — fallback consent needed"
+        }
+        if (::fallbackButton.isInitialized) {
+            val healthy = shot != null && !shot.failed
+            fallbackButton.isEnabled = !healthy
+            fallbackButton.text = if (healthy)
+                "Fallback capture consent — not needed (screenshot OK)"
+            else "Fallback only: screen-capture consent (screenshots failed)"
         }
         val running = if (AgentBus.running) "RUNNING" else "idle"
         statusView.text = "Accessibility $a11y   Overlay $overlay   Capture: $capture   Agent: $running\n" +
