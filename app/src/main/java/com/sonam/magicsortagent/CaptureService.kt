@@ -30,6 +30,11 @@ class CaptureService : Service() {
     private var reader: ImageReader? = null
 
     @Volatile private var latestFrame: Bitmap? = null
+    /** Monotonic frame counter + timestamp: executor waits for a NEW frame
+     *  after tapping so it never verifies against a stale pre-pour frame
+     *  (v1 divergence suspect). */
+    @Volatile var frameSeq: Long = 0; private set
+    @Volatile var frameTimeMs: Long = 0; private set
     @Volatile var frameWidth = 0; private set
     @Volatile var frameHeight = 0; private set
 
@@ -69,6 +74,7 @@ class CaptureService : Service() {
                 bmp.copyPixelsFromBuffer(plane.buffer)
                 latestFrame = if (rowPadding == 0) bmp
                     else Bitmap.createBitmap(bmp, 0, 0, frameWidth, frameHeight)
+                frameSeq++; frameTimeMs = System.currentTimeMillis()
             } catch (e: Exception) {
                 AgentBus.log("Frame grab error: ${e.message}")
             } finally { image.close() }
@@ -84,6 +90,18 @@ class CaptureService : Service() {
 
     /** Latest frame copy, or null if none yet. Caller may keep/mutate it. */
     fun grabFrame(): Bitmap? = latestFrame?.copy(Bitmap.Config.ARGB_8888, false)
+
+    /** Wait until a frame newer than [afterSeq] arrives (or timeout).
+     *  Returns true if a fresh frame arrived. Static screens may not
+     *  produce frames; caller proceeds with latest and logs staleness. */
+    fun waitForNewFrame(afterSeq: Long, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (frameSeq > afterSeq) return true
+            Thread.sleep(60)
+        }
+        return frameSeq > afterSeq
+    }
 
     override fun onDestroy() {
         if (AgentBus.capture == this) AgentBus.capture = null

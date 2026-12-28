@@ -1,7 +1,11 @@
 package magicsort.solver
 
+import com.sonam.magicsortagent.BoardMatching
 import com.sonam.magicsortagent.BoardReader
+import com.sonam.magicsortagent.DetectedObject
 import com.sonam.magicsortagent.ObjectKind
+import magicsort.solver.Board
+import magicsort.solver.Bottle
 import com.sonam.magicsortagent.Palette
 import com.sonam.magicsortagent.ScreenKind
 import java.io.File
@@ -31,7 +35,7 @@ fun main(args: Array<String>) {
     r.bottles.forEachIndexed { i, b ->
         println("bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
             "layers(bottom->top)=${b.bottle?.layers?.map { if (it == UNKNOWN) "?" else Palette.names.getOrElse(it) { it.toString() } }} " +
-            "onlyColor=${b.bottle?.onlyColor} locked=${b.bottle?.locked} ${b.note}")
+            "onlyColor=${b.bottle?.onlyColor} locked=${b.bottle?.locked} ${b.note} samples=${b.samples.map { it.describe() }}")
     }
     r.obstacles.forEach { o ->
         println("obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
@@ -64,6 +68,95 @@ fun main(args: Array<String>) {
     }
     check("tagged bottle only-purple", r.bottles.getOrNull(4)?.bottle?.onlyColor == Palette.PURPLE,
         "onlyColor=${r.bottles.getOrNull(4)?.bottle?.onlyColor}")
+
+    // ---- v0.2: live-rendering robustness variants ----
+    val boardImg = ImageIO.read(File(dir, "board-level174.png"))
+    fun transformed(name: String, f: (Int, Int, Int) -> Triple<Int, Int, Int>): com.sonam.magicsortagent.BoardReading {
+        return BoardReader().read(boardImg.width, boardImg.height) { x, y ->
+            val c = boardImg.getRGB(x, y)
+            val (r, g, b) = f((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
+            (0xFF shl 24) or (r.coerceIn(0, 255) shl 16) or (g.coerceIn(0, 255) shl 8) or b.coerceIn(0, 255)
+        }.also { println("variant $name: ${it.note} layers=${it.bottles.map { b -> b.bottle?.layers }}") }
+    }
+    fun layersMatch(reading: com.sonam.magicsortagent.BoardReading): Boolean {
+        if (reading.screen != ScreenKind.BOARD || reading.bottles.size != 8) return false
+        return expected.indices.all { i ->
+            val exp = expected[i]
+            exp == null || reading.bottles[i].bottle?.layers == exp
+        }
+    }
+    check("brightness x1.3 parse", layersMatch(transformed("bright") { r, g, b ->
+        Triple((r * 1.3).toInt(), (g * 1.3).toInt(), (b * 1.3).toInt()) }))
+    check("brightness x0.6 parse", layersMatch(transformed("dark") { r, g, b ->
+        Triple((r * 0.6).toInt(), (g * 0.6).toInt(), (b * 0.6).toInt()) }))
+    check("gamma 0.7 parse", layersMatch(transformed("gamma0.7") { r, g, b ->
+        fun gam(v: Int) = (255 * Math.pow(v / 255.0, 0.7)).toInt()
+        Triple(gam(r), gam(g), gam(b)) }))
+    check("gamma 1.4 parse", layersMatch(transformed("gamma1.4") { r, g, b ->
+        fun gam(v: Int) = (255 * Math.pow(v / 255.0, 1.4)).toInt()
+        Triple(gam(r), gam(g), gam(b)) }))
+    check("desaturate 0.7 parse", layersMatch(transformed("desat") { r, g, b ->
+        val m = (r + g + b) / 3
+        Triple(m + ((r - m) * 0.7).toInt(), m + ((g - m) * 0.7).toInt(), m + ((b - m) * 0.7).toInt()) }))
+
+    // Scale 0.92 + translate, and scale 1.06 (nearest-neighbor resample).
+    fun scaled(name: String, scale: Double, dx: Int, dy: Int): com.sonam.magicsortagent.BoardReading {
+        return BoardReader().read(boardImg.width, boardImg.height) { x, y ->
+            val sx = ((x - dx) / scale).toInt(); val sy = ((y - dy) / scale).toInt()
+            if (sx in 0 until boardImg.width && sy in 0 until boardImg.height)
+                boardImg.getRGB(sx, sy) else (0xFF shl 24) or (3 shl 16) or (8 shl 8) or 46
+        }.also { println("variant $name: ${it.note}") }
+    }
+    check("scale 0.92 + translate parse", layersMatch(scaled("s0.92", 0.92, 30, 60)))
+    check("scale 1.06 parse", layersMatch(scaled("s1.06", 1.06, -25, -50)))
+
+    // Ordering jitter: centerY crossing v1 bucket boundaries must not
+    // interleave rows.
+    fun obj(cx: Int, cy: Int) = DetectedObject(
+        ObjectKind.LIQUID_BOTTLE, cx - 50, cy - 170, cx + 50, cy + 170,
+        bottle = Bottle(listOf(0)))
+    val jittered = listOf(
+        obj(400, 760), obj(130, 830), obj(270, 790), obj(540, 850), // row 1, jittered
+        obj(270, 1240), obj(70, 1180), obj(410, 1270), obj(540, 1210) // row 2
+    )
+    val ordered = BoardMatching.orderRowMajor(jittered, 340)
+    check("ordering jitter row-major",
+        ordered.map { it.centerX.toInt() } == listOf(130, 270, 400, 540, 70, 270, 410, 540),
+        "got ${ordered.map { it.centerX.toInt() to it.centerY.toInt() }}")
+
+    // Unknown-refinement divergence tolerance.
+    val expBoard = Board(listOf(
+        Bottle(listOf(5, UNKNOWN, UNKNOWN)), Bottle(listOf(0)),
+        Bottle(emptyList()), Bottle(listOf(UNKNOWN, UNKNOWN), locked = true)))
+    val readRefined = Board(listOf(
+        Bottle(listOf(0)), Bottle(listOf(5, 3, 1)),
+        Bottle(listOf(UNKNOWN, UNKNOWN), locked = true), Bottle(emptyList())))
+    check("refined match (unknown->known, reordered)",
+        BoardMatching.boardsMatchRefined(expBoard, readRefined))
+    val readRealChange = Board(listOf(
+        Bottle(listOf(5, 3, 1)), Bottle(listOf(0, 2)),
+        Bottle(emptyList()), Bottle(listOf(UNKNOWN, UNKNOWN), locked = true)))
+    check("real change rejected (layer count)",
+        !BoardMatching.boardsMatchRefined(expBoard, readRealChange))
+    val readWrongColor = Board(listOf(
+        Bottle(listOf(4, 3, 1)), Bottle(listOf(0)),
+        Bottle(emptyList()), Bottle(listOf(UNKNOWN, UNKNOWN), locked = true)))
+    check("real change rejected (known color differs)",
+        !BoardMatching.boardsMatchRefined(expBoard, readWrongColor))
+
+    // Identity assignment across index shuffle.
+    val prev = listOf(
+        DetectedObject(ObjectKind.LIQUID_BOTTLE, 0, 0, 100, 340, bottle = Bottle(listOf(0, 1))),
+        DetectedObject(ObjectKind.EMPTY_BOTTLE, 200, 0, 300, 340, bottle = Bottle(emptyList())),
+        DetectedObject(ObjectKind.LIQUID_BOTTLE, 0, 450, 100, 790, bottle = Bottle(listOf(5, UNKNOWN, 0)))
+    )
+    val fresh = listOf(
+        DetectedObject(ObjectKind.LIQUID_BOTTLE, 4, 455, 104, 795, bottle = Bottle(listOf(5, 3, 0))),
+        DetectedObject(ObjectKind.LIQUID_BOTTLE, 2, 3, 102, 343, bottle = Bottle(listOf(0, 1))),
+        DetectedObject(ObjectKind.EMPTY_BOTTLE, 205, 2, 305, 342, bottle = Bottle(emptyList()))
+    )
+    val assign = BoardMatching.matchAssignment(prev, fresh)
+    check("identity assignment stable", assign == mapOf(0 to 1, 1 to 2, 2 to 0), "got $assign")
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)

@@ -27,9 +27,27 @@ echo "== 2. aapt2 link"
   --java "$OUT/gen" \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
-  --version-code 1 \
-  --version-name "0.1" \
+  --version-code 2 \
+  --version-name "0.2" \
   "$OUT/compiled_res.zip"
+
+echo "== 2b. generate RelayConfig from hidden secret (gitignored)"
+python3 - <<'PYEOF'
+import json, os
+secret_path = os.path.expanduser("~/workspace/magic-sort-agent/relay/.relay-secret.json")
+url, token = "", ""
+if os.path.exists(secret_path):
+    d = json.load(open(secret_path)); url, token = d.get("url",""), d.get("token","")
+out = os.path.expanduser("~/workspace/magic-sort-agent/app/src/main/java/com/sonam/magicsortagent/RelayConfig.kt")
+open(out, "w").write(
+    "package com.sonam.magicsortagent\n\n"
+    "/** GENERATED at build time from relay/.relay-secret.json — do not commit. */\n"
+    "object RelayConfig {\n"
+    f'    const val URL = "{url}"\n'
+    f'    const val TOKEN = "{token}"\n'
+    "}\n")
+print("   relay configured:", bool(url and token))
+PYEOF
 
 echo "== 3. kotlinc (solver + app)"
 "$KOTLINC" "$APP/solver/Solver.kt" \
@@ -63,7 +81,7 @@ fi
   --out "$APP/magic-sort-agent.apk" "$OUT/app-aligned.apk"
 
 echo "== 8. verify"
-"$BT/apksigner" verify --print-certs "$APP/magic-sort-agent.apk" | head -4
-"$BT/aapt2" dump badging "$APP/magic-sort-agent.apk" | head -5
+"$BT/apksigner" verify --print-certs "$APP/magic-sort-agent.apk" > /tmp/apksigner-verify.txt && head -2 /tmp/apksigner-verify.txt
+"$BT/aapt2" dump badging "$APP/magic-sort-agent.apk" > /tmp/aapt-badging.txt && head -3 /tmp/aapt-badging.txt
 ls -la "$APP/magic-sort-agent.apk"
 echo BUILD_OK

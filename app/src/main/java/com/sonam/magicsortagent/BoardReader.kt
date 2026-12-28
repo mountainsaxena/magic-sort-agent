@@ -4,6 +4,8 @@ import magicsort.solver.Board
 import magicsort.solver.Bottle
 import magicsort.solver.UNKNOWN
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -15,6 +17,15 @@ import kotlin.math.sqrt
  * (liquid bottle / empty / covered sack / rack / ad bottle), and only then
  * are layers sampled. Fixture screenshots calibrate colors/shapes only.
  *
+ * v0.2 (live-run fix): v1 matched layer colors by Euclidean RGB distance to
+ * a fixed palette (threshold 110). Live rendering (brightness/HDR/gradient/
+ * highlight stripe) pushed real colors past that threshold -> many "?"
+ * layers. v0.2 samples several columns avoiding the glossy highlight,
+ * clusters the frame's layer colors adaptively, and matches cluster
+ * centroids to the palette by chromaticity+hue (brightness-invariant).
+ * Bottle row ordering uses centerY clustering instead of fixed buckets
+ * (bucket boundaries flipped bottle indices between frames).
+ *
  * This file is pure pixel logic (no Android types) so the exact same code
  * runs in JVM fixture tests. Bitmap adaptation lives in BitmapBoardReader.
  */
@@ -22,11 +33,24 @@ import kotlin.math.sqrt
 enum class ScreenKind { HOME, BOARD, UNKNOWN_SCREEN }
 enum class ObjectKind { LIQUID_BOTTLE, EMPTY_BOTTLE, COVERED_BOTTLE, RACK, AD_BOTTLE, OTHER }
 
+/** One sampled layer: raw median RGB + resolved color id (bottom->top order
+ *  in DetectedObject.samples). gray=true means a hidden "?" layer. */
+data class LayerSample(
+    val r: Int, val g: Int, val b: Int,
+    val gray: Boolean,
+    var colorId: Int = UNKNOWN,
+    var matchScore: Double = -1.0
+) {
+    fun describe(): String =
+        "rgb($r,$g,$b)" + if (gray) " gray?" else " -> ${Palette.name(colorId)} score=${"%.0f".format(matchScore)}"
+}
+
 data class DetectedObject(
     val kind: ObjectKind,
     val left: Int, val top: Int, val right: Int, val bottom: Int,
     val bottle: Bottle? = null,          // non-null for bottle kinds
-    val note: String = ""
+    val note: String = "",
+    val samples: List<LayerSample> = emptyList()
 ) {
     val centerX get() = (left + right) / 2f
     val centerY get() = (top + bottom) / 2f
@@ -44,7 +68,12 @@ data class BoardReading(
 )
 
 /** Named palette calibrated from the Level 174 fixture. Ids are stable so
- *  bottle identity can be verified by contents across frames/reloads. */
+ *  bottle identity can be verified by contents across frames/reloads.
+ *  Matching is chromaticity+hue based (brightness/gamma tolerant), NOT raw
+ *  Euclidean RGB distance — that was the v1 live failure. Colors far from
+ *  every palette entry get a deterministic synthetic id from their hue
+ *  bucket (100+hue/6) so the same new color reads identically frame to
+ *  frame and the solver can still reason about it. */
 object Palette {
     val names = listOf("brown", "yellow", "orange", "red", "blue", "purple")
     private val rgb = listOf(
@@ -56,15 +85,71 @@ object Palette {
         intArrayOf(94, 30, 142)    // purple
     )
     const val PURPLE = 5
-    /** Nearest palette id, or -2 if nothing is close (caller clusters it). */
-    fun match(r: Int, g: Int, b: Int, maxDist: Double = 110.0): Int {
-        var best = -2; var bestD = Double.MAX_VALUE
-        for (i in rgb.indices) {
-            val d = dist(r, g, b, rgb[i][0], rgb[i][1], rgb[i][2])
-            if (d < bestD) { bestD = d; best = i }
-        }
-        return if (bestD <= maxDist) best else -2
+    const val YELLOW = 1
+
+    fun name(id: Int): String = when {
+        id == UNKNOWN -> "?"
+        id in names.indices -> names[id]
+        id >= 100 -> "hue${(id - 100) * 6}"
+        else -> "color$id"
     }
+
+    fun describeBoard(board: Board): String = board.bottles.mapIndexed { i, b ->
+        val tag = b.onlyColor?.let { " tag=${name(it)}" } ?: ""
+        val lock = if (b.locked) " locked" else ""
+        "[$i] ${b.layers.joinToString(" ") { name(it) }.ifEmpty { "(empty)" }}$tag$lock"
+    }.joinToString("\n")
+
+    /** Hue in degrees 0..360, saturation/value 0..1. */
+    fun hsv(r: Int, g: Int, b: Int): Triple<Double, Double, Double> {
+        val mx = maxOf(r, g, b).toDouble(); val mn = minOf(r, g, b).toDouble()
+        val d = mx - mn
+        val hue = when {
+            d == 0.0 -> 0.0
+            mx == r.toDouble() -> (60 * ((g - b) / d) + 360) % 360
+            mx == g.toDouble() -> 60 * ((b - r) / d) + 120
+            else -> 60 * ((r - g) / d) + 240
+        }
+        return Triple(hue, if (mx == 0.0) 0.0 else d / mx, mx / 255.0)
+    }
+
+    fun hueDiff(a: Double, b: Double): Double {
+        val d = abs(a - b) % 360
+        return min(d, 360 - d)
+    }
+
+    /** Brightness-tolerant color distance: chromaticity (normalized RGB)
+     *  dominates, hue refines, log-value ratio weakly separates brown/red. */
+    fun colorScore(r: Int, g: Int, b: Int, pr: Int, pg: Int, pb: Int): Double {
+        val s = max(1, r + g + b).toDouble(); val ps = max(1, pr + pg + pb).toDouble()
+        val dr = r / s - pr / ps; val dg = g / s - pg / ps; val db = b / s - pb / ps
+        val chroma = sqrt(dr * dr + dg * dg + db * db)
+        val hue = hueDiff(hsv(r, g, b).first, hsv(pr, pg, pb).first)
+        val valueRatio = abs(ln(max(1, maxOf(r, g, b)).toDouble() / max(1, maxOf(pr, pg, pb))))
+        return chroma * 300 + hue * 0.4 + valueRatio * 35
+    }
+
+    data class Match(val id: Int, val score: Double, val secondScore: Double)
+
+    /** Best palette match; id is synthetic hue-bucket if nothing is close
+     *  or the best match is ambiguous. [maxScore] is live-calibratable. */
+    fun match(r: Int, g: Int, b: Int, maxScore: Double = 85.0): Match {
+        var best = -1; var bestS = Double.MAX_VALUE; var secondS = Double.MAX_VALUE
+        for (i in rgb.indices) {
+            val s = colorScore(r, g, b, rgb[i][0], rgb[i][1], rgb[i][2])
+            if (s < bestS) { secondS = bestS; bestS = s; best = i }
+            else if (s < secondS) secondS = s
+        }
+        // No ambiguity rejection: cluster centroids are stable, and a
+        // synthetic id for a known color is worse than best-match.
+        return if (bestS <= maxScore) Match(best, bestS, secondS)
+        else Match(100 + (hsv(r, g, b).first / 6).toInt().coerceIn(0, 59), bestS, secondS)
+    }
+
+    /** Sample-to-sample distance for adaptive clustering (same metric). */
+    fun sampleScore(a: LayerSample, b: LayerSample): Double =
+        colorScore(a.r, a.g, a.b, b.r, b.g, b.b)
+
     fun dist(r1: Int, g1: Int, b1: Int, r2: Int, g2: Int, b2: Int): Double {
         val dr = r1 - r2; val dg = g1 - g2; val db = b1 - b2
         return sqrt((dr * dr + dg * dg + db * db).toDouble())
@@ -76,8 +161,161 @@ data class Calibration(
     val areaBottomFrac: Float = 0.75f,    // above boosters/nav
     val capacity: Int = 4,
     val minBottles: Int = 3,
-    val maxBottles: Int = 16
+    val maxBottles: Int = 16,
+    /** Palette match acceptance (colorScore units); relay-calibratable. */
+    val paletteMaxScore: Double = 85.0,
+    /** Shift layer-sample columns left/right (fraction of bottle width). */
+    val sampleShiftFrac: Float = 0.0f,
+    /** Cluster merge distance for adaptive per-frame color clustering. */
+    val clusterMergeScore: Double = 55.0
 )
+
+/** Live calibration mutated by relay set-calibration commands; executor
+ *  snapshots it into a Calibration for every read, no reinstall needed. */
+object LiveCalibration {
+    @Volatile var paletteMaxScore: Double = 85.0
+    @Volatile var sampleShiftFrac: Float = 0.0f
+    @Volatile var clusterMergeScore: Double = 55.0
+    @Volatile var interTapMs: Long = 750
+    @Volatile var tapDurationMs: Long = 95
+    @Volatile var frameEverySec: Long = 15
+
+    fun snapshot(): Calibration = Calibration(
+        paletteMaxScore = paletteMaxScore,
+        sampleShiftFrac = sampleShiftFrac,
+        clusterMergeScore = clusterMergeScore
+    )
+
+    /** Whitelisted, range-checked. Returns applied keys or error string. */
+    fun apply(params: Map<String, Double>): String {
+        val applied = ArrayList<String>()
+        for ((k, v) in params) {
+            when (k) {
+                "paletteMaxScore" -> { if (v !in 30.0..160.0) return "paletteMaxScore out of range 30..160"
+                    paletteMaxScore = v }
+                "sampleShiftFrac" -> { if (v !in -0.2..0.2) return "sampleShiftFrac out of range -0.2..0.2"
+                    sampleShiftFrac = v.toFloat() }
+                "clusterMergeScore" -> { if (v !in 15.0..90.0) return "clusterMergeScore out of range 15..90"
+                    clusterMergeScore = v }
+                "interTapMs" -> { if (v !in 200.0..3000.0) return "interTapMs out of range 200..3000"
+                    interTapMs = v.toLong() }
+                "tapDurationMs" -> { if (v !in 40.0..400.0) return "tapDurationMs out of range 40..400"
+                    tapDurationMs = v.toLong() }
+                "frameEverySec" -> { if (v !in 3.0..300.0) return "frameEverySec out of range 3..300"
+                    frameEverySec = v.toLong() }
+                else -> return "unknown calibration key: $k"
+            }
+            applied.add("$k=$v")
+        }
+        return "applied " + applied.joinToString(", ")
+    }
+}
+
+/** Pure cross-frame identity / divergence logic (unit-tested offline). */
+object BoardMatching {
+
+    /** Compatible if same shape/constraints and every layer either equal or
+     *  UNKNOWN on one side (hidden layer revealed / misread refined).
+     *  Layer-count change (empty<->1 layer) is a REAL change, never refined. */
+    fun bottleCompatible(a: Bottle, b: Bottle): Boolean {
+        if (a.locked && b.locked) return true
+        if (a.locked != b.locked) return false
+        if (a.capacity != b.capacity) return false
+        if (a.onlyColor != null && b.onlyColor != null && a.onlyColor != b.onlyColor) return false
+        if (a.layers.size != b.layers.size) return false
+        return a.layers.zip(b.layers).all { (x, y) -> x == y || x == UNKNOWN || y == UNKNOWN }
+    }
+
+    fun exactBottle(a: Bottle, b: Bottle): Boolean =
+        a.layers == b.layers && a.onlyColor == b.onlyColor &&
+            a.locked == b.locked && a.capacity == b.capacity
+
+    /** Multiset match tolerant to UNKNOWN refinement (order may shift). */
+    fun boardsMatchRefined(a: Board, b: Board): Boolean {
+        if (a.bottles.size != b.bottles.size) return false
+        val used = BooleanArray(b.bottles.size)
+        fun assign(i: Int): Boolean {
+            if (i == a.bottles.size) return true
+            // Prefer exact matches first to avoid greedy dead ends.
+            val order = b.bottles.indices.sortedByDescending {
+                if (exactBottle(a.bottles[i], b.bottles[it])) 1 else 0
+            }
+            for (j in order) {
+                if (!used[j] && bottleCompatible(a.bottles[i], b.bottles[j])) {
+                    used[j] = true
+                    if (assign(i + 1)) return true
+                    used[j] = false
+                }
+            }
+            return false
+        }
+        return assign(0)
+    }
+
+    /** Greedy nearest-neighbor assignment prev->fresh by position, with a
+     *  large penalty for content-incompatible pairs. Stable identity even
+     *  when row-major indices shuffle between frames. */
+    fun matchAssignment(
+        prev: List<DetectedObject>,
+        fresh: List<DetectedObject>
+    ): Map<Int, Int> {
+        data class PairCost(val i: Int, val j: Int, val cost: Double)
+        val pairs = ArrayList<PairCost>()
+        for (i in prev.indices) for (j in fresh.indices) {
+            val dx = (prev[i].centerX - fresh[j].centerX).toDouble()
+            val dy = (prev[i].centerY - fresh[j].centerY).toDouble()
+            var cost = sqrt(dx * dx + dy * dy)
+            val pb = prev[i].bottle; val fb = fresh[j].bottle
+            if (pb == null || fb == null || !bottleCompatible(pb, fb)) cost += 100000.0
+            if (prev[i].kind != fresh[j].kind) cost += 5000.0
+            pairs.add(PairCost(i, j, cost))
+        }
+        val out = HashMap<Int, Int>()
+        val usedJ = HashSet<Int>()
+        for (p in pairs.sortedBy { it.cost }) {
+            if (p.i in out || p.j in usedJ) continue
+            out[p.i] = p.j; usedJ.add(p.j)
+        }
+        return out
+    }
+
+    /** Find [expected] in a fresh reading: content-compatible candidates,
+     *  nearest to [near] first. Null if none (caller replans, never guesses). */
+    fun findByContents(
+        reading: BoardReading,
+        expected: Bottle,
+        near: DetectedObject
+    ): DetectedObject? {
+        val candidates = reading.bottles.filter { obj ->
+            val b = obj.bottle ?: return@filter false
+            bottleCompatible(b, expected) && obj.tappable
+        }
+        return candidates.minByOrNull {
+            val dx = it.centerX - near.centerX; val dy = it.centerY - near.centerY
+            dx * dx + dy * dy
+        }
+    }
+
+    /** Row-major ordering by centerY clustering (anchor tolerance), then x.
+     *  Replaces v1 fixed buckets whose boundaries flipped indices. */
+    fun orderRowMajor(objects: List<DetectedObject>, medianH: Int): List<DetectedObject> {
+        if (objects.isEmpty()) return objects
+        val tol = max(20f, medianH * 0.45f)
+        val rows = ArrayList<MutableList<DetectedObject>>()
+        val anchors = ArrayList<Float>()
+        for (o in objects.sortedBy { it.centerY }) {
+            val idx = anchors.indices.minByOrNull { abs(anchors[it] - o.centerY) }
+            if (idx != null && abs(anchors[idx] - o.centerY) <= tol) {
+                rows[idx].add(o)
+                anchors[idx] = rows[idx].map { it.centerY }.average().toFloat()
+            } else {
+                rows.add(mutableListOf(o)); anchors.add(o.centerY)
+            }
+        }
+        return rows.indices.sortedBy { anchors[it] }
+            .flatMap { r -> rows[r].sortedBy { it.centerX } }
+    }
+}
 
 class BoardReader(private val cal: Calibration = Calibration()) {
 
@@ -134,7 +372,27 @@ class BoardReader(private val cal: Calibration = Calibration()) {
 
     private data class Comp(val left: Int, val top: Int, val right: Int, val bottom: Int, val area: Int)
 
+    /** Adaptive background reference: median of board-area edge columns.
+     *  Live rendering may shift the navy; v1 hardcoded (8,12,55). */
+    private fun backgroundColor(w: Int, h: Int, px: (Int, Int) -> Int): IntArray {
+        val rs = ArrayList<Int>(); val gs = ArrayList<Int>(); val bs = ArrayList<Int>()
+        var y = (h * cal.areaTopFrac).toInt()
+        while (y < h * cal.areaBottomFrac) {
+            for (x in listOf(2, 6, w - 7, w - 3)) {
+                val c = px(x.coerceIn(0, w - 1), y)
+                rs.add((c shr 16) and 0xFF); gs.add((c shr 8) and 0xFF); bs.add(c and 0xFF)
+            }
+            y += 16
+        }
+        if (rs.isEmpty()) return intArrayOf(8, 12, 55)
+        rs.sort(); gs.sort(); bs.sort()
+        val bg = intArrayOf(rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2])
+        // Sanity: background must be dark; else fall back to fixture navy.
+        return if (maxOf(bg[0], bg[1], bg[2]) < 175 && bg[2] >= bg[0] && bg[2] >= bg[1]) bg else intArrayOf(8, 12, 55)
+    }
+
     private fun detectObjects(w: Int, h: Int, px: (Int, Int) -> Int): List<DetectedObject> {
+        val bg = backgroundColor(w, h, px)
         val step = 3
         val gw = w / step; val gh = h / step
         val mask = BooleanArray(gw * gh)
@@ -144,7 +402,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             val y = gy * step
             if (y < areaTop || y > areaBottom) continue
             for (gx in 0 until gw) {
-                mask[gy * gw + gx] = isForeground(px(gx * step, y))
+                mask[gy * gw + gx] = isForeground(px(gx * step, y), bg)
             }
         }
         val seen = BooleanArray(gw * gh)
@@ -183,17 +441,62 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val narrowW = tall.map { it.right - it.left }.sorted()
             .let { if (it.isEmpty()) (w * 0.12).toInt() else it[it.size / 4] }
 
-        val objects = comps.map { classify(it, w, h, px, medianH, narrowW) }
+        val objects = comps.map { classify(it, w, h, px, medianH, narrowW, bg) }
             .filter { it.kind != ObjectKind.OTHER || it.height > medianH * 0.5 }
 
-        // Row-major order: group by row (centerY within half bottle height), then x.
-        return objects.sortedWith(compareBy<DetectedObject> {
-            (it.centerY / max(1, medianH / 2)).toInt()
-        }.thenBy { it.centerX })
+        resolveColors(objects)
+        return BoardMatching.orderRowMajor(objects, medianH)
+    }
+
+    /** Adaptive per-frame clustering: group all non-gray layer samples by
+     *  color similarity, match each cluster centroid to the palette once.
+     *  A color rendered brighter in one bottle still lands in one cluster,
+     *  and the centroid match is far more stable than per-layer matching. */
+    private fun resolveColors(objects: List<DetectedObject>) {
+        val samples = objects.flatMap { it.samples }.filter { !it.gray }
+        if (samples.isEmpty()) return
+        val clusters = ArrayList<MutableList<LayerSample>>()
+        for (s in samples) {
+            var best: MutableList<LayerSample>? = null; var bestScore = Double.MAX_VALUE
+            for (cl in clusters) {
+                val cr = cl.map { it.r }.average().toInt()
+                val cg = cl.map { it.g }.average().toInt()
+                val cb = cl.map { it.b }.average().toInt()
+                val score = Palette.colorScore(s.r, s.g, s.b, cr, cg, cb)
+                if (score < bestScore) { bestScore = score; best = cl }
+            }
+            if (best != null && bestScore <= cal.clusterMergeScore) best.add(s)
+            else clusters.add(mutableListOf(s))
+        }
+        for (cl in clusters) {
+            val rs = cl.map { it.r }.sorted(); val gs = cl.map { it.g }.sorted(); val bs = cl.map { it.b }.sorted()
+            val m = Palette.match(rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2], cal.paletteMaxScore)
+            for (s in cl) {
+                s.colorId = m.id
+                s.matchScore = Palette.colorScore(s.r, s.g, s.b,
+                    rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2])
+            }
+        }
+        // Rebuild bottle layers from resolved samples (objects are data
+        // classes; executor/tests read bottle.layers, so mutate via copy
+        // replacement is impossible here — instead samples were attached
+        // before bottle construction in classify via placeholder, see below).
+        for (o in objects) {
+            val b = o.bottle ?: continue
+            if (o.samples.isEmpty()) continue
+            val layers = o.samples.map { if (it.gray) UNKNOWN else it.colorId }
+            // Bottle is immutable; DetectedObject holds it by val. We stored
+            // a MutableBottleLayers-backed copy trick: layers list instance
+            // is shared and filled in classify. Update it in place.
+            @Suppress("UNCHECKED_CAST")
+            (b.layers as? MutableList<Int>)?.let { ml ->
+                ml.clear(); ml.addAll(layers)
+            }
+        }
     }
 
     private fun classify(c: Comp, w: Int, h: Int, px: (Int, Int) -> Int,
-                         medianH: Int, narrowW: Int): DetectedObject {
+                         medianH: Int, narrowW: Int, bg: IntArray): DetectedObject {
         val cw = c.right - c.left; val ch = c.bottom - c.top
         // Rack: much wider than a bottle.
         if (cw > narrowW * 1.7 && cw > w * 0.17) {
@@ -210,17 +513,18 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         }
         // Interior statistics.
         var purple = 0; var gold = 0; var liquid = 0; var total = 0; var creamTag = 0; var tagPurple = 0
-        var y = c.top + ch / 10
+        var y = c.top + ch / 8
         while (y < c.bottom - ch / 20) {
-            var x = c.left + cw / 5
-            while (x < c.right - cw / 5) {
+            var x = c.left + cw * 28 / 100
+            while (x < c.right - cw * 28 / 100) {
                 val col = px(x, y)
                 val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
                 total++
-                val id = Palette.match(r, g, b, 90.0)
-                if (id == Palette.PURPLE) purple++
-                if (id == 1) gold++ // yellow/gold tag
-                if (saturation(r, g, b) > 0.35f && maxOf(r, g, b) > 70) liquid++
+                val (hue, sat, _) = Palette.hsv(r, g, b)
+                if (hue in 245.0..305.0 && sat > 0.30 && b > r && b > g) purple++
+                if (hue in 32.0..58.0 && sat > 0.50 && r > 115) gold++ // yellow/gold tag
+                if (Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55 &&
+                    Palette.match(r, g, b, cal.paletteMaxScore).score <= cal.paletteMaxScore) liquid++
                 x += 4
             }
             y += 4
@@ -233,7 +537,8 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 val col = px(tx, ty)
                 val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
                 if (r > 195 && g > 170 && b > 130) creamTag++
-                if (Palette.match(r, g, b, 90.0) == Palette.PURPLE) tagPurple++
+                val (hue, sat, _) = Palette.hsv(r, g, b)
+                if (hue in 245.0..305.0 && sat > 0.30 && b > r) tagPurple++
                 tx += 3
             }
             ty += 3
@@ -248,40 +553,46 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 note = "covered sack (tag 1): locked until uncovered")
         }
         // Empty dark bottle.
-        if (liquidFrac < 0.10f) {
+        if (liquidFrac < 0.12f) {
             return DetectedObject(ObjectKind.EMPTY_BOTTLE, c.left, c.top, c.right, c.bottom,
                 bottle = Bottle(emptyList(), cal.capacity), note = "empty")
         }
-        val layers = sampleLayers(c, px)
+        val samples = sampleLayers(c, px, bg)
         val tagged = creamTag > 25
         val onlyColor = if (tagged && tagPurple > 8) Palette.PURPLE else null
+        // Layers list is mutable and filled by resolveColors after adaptive
+        // clustering across the whole frame.
+        val layers = samples.map { UNKNOWN }.toMutableList()
         return DetectedObject(ObjectKind.LIQUID_BOTTLE, c.left, c.top, c.right, c.bottom,
             bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor),
-            note = if (tagged) "tagged bottle onlyColor=$onlyColor" else "")
+            note = if (tagged) "tagged bottle onlyColor=${Palette.name(onlyColor ?: UNKNOWN)}" else "",
+            samples = samples)
     }
 
-    /** Sample layer colors bottom-to-top using per-row median RGB across the
-     *  bottle interior (robust to the glossy highlight stripe). */
-    private fun sampleLayers(c: Comp, px: (Int, Int) -> Int): List<Int> {
+    /** Sample layer colors bottom-to-top. Multiple columns avoiding the
+     *  glossy highlight stripe (right side) and glass edges; per-row median,
+     *  then band-middle median (avoids layer boundaries/gradients). */
+    private fun sampleLayers(c: Comp, px: (Int, Int) -> Int, bg: IntArray): List<LayerSample> {
         val cw = c.right - c.left; val ch = c.bottom - c.top
-        val x0 = c.left + cw / 4; val x1 = c.right - cw / 4
-        // Liquid extent: rows whose median pixel is saturated liquid or gray "?".
+        val colFracs = listOf(0.28f, 0.34f, 0.40f, 0.46f, 0.52f, 0.58f)
+            .map { (it + cal.sampleShiftFrac).coerceIn(0.12f, 0.88f) }
+        val xs = colFracs.map { c.left + (cw * it).toInt() }
         data class RowInfo(val y: Int, val r: Int, val g: Int, val b: Int, val kind: Int) // 0 none 1 liquid 2 gray
         val rows = ArrayList<RowInfo>()
-        var y = c.top + ch / 12
+        var y = c.top + ch * 16 / 100
         while (y < c.bottom - 4) {
             val rs = ArrayList<Int>(); val gs = ArrayList<Int>(); val bs = ArrayList<Int>()
-            var x = x0
-            while (x < x1) {
+            for (x in xs) {
                 val col = px(x, y)
                 rs.add((col shr 16) and 0xFF); gs.add((col shr 8) and 0xFF); bs.add(col and 0xFF)
-                x += 3
             }
             rs.sort(); gs.sort(); bs.sort()
             val r = rs[rs.size / 2]; val g = gs[gs.size / 2]; val b = bs[bs.size / 2]
             val sat = saturation(r, g, b); val v = maxOf(r, g, b)
             val kind = when {
-                sat > 0.32f && v > 60 -> 1
+                sat > 0.30f && v > 55 &&
+                    Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55 &&
+                    Palette.match(r, g, b, 100.0).score <= 100.0 -> 1
                 sat < 0.18f && v in 70..215 -> 2
                 else -> 0
             }
@@ -296,28 +607,45 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val fullExtent = ch * 0.82f
         val count = max(1, min(cal.capacity,
             Math.round(cal.capacity * extent / fullExtent)))
-        val layers = ArrayList<Int>()
+        val samples = ArrayList<LayerSample>()
         for (i in 0 until count) {
-            // Band i from bottom.
+            // Band i from bottom; sample only the middle 55% of the band.
             val bandTop = bottomY - extent * (i + 1) / count
             val bandBottom = bottomY - extent * i / count
-            val band = liquidRows.filter { it.y in bandTop..bandBottom }
-            if (band.isEmpty()) { layers.add(UNKNOWN); continue }
+            val bandH = max(1, bandBottom - bandTop)
+            val midTop = bandTop + bandH * 22 / 100
+            val midBottom = bandBottom - bandH * 22 / 100
+            val band = liquidRows.filter { it.y in midTop..midBottom }
+                .ifEmpty { liquidRows.filter { it.y in bandTop..bandBottom } }
+            if (band.isEmpty()) {
+                samples.add(LayerSample(0, 0, 0, gray = true)); continue
+            }
             val grayFrac = band.count { it.kind == 2 }.toFloat() / band.size
-            if (grayFrac > 0.6f) { layers.add(UNKNOWN); continue }
-            val rs = band.map { it.r }.sorted(); val gs = band.map { it.g }.sorted(); val bs = band.map { it.b }.sorted()
-            val id = Palette.match(rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2])
-            layers.add(if (id == -2) UNKNOWN else id)
+            val liquidBand = band.filter { it.kind == 1 }.ifEmpty { band }
+            val rowClusters = ArrayList<MutableList<RowInfo>>()
+            for (row in liquidBand) {
+                val cl = rowClusters.firstOrNull {
+                    Palette.colorScore(row.r, row.g, row.b, it[0].r, it[0].g, it[0].b) <= 40
+                }
+                if (cl != null) cl.add(row) else rowClusters.add(mutableListOf(row))
+            }
+            val main = rowClusters.maxByOrNull { it.size } ?: liquidBand
+            val rs = main.map { it.r }.sorted(); val gs = main.map { it.g }.sorted(); val bs = main.map { it.b }.sorted()
+            samples.add(LayerSample(
+                rs[rs.size / 2], gs[gs.size / 2], bs[bs.size / 2],
+                gray = grayFrac > 0.6f))
         }
-        return layers
+        return samples
     }
 
-    private fun isForeground(argb: Int): Boolean {
+    private fun isForeground(argb: Int, bg: IntArray): Boolean {
         val r = (argb shr 16) and 0xFF; val g = (argb shr 8) and 0xFF; val b = argb and 0xFF
-        // Background is dark navy ~ (8,12,55). Foreground = far from it, or
-        // saturated/bright enough to be liquid, glass outline, rack, sack.
-        val d = Palette.dist(r, g, b, 8, 12, 55)
-        return d > 65 || (saturation(r, g, b) > 0.35f && maxOf(r, g, b) > 60)
+        val d = Palette.dist(r, g, b, bg[0], bg[1], bg[2])
+        if (d > 42) return true
+        val (hue, sat, _) = Palette.hsv(r, g, b)
+        val bgHue = Palette.hsv(bg[0], bg[1], bg[2]).first
+        return sat > 0.32 && maxOf(r, g, b) > 70 &&
+            Palette.hueDiff(hue, bgHue) > 25
     }
 
     private fun saturation(r: Int, g: Int, b: Int): Float {

@@ -1,4 +1,4 @@
-# Magic Sort Agent (v1)
+# Magic Sort Agent (v0.2)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -133,11 +133,103 @@ debug keystore in project, gitignored). Framework-only UI, no
 AppCompat/Material. Requires `~/jdk17`, `~/android-sdk` (build-tools
 34.0.0, platform 34), kotlinc at `~/workspace/tools/kotlinc`.
 
-## Known v1 limits (honest)
+## v0.2: live-run diagnosis + fixes (Dec 28, 2026)
 
-- **Untested on-device**: gesture timing, capture on the Fold, animation
-  waits, and detection under real rendering (screenshot fixture ≠ live
-  frame; status bar / cutout may shift geometry).
+First live run stopped with "contents diverged from expectation". The log
+showed the read board was exactly the PRE-pour board (expected `[2] brown /
+[6] purple ? ?`, read `[2] purple ? ? brown / [6] (empty)`), bottle indices
+had swapped between frames, and many layers read `?`. Root causes addressed:
+
+- **Pour never took effect / stale verification frame**: v1 used 60ms
+  zero-length tap strokes, 400ms between taps, and verified against the
+  latest capture frame with no freshness check. v0.2: ~95ms taps with a
+  tiny path segment, 750ms inter-tap wait, wait-for-new-frame after the
+  pour, and if the board is unchanged, retry the tap pair up to 3x with
+  escalating waits before stopping.
+- **`?` layers**: v1 matched colors by Euclidean RGB distance (threshold
+  110); live brightness/gradient/highlight pushed real colors past it.
+  v0.2 samples 6 columns avoiding the glossy highlight, takes the largest
+  row-color cluster per band (gradient rows are a minority), clusters the
+  frame's layer colors adaptively, and matches cluster centroids by
+  chromaticity+hue (brightness/gamma tolerant). New colors get a stable
+  synthetic hue id instead of `?`. Genuine hidden `?` layers still read `?`.
+- **Index swaps**: v1 row ordering used fixed centerY buckets; boundary
+  flips interleaved rows. v0.2 clusters rows by centerY and matches bottle
+  identity across frames by contents+position assignment. Divergence check
+  tolerates UNKNOWN->known refinement (reveals) but not real changes
+  (layer-count or known-color changes still stop).
+- **Empty-bottle / background**: adaptive background reference from frame
+  edges; liquid counted only if far from background AND palette-matchable
+  (empty glass outline no longer counts as liquid).
+- Logs and debug dumps now use color NAMES plus raw sampled RGB per layer.
+
+Offline tests added: brightness x1.3/x0.6, gamma 0.7/1.4, desaturate,
+scale 0.92+translate, scale 1.06 fixture variants all parse exactly;
+ordering-jitter, refinement-matching, and identity-assignment unit tests.
+
+## Relay: talking to HAL in near real time (v0.2)
+
+Sonam asked if the app can "poll Muse SDK or equivalent". There is no
+Muse SDK/public API for a third-party app to talk to his personal HAL
+directly, so v0.2 builds the equivalent: a Cloudflare Worker relay
+(`relay/worker.js`, D1 binding `DB`) + HAL-side wake.
+
+- **App -> relay** (bearer token, embedded at build time from gitignored
+  `relay/.relay-secret.json`; sideload-only — anyone with the APK could
+  extract it, so never share the APK): `POST /event` (log lines, parsed
+  state with color names + raw RGB samples, status), `POST /frame`
+  (downscaled JPEG, only while agent running AND game foreground, on
+  state change/stop/periodically, capped 400KB), `GET /commands?since=`
+  (polled every ~2s), `POST /commands/ack`.
+- **HAL -> relay**: `GET /events?since=&wait=` (long-poll up to 25s, ETag),
+  `GET /status`, `GET /latest-frame`, `POST /command`.
+- **Commands** (whitelist enforced worker- AND app-side): `stop`, `pause`,
+  `resume`, `retry-read`, `set-calibration` (paletteMaxScore,
+  sampleShiftFrac, clusterMergeScore, interTapMs, tapDurationMs,
+  frameEverySec — range-checked, applied live, no reinstall), `tap-pair`
+  (bottle indices from last logged board; executor identity/guardrail
+  checks still apply). Relay can NEVER spend coins or tap
+  boosters/ad/+bottle. **Local STOP always wins**: it latches and relay
+  commands are ignored until Sonam presses Start again.
+- **Meaningful event types** for wake: `agent_stopped`, `agent_stuck`,
+  `level_complete` (plus routine `log`/`state`/`command-ack`).
+- **HAL CLI**: `relay/hal-relay.py health|tail [--follow]|frame [path]|cmd ...`
+  (token read from hidden file, never printed).
+- **Hook poller**: `relay/hook-poller.py [--wait 20]` — long-polls, exits 0
+  with JSON only on meaningful events, exit 3 otherwise; cursor in
+  gitignored `relay/.hook-state.json`. Register it as a HAL hook/cron
+  (e.g. every minute) to wake HAL on stuck/stopped/complete. Honest
+  limit: HAL is not continuously awake — this is near-real-time during
+  active sessions via wake-on-event, not a live presence.
+- **Privacy/retention**: frames only from the game while the agent runs;
+  relay keeps last 200 events, last 1 frame, last 200 commands; older
+  data auto-deleted. Worker URL: https://magic-sort-relay.saxena-sonam.workers.dev
+- **No LLM key in the app**: v0.2 does not call Claude/Gemini/OpenAI from
+  the phone — that would be a different brain without HAL's memory/tools.
+  Optional future fallback only (e.g. on-device vision assist), not built.
+
+Redeploy relay: `workers_code_deploy.py --worker magic-sort-relay
+--dir relay/assets --files index.html --module relay/worker.js
+--d1-id <id> --d1-name DB --run-worker-first` (binding name MUST be `DB`),
+then verify `/health` and an authenticated event round-trip. Note: new
+workers need workers.dev subdomain enabled (POST .../subdomain
+{"enabled":true}; PUT is rejected for this token scheme).
+
+## Troubleshooting / what to send HAL
+
+If it stops again, HAL likely already has it via relay (state + frame +
+stop reason). Belt-and-braces, send: (1) screenshot of the current board,
+(2) screenshot of the agent log, (3) latest debug dump from
+`Android/data/com.sonam.magicsortagent/files/debug/` (`state-<ts>.txt`
+with per-layer raw RGB + `frame-<ts>.png` annotated + `raw-<ts>.png`).
+Relay status shows in the agent app ("Relay: connected ✓").
+
+## Known limits (honest)
+
+- **v0.2 untested on-device**: tap timing/retry, relay from the phone,
+  and detection under real rendering still need the live retest.
+  Ad-bottle detection is intermittent under dark/scaled variants (it is
+  filtered out entirely then — never tapped either way).
 - Unlock rules for covered sacks/racks are inferred, not confirmed;
   executor replans on unlock-like transitions and stops if stuck.
 - Short/refill tubes, curtains, ice, locked slots beyond covered sacks:

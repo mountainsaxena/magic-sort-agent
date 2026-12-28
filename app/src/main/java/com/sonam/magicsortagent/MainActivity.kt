@@ -31,7 +31,7 @@ class MainActivity : Activity() {
             setPadding(48, 64, 48, 48)
         }
         root.addView(TextView(this).apply {
-            text = "Magic Sort Agent"
+            text = "Magic Sort Agent v0.2"
             textSize = 26f
         })
         statusView = TextView(this).apply { textSize = 16f }
@@ -70,6 +70,15 @@ class MainActivity : Activity() {
                 refreshStatus()
             }
         }
+        // Relay: telemetry out, whitelisted commands in. Local STOP latches.
+        RelayClient.commandHandler = { cmd ->
+            val exec = executor ?: Executor(applicationContext).also { executor = it }
+            if (cmd.type == "resume" || cmd.type == "retry-read" || cmd.type == "tap-pair") {
+                Overlay.show(applicationContext) { stopAgent() }
+            }
+            exec.handleRelayCommand(cmd)
+        }
+        RelayClient.start()
         refreshStatus()
     }
 
@@ -87,6 +96,7 @@ class MainActivity : Activity() {
         val capture = if (AgentBus.capture != null) "✓" else "✗"
         val running = if (AgentBus.running) "RUNNING" else "idle"
         statusView.text = "Accessibility $a11y   Overlay $overlay   Capture $capture   Agent: $running\n" +
+            RelayClient.statusLine() + "\n" +
             "Guardrails: taps only inside Magic Sort, never spends coins, stops on popups/divergence."
     }
 
@@ -123,7 +133,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopAgent() {
-        executor?.stop()
+        executor?.localStop()
         Overlay.hide(applicationContext)
         refreshStatus()
     }

@@ -31,14 +31,16 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /** Single tap. Returns false (and taps nothing) if the game is not foreground. */
-    fun tap(x: Float, y: Float, onDone: (Boolean) -> Unit) {
+    fun tap(x: Float, y: Float, durationMs: Long = LiveCalibration.tapDurationMs, onDone: (Boolean) -> Unit) {
         if (!gameInForeground()) {
             AgentBus.log("Tap refused: game not in foreground")
             onDone(false); return
         }
-        val path = Path().apply { moveTo(x, y) }
+        // Tiny path segment + ~95ms press: zero-length 60ms strokes (v1)
+        // may not register as taps in some game engines.
+        val path = Path().apply { moveTo(x, y); lineTo(x + 1f, y + 1f) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(40, 400)))
             .build()
         val ok = dispatchGesture(gesture, object : GestureResultCallback() {
             override fun onCompleted(g: GestureDescription?) = onDone(true)

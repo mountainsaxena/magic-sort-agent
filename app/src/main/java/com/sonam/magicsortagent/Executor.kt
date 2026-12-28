@@ -6,6 +6,8 @@ import magicsort.solver.Board
 import magicsort.solver.Move
 import magicsort.solver.SolveResult
 import magicsort.solver.Solver
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
@@ -17,7 +19,15 @@ import java.util.concurrent.TimeUnit
  *   capture -> detect objects fresh -> rebuild solver state -> plan ->
  *   re-capture + re-detect -> verify source/destination identity by
  *   CONTENTS (layers/constraints), not just position -> tap pair ->
- *   re-capture -> verify resulting contents -> repeat.
+ *   wait for a NEW frame -> verify resulting contents -> repeat.
+ *
+ * v0.2 live-run fixes: the v1 run stopped on "contents diverged" where the
+ * read board was exactly the PRE-pour board — the pour never took effect
+ * (tap timing/duration) or verification read a stale frame, and bottle
+ * indices had swapped between frames. Now: longer inter-tap waits, ~95ms
+ * taps, fresh-frame wait, identity by contents with UNKNOWN-refinement
+ * tolerance, and a no-change retry (up to 3 attempts, escalating waits)
+ * before declaring divergence.
  *
  * Safety rules (hard):
  *  - Taps only at freshly detected tappable bottle centers, only while the
@@ -27,34 +37,100 @@ import java.util.concurrent.TimeUnit
  *    divergence stops execution instead of tapping blind.
  *  - Home screen: no tap unless Sonam explicitly armed start-from-home,
  *    in which case exactly one tap on the Level button, then re-detect.
- *  - A move is only made with a full solution in hand, or a safe reveal
- *    plan when hidden/covered layers exist (failed levels cost lives,
- *    except during an infinite-lives window — coins are never spent).
+ *  - Relay commands (stop/pause/resume/retry-read/set-calibration/tap-pair)
+ *    go through the same guardrails; local STOP latch always wins.
  */
 class Executor(private val context: Context) {
 
     @Volatile private var stopRequested = false
+    @Volatile var paused = false; private set
     private var thread: Thread? = null
-    private val reader = BitmapBoardReader()
-    private val pureReader = BoardReader()
+    @Volatile private var overrideMove: Pair<Int, Int>? = null
+    @Volatile private var lastBoardHash: Int = 0
+    private var identityFailStreak = 0
+
+    val isRunning get() = thread?.isAlive == true && !stopRequested
 
     fun start() {
         if (thread?.isAlive == true) return
         stopRequested = false
+        paused = false
+        RelayClient.localStopLatch = false
         AgentBus.running = true
+        AgentBus.executor = this
+        RelayClient.start()
         thread = Thread({ runLoop() }, "magic-sort-executor").apply { start() }
     }
 
     fun stop(reason: String = "user stop") {
         stopRequested = true
+        sendFrameForce("stop") // before running=false; game-foreground still checked
         AgentBus.running = false
         AgentBus.log("Executor stopping: $reason")
+        val stuck = reason.contains("diverged") || reason.contains("no effect") ||
+            reason.contains("identity") || reason.contains("not recognized") ||
+            reason.contains("unsolvable") || reason.contains("no safe")
+        RelayClient.event(if (stuck) "agent_stuck" else "agent_stopped",
+            "stopped: $reason")
     }
+
+    /** Local STOP from Sonam: latch so relay cannot restart until Start. */
+    fun localStop() {
+        RelayClient.localStopLatch = true
+        stop("user stop (local latch; relay commands ignored until Start)")
+    }
+
+    // ---------- relay command handling ----------
+
+    fun handleRelayCommand(cmd: RelayClient.Command): String {
+        return when (cmd.type) {
+            "stop" -> { stop("relay stop"); "stopped" }
+            "pause" -> { paused = true; AgentBus.log("Paused by relay"); "paused" }
+            "resume" -> {
+                paused = false
+                if (!isRunning) start()
+                AgentBus.log("Resumed by relay"); "resumed"
+            }
+            "retry-read" -> {
+                paused = false
+                if (!isRunning) { start(); "executor restarted, re-reading board" }
+                else "re-reading on next loop iteration"
+            }
+            "set-calibration" -> {
+                val params = HashMap<String, Double>()
+                val keys = cmd.params.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    params[k] = cmd.params.optDouble(k, Double.NaN)
+                    if (params[k]!!.isNaN()) return "bad numeric value for $k"
+                }
+                val r = LiveCalibration.apply(params)
+                AgentBus.log("Relay calibration: $r")
+                r
+            }
+            "tap-pair" -> {
+                val from = cmd.params.optInt("from", -1)
+                val to = cmd.params.optInt("to", -1)
+                if (from < 0 || to < 0 || from == to || from > 15 || to > 15)
+                    return "rejected: tap-pair indices out of range"
+                overrideMove = from to to
+                paused = false
+                if (!isRunning) start()
+                AgentBus.log("Relay tap-pair override queued: $from->$to (identity checks still apply)")
+                "tap-pair $from->$to queued"
+            }
+            else -> "rejected: not whitelisted"
+        }
+    }
+
+    // ---------- main loop ----------
 
     private fun runLoop() {
         try {
             var movesMade = 0
             while (!stopRequested && movesMade < 300) {
+                while (paused && !stopRequested) sleep(300)
+                if (stopRequested) break
                 val reading = captureAndRead() ?: run {
                     stop("screen not recognized — popup/ad/calibration? Debug dump saved."); return
                 }
@@ -66,7 +142,8 @@ class Executor(private val context: Context) {
                         }
                         val frame = AgentBus.capture?.grabFrame()
                         if (frame == null) { stop("no frame for home tap"); return }
-                        val (x, y) = pureReader.levelButtonCenter(frame.width, frame.height)
+                        val (x, y) = BoardReader(LiveCalibration.snapshot())
+                            .levelButtonCenter(frame.width, frame.height)
                         AgentBus.log("Armed: tapping Level button once")
                         if (!tapAndWait(x, y)) { stop("Level tap refused"); return }
                         AgentBus.armedStartFromHome = false // one tap only, re-arm required
@@ -79,18 +156,35 @@ class Executor(private val context: Context) {
                     ScreenKind.BOARD -> { /* fall through */ }
                 }
                 val board = reading.board!!
-                AgentBus.log("Board: ${reading.note}\n$board")
-                if (board.isGoal()) { AgentBus.log("Level solved 🎉 ($movesMade moves)"); return }
+                AgentBus.log("Board: ${reading.note}\n${Palette.describeBoard(board)}")
+                sendStateEvent(reading)
+                if (board.isGoal()) {
+                    AgentBus.log("Level solved 🎉 ($movesMade moves)")
+                    RelayClient.event("level_complete", "level solved in $movesMade moves")
+                    return
+                }
 
-                val plan: List<Move> = if (board.hasUnknown) {
-                    // Hidden layers and/or covered sacks (locked, contents unknown).
-                    // If unknowns are only inside locked covered bottles, visible
-                    // play must proceed until they unlock; planReveal targets
-                    // buried unknowns in usable bottles, else fall back to
-                    // solving the visible sub-board with covered bottles locked.
+                val override = overrideMove
+                val plan: List<Move> = if (override != null) {
+                    overrideMove = null
+                    val (f, t) = override
+                    if (f !in board.bottles.indices || t !in board.bottles.indices ||
+                        !reading.bottles[f].tappable || !reading.bottles[t].tappable ||
+                        board.bottles[f].isEmpty || board.bottles[t].locked
+                    ) {
+                        AgentBus.log("Tap-pair override $f->$t invalid on current board — ignoring")
+                        continue
+                    }
+                    val amount = minOf(board.bottles[f].topGroup, board.bottles[t].free)
+                    if (amount <= 0) {
+                        AgentBus.log("Tap-pair override $f->$t: nothing pourable — ignoring")
+                        continue
+                    }
+                    listOf(Move(f, t, amount, board.bottles[f].top ?: -1))
+                } else if (board.hasUnknown) {
                     val reveal = Solver.planReveal(board)
                     if (reveal != null) {
-                        AgentBus.log("Reveal plan: $reveal"); reveal
+                        AgentBus.log("Reveal plan: ${describeMoves(reveal)}"); reveal
                     } else {
                         val visible = Board(board.bottles.map {
                             if (it.locked) it.copy(layers = emptyList()) else it
@@ -126,103 +220,170 @@ class Executor(private val context: Context) {
                 val expectedSrc = board.bottles[move.from]
                 val expectedDst = board.bottles[move.to]
                 val expectedAfter = Solver.apply(board, move)
+                AgentBus.log("Move ${describeMoves(listOf(move))}: " +
+                    "${Palette.name(move.color)} x${move.amount}")
 
-                // Re-detect fresh immediately before tapping; verify identity
-                // by contents. Layout may have shifted since planning.
-                sleep(250)
-                val fresh = captureAndRead() ?: run { stop("board lost before tap"); return }
-                if (fresh.screen != ScreenKind.BOARD || fresh.board == null) {
-                    stop("screen changed before tap: ${fresh.screen}"); return
-                }
-                val srcObj = findByContents(fresh, expectedSrc, reading.bottles[move.from])
-                val dstObj = findByContents(fresh, expectedDst, reading.bottles[move.to])
-                if (srcObj == null || dstObj == null || srcObj === dstObj ||
-                    !srcObj.tappable || !dstObj.tappable
-                ) {
-                    AgentBus.log("Identity check failed for $move (layout shift/misread) — replanning")
-                    continue
-                }
-
-                if (!tapAndWait(srcObj.centerX, srcObj.centerY)) { stop("tap refused (game not foreground?)"); return }
-                sleep(400)
-                // Destination could shift after selection animation: re-detect again.
-                val fresh2 = captureAndRead()
-                val dst2 = fresh2?.let { findByContents(it, expectedDst, dstObj) } ?: dstObj
-                if (!dst2.tappable) { stop("destination no longer tappable"); return }
-                if (!tapAndWait(dst2.centerX, dst2.centerY)) { stop("tap refused (game not foreground?)"); return }
-                sleep(1200) // pour animation
-                movesMade++
-
-                val after = captureAndRead() ?: run {
-                    stop("board lost after $move — popup/ad/level-complete? Stopping."); return
-                }
-                if (after.screen == ScreenKind.HOME) {
-                    AgentBus.log("Back on home screen after $move (level complete or exit) — stopping")
-                    return
-                }
-                if (after.screen != ScreenKind.BOARD || after.board == null) {
-                    stop("unknown screen after $move: ${after.note}"); return
-                }
-                if (!contentsMatch(expectedAfter, after.board)) {
-                    // Unlock/reveal can legitimately change contents beyond the
-                    // pour (covered sack opens, hidden layer reveals). Accept if
-                    // bottle count/kinds changed in an unlock-like way; else stop.
-                    val unlockLike = after.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } <
-                        reading.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } ||
-                        after.board.bottles.sumOf { b -> b.layers.count { it < 0 } } <
-                        board.bottles.sumOf { b -> b.layers.count { it < 0 } }
-                    if (unlockLike) {
-                        AgentBus.log("Unlock/reveal detected after $move — replanning from fresh state")
-                        continue
+                // Attempt the pour; retry if board unchanged (tap didn't
+                // register / stale frame), escalating waits each attempt.
+                var outcome: String? = null // verified | unlock | divergence | identity
+                var attempt = 0
+                while (attempt < 3 && outcome == null && !stopRequested) {
+                    attempt++
+                    val interTap = LiveCalibration.interTapMs + (attempt - 1) * 350L
+                    sleep(250)
+                    val fresh = captureAndRead() ?: run { stop("board lost before tap"); return }
+                    if (fresh.screen != ScreenKind.BOARD || fresh.board == null) {
+                        stop("screen changed before tap: ${fresh.screen}"); return
                     }
-                    AgentBus.log("Divergence after $move.\nExpected:\n$expectedAfter\nRead:\n${after.board}")
-                    stop("contents diverged from expectation — stopping instead of tapping blind")
-                    return
+                    val srcObj = BoardMatching.findByContents(fresh, expectedSrc, reading.bottles[move.from])
+                    val dstObj = BoardMatching.findByContents(fresh, expectedDst, reading.bottles[move.to])
+                    if (srcObj == null || dstObj == null || srcObj === dstObj) {
+                        identityFailStreak++
+                        AgentBus.log("Identity check failed for $move (attempt $attempt, " +
+                            "streak $identityFailStreak) — ${if (identityFailStreak >= 3) "stopping" else "replanning"}")
+                        if (identityFailStreak >= 3) {
+                            stop("identity check failed 3x — misread/layout; debug dump saved")
+                            return
+                        }
+                        outcome = "identity"
+                        break
+                    }
+                    identityFailStreak = 0
+                    if (!tapAndWait(srcObj.centerX, srcObj.centerY)) {
+                        stop("tap refused (game not foreground?)"); return
+                    }
+                    sleep(interTap)
+                    // Destination could shift after selection animation.
+                    val fresh2 = captureAndRead()
+                    val dst2 = fresh2?.let {
+                        BoardMatching.findByContents(it, expectedDst, dstObj)
+                    } ?: dstObj
+                    val seqBeforeDstTap = AgentBus.capture?.frameSeq ?: 0
+                    if (!tapAndWait(dst2.centerX, dst2.centerY)) {
+                        stop("tap refused (game not foreground?)"); return
+                    }
+                    sleep(1400) // pour animation
+                    val freshFrame = AgentBus.capture?.waitForNewFrame(seqBeforeDstTap, 2500) ?: false
+                    if (!freshFrame) AgentBus.log(
+                        "Warning: no new capture frame after pour (static screen?) — verifying on latest")
+                    movesMade++
+
+                    val after = captureAndRead() ?: run {
+                        stop("board lost after $move — popup/ad/level-complete? Stopping."); return
+                    }
+                    if (after.screen == ScreenKind.HOME) {
+                        AgentBus.log("Back on home screen after $move (level complete or exit) — stopping")
+                        return
+                    }
+                    if (after.screen != ScreenKind.BOARD || after.board == null) {
+                        stop("unknown screen after $move: ${after.note}"); return
+                    }
+                    when {
+                        BoardMatching.boardsMatchRefined(expectedAfter, after.board) -> {
+                            AgentBus.log("Verified $move (move $movesMade, attempt $attempt)")
+                            sendStateEvent(after)
+                            if (after.board.isGoal()) {
+                                AgentBus.log("Level solved 🎉 ($movesMade moves)")
+                                RelayClient.event("level_complete", "level solved in $movesMade moves")
+                                return
+                            }
+                            outcome = "verified"
+                        }
+                        BoardMatching.boardsMatchRefined(board, after.board) -> {
+                            // Exactly the pre-pour board: tap pair didn't
+                            // register (or frame stale). Retry, don't die.
+                            AgentBus.log("No change after $move (attempt $attempt/3) — " +
+                                "tap may not have registered; retrying with longer waits")
+                            if (attempt >= 3) {
+                                sendFrameForce("no-change-after-3-attempts")
+                                stop("pour had no effect after 3 attempts — tap timing/coords? Debug dump saved")
+                                return
+                            }
+                            sleep(600)
+                        }
+                        else -> {
+                            val unlockLike = after.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } <
+                                reading.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } ||
+                                after.board.bottles.sumOf { b -> b.layers.count { it < 0 } } <
+                                board.bottles.sumOf { b -> b.layers.count { it < 0 } }
+                            if (unlockLike) {
+                                AgentBus.log("Unlock/reveal detected after $move — replanning from fresh state")
+                                outcome = "unlock"
+                            } else {
+                                AgentBus.log("Divergence after $move.\nExpected:\n" +
+                                    "${Palette.describeBoard(expectedAfter)}\nRead:\n" +
+                                    Palette.describeBoard(after.board))
+                                sendStateEvent(after)
+                                sendFrameForce("divergence")
+                                stop("contents diverged from expectation — stopping instead of tapping blind")
+                                return
+                            }
+                        }
+                    }
                 }
-                AgentBus.log("Verified $move (move $movesMade)")
-                if (after.board.isGoal()) { AgentBus.log("Level solved 🎉 ($movesMade moves)"); return }
+                // outcome verified/unlock/identity -> loop replans from fresh read
             }
             if (!stopRequested) stop("move guard reached")
         } catch (e: Exception) {
             AgentBus.log("Executor error: ${e.message}")
+            RelayClient.event("agent_stuck", "executor error: ${e.message}")
         } finally {
             AgentBus.running = false
         }
     }
 
-    /** Find a bottle in a fresh reading with identical contents/constraints,
-     *  preferring the one nearest the previously seen position. */
-    private fun findByContents(
-        reading: BoardReading,
-        expected: magicsort.solver.Bottle,
-        near: DetectedObject
-    ): DetectedObject? {
-        val candidates = reading.bottles.filter { obj ->
-            val b = obj.bottle ?: return@filter false
-            b.layers == expected.layers && b.onlyColor == expected.onlyColor &&
-                b.locked == expected.locked && b.capacity == expected.capacity
+    private fun describeMoves(moves: List<Move>): String =
+        moves.joinToString(", ") { "${it.from}->${it.to} ${Palette.name(it.color)}x${it.amount}" }
+
+    // ---------- telemetry ----------
+
+    private fun sendStateEvent(reading: BoardReading) {
+        val board = reading.board ?: return
+        val hash = Palette.describeBoard(board).hashCode()
+        val changed = hash != lastBoardHash
+        lastBoardHash = hash
+        val bottles = JSONArray()
+        reading.bottles.forEachIndexed { i, o ->
+            val b = JSONObject()
+                .put("index", i).put("kind", o.kind.name)
+                .put("bbox", JSONArray(listOf(o.left, o.top, o.right, o.bottom)))
+                .put("layers", JSONArray(o.bottle?.layers?.map { Palette.name(it) } ?: emptyList<String>()))
+                .put("samples", JSONArray(o.samples.map { it.describe() }))
+            o.bottle?.onlyColor?.let { b.put("onlyColor", Palette.name(it)) }
+            if (o.bottle?.locked == true) b.put("locked", true)
+            bottles.put(b)
         }
-        return candidates.minByOrNull {
-            val dx = it.centerX - near.centerX; val dy = it.centerY - near.centerY
-            dx * dx + dy * dy
-        }
+        RelayClient.event("state", reading.note, JSONObject()
+            .put("board", Palette.describeBoard(board))
+            .put("bottles", bottles)
+            .put("obstacles", JSONArray(reading.obstacles.map { it.kind.name })))
+        if (changed) sendFrameForce("state-change")
+        else maybePeriodicFrame()
     }
 
-    /** Contents equality as a multiset (bottle order may shift on reload). */
-    private fun contentsMatch(a: Board, b: Board): Boolean {
-        fun key(board: Board) = board.bottles.map {
-            "${it.layers}|${it.onlyColor}|${it.locked}"
-        }.sorted()
-        return key(a) == key(b)
+    private fun gameForeground(): Boolean =
+        AgentBus.accessibility?.gameInForeground() == true
+
+    private fun sendFrameForce(reason: String) {
+        if (!AgentBus.running || !gameForeground()) return
+        AgentBus.capture?.grabFrame()?.let { RelayClient.sendFrame(it, reason, force = true) }
     }
+
+    private fun maybePeriodicFrame() {
+        if (!AgentBus.running || !gameForeground()) return
+        AgentBus.capture?.grabFrame()?.let { RelayClient.sendFrame(it, "periodic", force = false) }
+    }
+
+    // ---------- capture / debug ----------
 
     private fun captureAndRead(): BoardReading? {
         val capture = AgentBus.capture ?: run { AgentBus.log("No capture service"); return null }
+        val reader = BitmapBoardReader(BoardReader(LiveCalibration.snapshot()))
         repeat(2) { attempt ->
             val frame = capture.grabFrame()
             if (frame != null) {
                 val reading = reader.read(frame)
-                saveDebug(frame, reading)
+                saveDebug(frame, reading, reader)
                 if (reading.screen != ScreenKind.UNKNOWN_SCREEN) return reading
             }
             if (attempt == 0) sleep(700)
@@ -230,17 +391,35 @@ class Executor(private val context: Context) {
         return null
     }
 
-    private fun saveDebug(frame: Bitmap, reading: BoardReading) {
+    private fun saveDebug(frame: Bitmap, reading: BoardReading, reader: BitmapBoardReader) {
         try {
             val dir = File(context.getExternalFilesDir(null), "debug").apply { mkdirs() }
             val stamp = System.currentTimeMillis()
             FileOutputStream(File(dir, "frame-$stamp.png")).use {
                 reader.debugOverlay(frame, reading).compress(Bitmap.CompressFormat.PNG, 100, it)
             }
-            File(dir, "state-$stamp.txt").writeText(
-                "${reading.screen} ${reading.note}\n${reading.board ?: ""}\n" +
-                    reading.obstacles.joinToString("\n") { "obstacle ${it.kind} ${it.note}" })
-            dir.listFiles()?.sortedBy { it.lastModified() }?.dropLast(30)?.forEach { it.delete() }
+            FileOutputStream(File(dir, "raw-$stamp.png")).use {
+                frame.compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+            val sb = StringBuilder()
+            sb.append("${reading.screen} ${reading.note}\n")
+            sb.append("frame ${frame.width}x${frame.height} seq=${AgentBus.capture?.frameSeq} " +
+                "calibration paletteMaxScore=${LiveCalibration.paletteMaxScore} " +
+                "sampleShift=${LiveCalibration.sampleShiftFrac} " +
+                "clusterMerge=${LiveCalibration.clusterMergeScore}\n")
+            reading.board?.let { sb.append(Palette.describeBoard(it)).append("\n") }
+            reading.bottles.forEachIndexed { i, o ->
+                sb.append("bottle[$i] ${o.kind} bbox=${o.left},${o.top}..${o.right},${o.bottom} ${o.note}\n")
+                o.samples.forEachIndexed { j, s ->
+                    sb.append("  layer[$j] ${s.describe()}\n")
+                }
+            }
+            reading.obstacles.forEach {
+                sb.append("obstacle ${it.kind} bbox=${it.left},${it.top}..${it.right},${it.bottom} ${it.note}\n")
+            }
+            File(dir, "state-$stamp.txt").writeText(sb.toString())
+            // Keep last ~20 dumps (3 files each).
+            dir.listFiles()?.sortedBy { it.lastModified() }?.dropLast(60)?.forEach { it.delete() }
         } catch (e: Exception) {
             AgentBus.log("Debug save failed: ${e.message}")
         }

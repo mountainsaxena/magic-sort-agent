@@ -11,6 +11,8 @@ object AgentBus {
     @Volatile var running: Boolean = false
     /** Sonam explicitly armed one Level-button tap from home screen. */
     @Volatile var armedStartFromHome: Boolean = false
+    /** The live executor, for relay commands (pause/resume/tap-pair/...). */
+    @Volatile var executor: Executor? = null
 
     @Volatile var logListener: ((String) -> Unit)? = null
     private val logBuffer = ArrayDeque<String>()
@@ -22,6 +24,8 @@ object AgentBus {
             while (logBuffer.size > 200) logBuffer.removeFirst()
         }
         logListener?.invoke(msg)
+        // Mirror to relay so HAL sees the same log in near real time.
+        RelayClient.event("log", msg)
     }
 
     fun recentLog(): String = synchronized(logBuffer) { logBuffer.joinToString("\n") }

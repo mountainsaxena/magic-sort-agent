@@ -2,3 +2,6 @@
 debug.keystore
 build/
 *.apk.idsig
+relay/.relay-secret.json
+app/src/main/java/com/sonam/magicsortagent/RelayConfig.kt
+relay/.hook-state.json
