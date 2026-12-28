@@ -1476,6 +1476,73 @@ fun main(args: Array<String>) {
                 g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
                 g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.HEALED_DOWN &&
                 g.knownTotal == 8)
+        // v0.18 heal-up (relay 1878-1908): racks drop 2->0 on an
+        // accepted 8-bottle read, then the unlocked 11-bottle board
+        // arrives racks=0 — unexplained, but persistent. 4th
+        // consecutive same-count read accepts as phase increase.
+        val h = BoardTotalGuard.Tracker()
+        check("guard heal-up setup: establish 8/racks2, racks drop on FULL",
+            h.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                h.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.ESTABLISH &&
+                h.assess(8, 0, 0, false) == BoardTotalGuard.Verdict.FULL &&
+                h.knownTotal == 8)
+        check("guard unexplained 11 rejected first 3 reads",
+            h.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
+                h.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
+                h.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
+                h.knownTotal == 8)
+        check("guard heal-up accepts persistent 11 on 4th read",
+            h.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.PHASE_INCREASE &&
+                h.knownTotal == 11)
+        // A FULL read in between resets the streak (phantom frames
+        // interleaved with real reads never accumulate to heal-up).
+        val h2 = BoardTotalGuard.Tracker()
+        h2.assess(8, 0, 0, false); h2.assess(8, 0, 0, false)
+        check("guard heal-up streak resets on FULL",
+            h2.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
+                h2.assess(8, 0, 0, false) == BoardTotalGuard.Verdict.FULL &&
+                h2.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
+                h2.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
+                h2.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
+                h2.knownTotal == 8)
+        ColorRegistry.reset()
+    }
+
+    // ---- v0.18 Level 179 pale sacks + narrow cabinet ----
+    run {
+        ColorRegistry.reset()
+        val r179 = readFixture("board-level179.png")
+        println("179 note: ${r179.note}")
+        r179.bottles.forEachIndexed { i, b ->
+            println("179 bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+                "locked=${b.bottle?.locked} unlock=${b.bottle?.unlockColor?.let { Palette.name(it) }} ${b.note}")
+        }
+        r179.obstacles.forEach { o -> println("179 obstacle ${o.kind} ${o.note}") }
+        check("179 board", r179.screen == ScreenKind.BOARD, r179.note)
+        check("179 bottles=10 (8 normal + 2 covered)",
+            r179.bottles.size == 10, "got ${r179.bottles.size}")
+        check("179 covered=2 pale sacks",
+            r179.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 2)
+        check("179 racks=2 cabinets",
+            r179.obstacles.count { it.kind == ObjectKind.RACK } == 2,
+            "got ${r179.obstacles.count { it.kind == ObjectKind.RACK }}")
+        check("179 ad=1", r179.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1)
+        check("179 cabinet targets yellow+pink",
+            r179.targetColors.toSet() == setOf(Palette.YELLOW, Palette.PINK),
+            "targets=${r179.targetColors.map { Palette.name(it) }}")
+        check("179 sack targets purple+brown",
+            r179.sackTargets.toSet() == setOf(Palette.PURPLE, Palette.BROWN),
+            "sackTargets=${r179.sackTargets.map { Palette.name(it) }}")
+        check("179 sacks never tappable",
+            r179.bottles.filter { it.kind == ObjectKind.COVERED_BOTTLE }
+                .none { it.tappable })
+        val plan179 = BoardConsensus.planningBoard(r179)
+        val pp179 = Solver.planProgress(plan179,
+            (r179.targetColors + r179.sackTargets).toSet())
+        check("179 planner exists, no sack source/dest",
+            pp179 != null && !plan179.bottles[pp179.move.from].locked &&
+                !plan179.bottles[pp179.move.to].locked,
+            "move=${pp179?.move}")
         ColorRegistry.reset()
     }
 

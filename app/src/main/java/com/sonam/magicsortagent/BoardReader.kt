@@ -90,6 +90,8 @@ data class BoardReading(
     val note: String,
     /** Rack medallion colors (planner targets), empty if unreadable. */
     val targetColors: List<Int> = emptyList(),
+    /** Covered-sack icon unlock colors (v0.18). */
+    val sackTargets: List<Int> = emptyList(),
     /** Per-bottle per-layer confidence 0..1 (v0.9 consensus agreement;
      *  empty = single-frame read, treat as confident). Low-confidence
      *  layers are handed to the planner as UNKNOWN, not hard facts. */
@@ -175,6 +177,7 @@ object Palette {
         val lock = if (b.locked) " locked" else ""
         val clay = if (b.sinkOnly) " clay(cap=${b.capacity},pour-in-only)" else ""
         val key = if (b.hasKey) " key@layer${b.keyLayer}" else ""
+        val unlock = b.unlockColor?.let { " unlock=${name(it)}" } ?: ""
         "[$i] ${b.layers.joinToString(" ") { name(it) }.ifEmpty { "(empty)" }}$tag$lock$clay$key"
     }.joinToString("\n")
 
@@ -357,7 +360,7 @@ object LiveCalibration {
     @Volatile var paletteMaxScore: Double = 85.0
     @Volatile var sampleShiftFrac: Float = 0.0f
     @Volatile var clusterMergeScore: Double = 55.0
-    @Volatile var interTapMs: Long = 400
+    @Volatile var interTapMs: Long = 250
     @Volatile var tapDurationMs: Long = 95
     @Volatile var frameEverySec: Long = 15
 
@@ -959,6 +962,9 @@ object BoardConsensus {
                     LayerSanitizer.sanitize(layers, sinkOnly).toMutableList(),
                     capacity, onlyColor = tag, locked = locked,
                     sinkOnly = sinkOnly,
+                    unlockColor = objs.mapNotNull { it.bottle?.unlockColor }
+                        .groupingBy { it }.eachCount()
+                        .maxByOrNull { it.value }?.key,
                     keyLayer = objs.mapNotNull {
                         it.bottle?.keyLayer?.takeIf { k -> k >= 0 } }
                         .groupingBy { it }.eachCount()
@@ -971,6 +977,7 @@ object BoardConsensus {
         val targets = group.flatMap { it.targetColors }
             .groupingBy { it }.eachCount()
             .filter { it.value * 2 >= n }.keys.toList()
+        val sackTargets = bottles.mapNotNull { it.bottle?.unlockColor }.distinct()
         val obstacles = group.maxByOrNull { it.obstacles.size }!!.obstacles
         val allConf = layerConf.flatten()
         val confidence = if (allConf.isEmpty()) 1.0 else allConf.average()
@@ -980,10 +987,12 @@ object BoardConsensus {
             "empty=${bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE }} " +
             "racks=${obstacles.count { it.kind == ObjectKind.RACK }} " +
             "ad=${obstacles.count { it.kind == ObjectKind.AD_BOTTLE }}" +
-            if (targets.isNotEmpty())
-                " targets=${targets.joinToString(",") { Palette.name(it) }}" else ""
+            (if (targets.isNotEmpty())
+                " targets=${targets.joinToString(",") { Palette.name(it) }}" else "") +
+            if (sackTargets.isNotEmpty())
+                " sackTargets=${sackTargets.joinToString(",") { Palette.name(it) }}" else ""
         return BoardReading(ScreenKind.BOARD, board, bottles, obstacles,
-            note, targets, layerConf, confidence,
+            note, targets, sackTargets, layerConf, confidence,
             complete = group.all { it.complete })
     }
 
@@ -1075,6 +1084,16 @@ object BoardTotalGuard {
      *  - If complete reads then consistently show a lower count
      *    with racks unchanged, the total heals DOWN to that modal
      *    count after 3 consistent reads (phantom raise recovery).
+     *  - Heal UP (v0.18, relay 1878-1908): racks dropped 2->0 on an
+     *    accepted 8-bottle read, THEN the unlocked 11-bottle board
+     *    appeared with racks already 0 — no longer "dropped", pour
+     *    had not completed a bottle, so every read was
+     *    UNEXPLAINED_INCREASE and settle loops spun until Sonam
+     *    restarted by hand (fresh read then accepted 11). An
+     *    unexplained increase at the SAME count for 4 consecutive
+     *    reads (~2s of settled frames) is a real unlock whose
+     *    cause the guard missed, not an animation phantom; accept
+     *    it as PHASE_INCREASE. Heal-down still repairs it if wrong.
      *  Pure logic for JVM tests; Executor owns one instance. */
     class Tracker {
         var knownTotal = -1; private set
@@ -1085,12 +1104,15 @@ object BoardTotalGuard {
         private var lowerCount = -1
         private var lowerReads = 0
         private var racksBeforeIncrease = -1
+        private var unexplainedCount = -1
+        private var unexplainedReads = 0
 
         fun reset() {
             knownTotal = -1; knownCompleted = 0; knownRacks = -1
             pendingCount = -1; pendingReads = 0
             lowerCount = -1; lowerReads = 0
             racksBeforeIncrease = -1
+            unexplainedCount = -1; unexplainedReads = 0
         }
 
         /** Feed one BOARD read; returns verdict. Acceptable
@@ -1111,6 +1133,7 @@ object BoardTotalGuard {
             }
             if (count < knownTotal) {
                 pendingCount = -1; pendingReads = 0
+                unexplainedCount = -1; unexplainedReads = 0
                 // Heal-down: consistent lower count, racks unchanged
                 // from the accepted state => the raise was phantom
                 // (cabinet/animation split), real total is modal.
@@ -1134,6 +1157,7 @@ object BoardTotalGuard {
                 return Verdict.COMPLETED_REGRESSION
             if (count == knownTotal) {
                 pendingCount = -1; pendingReads = 0
+                unexplainedCount = -1; unexplainedReads = 0
                 knownCompleted = maxOf(knownCompleted, completed)
                 knownRacks = racksRead
                 return Verdict.FULL
@@ -1143,8 +1167,24 @@ object BoardTotalGuard {
             if (!(racksDropped || explainedIncrease) ||
                 count - knownTotal > 6) {
                 pendingCount = -1; pendingReads = 0
-                return Verdict.UNEXPLAINED_INCREASE
+                // Heal-up consensus (v0.18): same unexplained count
+                // 4 reads running = real unlock, missed cause.
+                if (count - knownTotal > 6) {
+                    unexplainedCount = -1; unexplainedReads = 0
+                    return Verdict.UNEXPLAINED_INCREASE
+                }
+                if (count == unexplainedCount) unexplainedReads++
+                else { unexplainedCount = count; unexplainedReads = 1 }
+                if (unexplainedReads < 4)
+                    return Verdict.UNEXPLAINED_INCREASE
+                racksBeforeIncrease = knownRacks
+                knownTotal = count
+                knownCompleted = maxOf(knownCompleted, completed)
+                knownRacks = racksRead
+                unexplainedCount = -1; unexplainedReads = 0
+                return Verdict.PHASE_INCREASE
             }
+            unexplainedCount = -1; unexplainedReads = 0
             if (count == pendingCount) pendingReads++
             else { pendingCount = count; pendingReads = 1 }
             if (pendingReads < 2) return Verdict.PENDING_INCREASE
@@ -1204,12 +1244,15 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         }
         val board = Board(bottles.map { it.bottle!! })
         val targets = obstacles.flatMap { it.targetColors }.distinct()
+        val sackTargets = bottles.mapNotNull { it.bottle?.unlockColor }.distinct()
         val note = "bottles=${bottles.size} covered=${bottles.count { it.kind == ObjectKind.COVERED_BOTTLE }} " +
             "empty=${bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE }} " +
             "racks=${obstacles.count { it.kind == ObjectKind.RACK }} " +
             "ad=${obstacles.count { it.kind == ObjectKind.AD_BOTTLE }}" +
-            if (targets.isNotEmpty()) " targets=${targets.joinToString(",") { Palette.name(it) }}" else ""
-        return BoardReading(ScreenKind.BOARD, board, bottles, obstacles, note, targets)
+            (if (targets.isNotEmpty()) " targets=${targets.joinToString(",") { Palette.name(it) }}" else "") +
+            if (sackTargets.isNotEmpty()) " sackTargets=${sackTargets.joinToString(",") { Palette.name(it) }}" else ""
+        return BoardReading(ScreenKind.BOARD, board, bottles, obstacles, note, targets,
+            sackTargets = sackTargets)
     }
 
     /** Home: purple bottom nav bar + big purple Level button above it. */
@@ -1557,7 +1600,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             // medallion; a colored padlock (purple/pink) hangs center.
             // Vote by hue over the cabinet interior: purple padlock
             // hue ~255-295, pink ~300-345; wood/gold are hue <60.
-            var purpleVotes = 0; var pinkVotes = 0
+            var purpleVotes = 0; var pinkVotes = 0; var yellowVotes = 0
             var yy = c.top + (c.bottom - c.top) / 4
             while (yy < c.bottom - (c.bottom - c.top) / 8) {
                 var xx = c.left + (c.right - c.left) / 5
@@ -1570,15 +1613,19 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                     if (sat > 0.35 && maxOf(r, g, b) > 80) {
                         if (hue in 250.0..298.0 && b > r) purpleVotes++
                         else if (hue in 300.0..348.0 && r > g + 30) pinkVotes++
+                        else if (hue in 32.0..62.0 && r > 170 && g > 120 && b < 110)
+                            yellowVotes++
                     }
                     xx += 3
                 }
                 yy += 3
             }
-            if (purpleVotes > 120 && purpleVotes > pinkVotes * 1.4)
-                targets.add(Palette.PURPLE)
-            else if (pinkVotes > 120 && pinkVotes > purpleVotes * 1.4)
-                targets.add(Palette.PINK)
+            val padlockVotes = listOf(
+                Palette.PURPLE to purpleVotes, Palette.PINK to pinkVotes,
+                Palette.YELLOW to yellowVotes).sortedByDescending { it.second }
+            if (padlockVotes[0].second > 80 &&
+                padlockVotes[0].second > padlockVotes[1].second * 1.4)
+                targets.add(padlockVotes[0].first)
         }
         return targets.distinct()
     }
@@ -1658,7 +1705,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         // often bottom), and near-black fraction (hidden "?" layers).
         val thirdTotal = IntArray(3); val thirdBrightPurple = IntArray(3)
         val thirdGold = IntArray(3); val thirdDark = IntArray(3)
-        var brightPurple = 0; var dark = 0
+        var brightPurple = 0; var dark = 0; var palePink = 0; var wood = 0
         var y = c.top + ch / 8
         while (y < c.bottom - ch / 20) {
             val third = when {
@@ -1685,6 +1732,14 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 if (hue in 32.0..58.0 && sat > 0.50 && r > 115) {
                     gold++; thirdGold[third]++ // yellow/gold tag or medallion
                 }
+                // Pale-pink sack fabric (v0.18, Level 179): rgb
+                // ~245,200,205, low saturation, r>=b>g. Pink LIQUID
+                // is saturated (254,112,216) and never matches.
+                if (r > 205 && g > 160 && b > 165 && r >= b && b >= g - 12 &&
+                    sat < 0.28) palePink++
+                // Cabinet wood (v0.18): tan planks rgb ~240,190,140.
+                if (r > 180 && g in 75..195 && b < 190 && r > g + 35 &&
+                    g > b + 15) wood++
                 // Liquid-ish pixel (v0.12 speed): saturated + far from
                 // background. The old per-pixel Palette.match over
                 // every interior sample was a major read cost and
@@ -1727,6 +1782,57 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             if (bottomTotal == 0) 0f else bottomPurple.toFloat() / bottomTotal
         val liquidFrac = if (total == 0) 0f else liquid.toFloat() / total
 
+        val palePinkFrac = if (total == 0) 0f else palePink.toFloat() / total
+        val woodFrac = if (total == 0) 0f else wood.toFloat() / total
+        // Narrow padlocked cabinet (v0.18, Level 179): one cabinet
+        // is bottle-width, so the wide-rack test missed it and it
+        // entered the model as a bottle (11 bottles, racks=1).
+        // Wood planks full-height + padlock vote = rack, never tap.
+        if (!forceLiquid && woodFrac > 0.38f && ch > medianH * 1.12) {
+            val targets = readRackTargets(c, px)
+            return DetectedObject(ObjectKind.RACK, c.left, c.top, c.right, c.bottom,
+                note = "narrow cabinet wood=${"%.2f".format(woodFrac)} " +
+                    "targets=${targets.joinToString(",") { Palette.name(it) }}: never tap",
+                targetColors = targets)
+        }
+        // Pale-pink covered sack (v0.18, Level 179): fabric sack
+        // with a colored bottle icon center; liquid peeks at the
+        // base. Old purple-fabric sack test missed it entirely
+        // (covered=0), so the planner poured FROM the sack base
+        // peek in a red cycle. Icon color = unlock target.
+        if (!forceLiquid && palePinkFrac > 0.40f) {
+            val iconVotes = HashMap<Int, Double>()
+            var iy = c.top + ch * 34 / 100
+            while (iy < c.top + ch * 66 / 100) {
+                var ix = c.left + cw * 30 / 100
+                while (ix < c.right - cw * 30 / 100) {
+                    val col = px(ix, iy)
+                    val r = (col shr 16) and 0xFF
+                    val g = (col shr 8) and 0xFF
+                    val b = col and 0xFF
+                    val satI = saturation(r, g, b)
+                    if (satI > 0.30f && maxOf(r, g, b) > 60) {
+                        val m = Palette.match(r, g, b, 80.0)
+                        if (m.id < 100 && m.id != 12 && m.score <= 80.0)
+                            iconVotes[m.id] = (iconVotes[m.id] ?: 0.0) +
+                                satI * (1.0 - m.score / 160.0)
+                    }
+                    ix += 3
+                }
+                iy += 3
+            }
+            val unlock = iconVotes.maxByOrNull { it.value }
+                ?.takeIf { it.value > 3.0 }?.key
+            val ev = "palePink=${"%.2f".format(palePinkFrac)} " +
+                "iconVotes=${iconVotes.entries.sortedByDescending { it.value }
+                    .joinToString(",") { Palette.name(it.key) + "=" + "%.1f".format(it.value) }}"
+            return DetectedObject(ObjectKind.COVERED_BOTTLE, c.left, c.top, c.right, c.bottom,
+                bottle = Bottle(List(cal.capacity) { UNKNOWN }, cal.capacity,
+                    locked = true, unlockColor = unlock),
+                note = "pale covered sack unlock=${Palette.name(unlock ?: UNKNOWN)}: " +
+                    "locked, never source/destination [$ev]",
+                lockConfidence = 0.95, sackEvidence = ev)
+        }
         // Covered sack (v0.10 positive evidence): purple+dark+gold is
         // NOT enough — live v0.9 bottle [?,yellow,?,purple] passed the
         // old test (dark "?" layers count purple-hue, yellow layer

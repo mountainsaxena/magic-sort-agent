@@ -675,6 +675,134 @@ fun main() {
             pp != null && pp.move.from == 0, "move=${pp?.move}")
     }
 
+    // ---- v0.18 reveal gamble (relay 1741-1752, game_no_moves) ----
+    // Exact pre-fatal board: planner poured forest 0->1 into the
+    // sole empty, leaving zero legal moves hinging on the revealed
+    // "?" matching a usable top; it didn't -> No Available Moves.
+    // Green 7->1 instead exposes known light-blue with a guaranteed
+    // clay pour. Reveal-pending + no moves must not count as
+    // surviving, and the gamble line must be flagged dying.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(UNKNOWN, 8, UNKNOWN, 17)),       // ? LB ? forest
+            Bottle(emptyList()),
+            Bottle(listOf(1, 5, 4, 4)),                    // yellow purple blue blue
+            Bottle(listOf(UNKNOWN, 16, 2, 2), keyLayer = 1), // ? slate(key) orange orange
+            Bottle(listOf(3, 3, 3, 3, 3), capacity = 10,
+                onlyColor = 3, sinkOnly = true),           // red clay
+            Bottle(listOf(8, 8, 8, 8, 8, 8, 8), capacity = 10,
+                onlyColor = 8, sinkOnly = true),           // light-blue clay
+            Bottle(listOf(17, 1, 1, 7)),                   // forest yellow yellow green
+            Bottle(listOf(3, 16, 8, 7))))                  // red slate LB green
+        val pp = Solver.planProgress(board, setOf(5, 6))
+        check("reveal gamble: planner does not spend empty on forest 0->1",
+            pp != null && !(pp.move.from == 0 && pp.move.to == 1),
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("reveal gamble: chosen move keeps a known legal move",
+            pp != null && Solver.legalMoves(
+                Solver.apply(board, pp.move)).isNotEmpty(),
+            "move=${pp?.move}")
+        val forestAlt = pp?.alternatives?.firstOrNull {
+            it.move.from == 0 && it.move.to == 1 }
+        check("reveal gamble: forest line flagged all-lines-die",
+            forestAlt != null && forestAlt.reasons.any {
+                it.contains("all lines die") },
+            "forestAlt=$forestAlt")
+    }
+
+    // ---- v0.18 anti-loop + sack unlock target ----
+    run {
+        // Red cycle board: 9->4 then 4->3 completes red, yet the
+        // read board repeats; history must exclude the looping move.
+        val board = Board(listOf(
+            Bottle(listOf(3, 3, 3)),          // 0 red x3
+            Bottle(listOf(3)),                // 1 red x1
+            Bottle(listOf(4, 4, 2)),          // 2 blue blue orange
+            Bottle(listOf(2, 2, 4)),          // 3 orange orange blue
+            Bottle(emptyList())))
+        val loopAfter = Solver.apply(board, Move(1, 0, 1, 3)).canonical()
+        val pp = Solver.planProgress(board, history = setOf(loopAfter))
+        check("anti-loop: history state move excluded",
+            pp != null && !(pp.move.from == 1 && pp.move.to == 0),
+            "move=${pp?.move}")
+        val ppF = Solver.planProgress(board, forbidden = setOf(1 to 0))
+        check("anti-loop: forbidden pair excluded",
+            ppF != null && !(ppF.move.from == 1 && ppF.move.to == 0),
+            "move=${ppF?.move}")
+        // Sack unlock: completing purple (icon color) beats red.
+        val sackBoard = Board(listOf(
+            Bottle(listOf(5, 5, 5)),
+            Bottle(listOf(5)),
+            Bottle(listOf(3, 3, 3)),
+            Bottle(listOf(3)),
+            Bottle(List(4) { UNKNOWN }, locked = true, unlockColor = 5),
+            Bottle(emptyList())))
+        val ppS = Solver.planProgress(sackBoard)
+        check("sack unlock: completes icon color purple first",
+            ppS != null && ppS.move.color == 5 && ppS.completesBottle,
+            "move=${ppS?.move} alts=${ppS?.alternatives?.map { it.move to it.score }}")
+    }
+
+    // ---- v0.18 color-count probability accounting ----
+    run {
+        // Purple fully accounted (4 visible); red 2 visible (2 left);
+        // blue 1 visible (3 left); 3 unknown slots.
+        val board = Board(listOf(
+            Bottle(listOf(5, 5, 5, 5)),
+            Bottle(listOf(3, 3, UNKNOWN, UNKNOWN)),
+            Bottle(listOf(4, UNKNOWN)),
+            Bottle(emptyList())))
+        val acct = Solver.colorAccounting(board)
+        check("accounting: fully-accounted purple excluded from hidden pool",
+            5 !in acct.remaining && 5 !in acct.distribution,
+            "remaining=${acct.remaining} dist=${acct.distribution}")
+        check("accounting: remaining red=2 blue=3",
+            acct.remaining[3] == 2 && acct.remaining[4] == 3,
+            "remaining=${acct.remaining}")
+        check("accounting: distribution proportional + sums to 1",
+            kotlin.math.abs((acct.distribution[3] ?: 0.0) - 0.4) < 1e-9 &&
+                kotlin.math.abs((acct.distribution[4] ?: 0.0) - 0.6) < 1e-9 &&
+                kotlin.math.abs(acct.distribution.values.sum() - 1.0) < 1e-9,
+            "dist=${acct.distribution}")
+        // Unknown slots beyond known remaining = unseen colors.
+        val board2 = Board(listOf(
+            Bottle(listOf(5, 5, 5, 5)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN)),
+            Bottle(emptyList())))
+        val acct2 = Solver.colorAccounting(board2)
+        check("accounting: excess unknowns are NEW_COLOR, not purple",
+            acct2.distribution.keys == setOf(Solver.NEW_COLOR),
+            "dist=${acct2.distribution}")
+        // Clay color totals capacity, not 4.
+        val board3 = Board(listOf(
+            Bottle(List(6) { 6 }, capacity = 10, onlyColor = 6, sinkOnly = true),
+            Bottle(listOf(6, 6, UNKNOWN)),
+            Bottle(emptyList())))
+        val acct3 = Solver.colorAccounting(board3)
+        check("accounting: clay pink remaining = 10-8 = 2",
+            acct3.remaining[6] == 2, "remaining=${acct3.remaining}")
+        // Reveal scoring uses distribution: revealing an unknown
+        // whose pool matches a gathered color scores higher than
+        // the same reveal when that color is fully accounted.
+        val gathered = Board(listOf(
+            Bottle(listOf(3, 3, 3)),
+            Bottle(listOf(UNKNOWN, 4)),
+            Bottle(emptyList())))
+        val accounted = Board(listOf(
+            Bottle(listOf(3, 3, 3, 3)),
+            Bottle(listOf(UNKNOWN, 4)),
+            Bottle(emptyList())))
+        val revealMove = Move(1, 2, 1, 4)
+        val adjGathered = Solver.transitionAdjustment(
+            gathered, revealMove, Solver.apply(gathered, revealMove))
+        val adjAccounted = Solver.transitionAdjustment(
+            accounted, revealMove, Solver.apply(accounted, revealMove))
+        check("accounting: reveal entropy differs by pool",
+            Solver.hiddenEntropy(gathered) != Solver.hiddenEntropy(accounted) ||
+                adjGathered != adjAccounted,
+            "entropy g=${Solver.hiddenEntropy(gathered)} a=${Solver.hiddenEntropy(accounted)} adj g=$adjGathered a=$adjAccounted")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

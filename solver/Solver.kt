@@ -23,7 +23,10 @@ data class Bottle(
     // Key layer (v0.16, Level 177): a key glyph sits inside one
     // layer; pouring that layer out presumably unlocks a padlocked
     // cabinet. keyLayer = index from bottom, -1 = no key read.
-    val keyLayer: Int = -1
+    val keyLayer: Int = -1,
+    // Sack unlock target (v0.18, Level 179): covered sack's bottle
+    // icon color; completing that color presumably unlocks it.
+    val unlockColor: Int? = null
 ) {
     val hasKey get() = keyLayer in layers.indices
     val isEmpty get() = layers.isEmpty()
@@ -61,7 +64,7 @@ data class Board(val bottles: List<Bottle>) {
     fun isGoal(): Boolean = bottles.all { it.isEmpty || it.isComplete }
     /** Canonical form for visited-set: bottle order (and empty-bottle identity) ignored. */
     fun canonical(): String = bottles.map {
-        "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}|${if (it.sinkOnly) 1 else 0}|${it.keyLayer}"
+        "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}|${if (it.sinkOnly) 1 else 0}|${it.keyLayer}|${it.unlockColor ?: -9}"
     }.sorted().joinToString(";")
     override fun toString(): String = bottles.mapIndexed { i, b ->
         val tag = b.onlyColor?.let { " tag=$it" } ?: ""
@@ -232,6 +235,62 @@ object Solver {
         val alternatives: List<ScoredMove> // best-first, includes chosen move
     )
 
+    /** Color-count accounting (v0.18, Sonam: probability arms).
+     *  Each normal color totals 4 layers; a clay sink color totals
+     *  its capacity. Visible layers are counted; remaining =
+     *  expected - visible is the hidden pool that unknown layers
+     *  ("?", sack contents, rack contents) can still contain.
+     *  A fully-accounted color (remaining 0) is NEVER assumed
+     *  hidden. If unknown slots exceed total remaining, the excess
+     *  is colors not yet seen at all (key NEW_COLOR). */
+    const val NEW_COLOR = -2
+    data class ColorAccounting(
+        val visible: Map<Int, Int>,
+        val remaining: Map<Int, Int>,
+        val unknownSlots: Int,
+        val distribution: Map<Int, Double> // over hidden slot colors
+    )
+    fun colorAccounting(board: Board): ColorAccounting {
+        val visible = HashMap<Int, Int>()
+        var unknownSlots = 0
+        val clayCap = HashMap<Int, Int>()
+        for (b in board.bottles) {
+            if (b.locked) { unknownSlots += b.capacity; continue }
+            for (c in b.layers) {
+                if (c == UNKNOWN) unknownSlots++
+                else visible[c] = (visible[c] ?: 0) + 1
+            }
+            if (b.sinkOnly) b.top?.takeIf { it != UNKNOWN }
+                ?.let { clayCap[it] = maxOf(clayCap[it] ?: 0, b.capacity) }
+        }
+        val remaining = HashMap<Int, Int>()
+        for ((c, v) in visible) {
+            val unit = clayCap[c] ?: 4
+            var expected = unit
+            while (expected < v) expected += unit
+            val rem = expected - v
+            if (rem > 0) remaining[c] = rem
+        }
+        val knownRemaining = remaining.values.sum()
+        val weights = HashMap<Int, Double>()
+        for ((c, rem) in remaining) weights[c] = rem.toDouble()
+        if (unknownSlots > knownRemaining)
+            weights[NEW_COLOR] = (unknownSlots - knownRemaining).toDouble()
+        val totalW = weights.values.sum()
+        val dist = if (totalW <= 0) emptyMap()
+            else weights.mapValues { it.value / totalW }
+        return ColorAccounting(visible, remaining, unknownSlots, dist)
+    }
+    /** Normalized entropy 0..1 of hidden-color distribution:
+     *  high = reveal is high-information. */
+    fun hiddenEntropy(board: Board): Double {
+        val dist = colorAccounting(board).distribution
+        if (dist.size <= 1) return 0.0
+        var h = 0.0
+        for (p in dist.values) if (p > 0) h -= p * kotlin.math.ln(p)
+        return h / kotlin.math.ln(dist.size.toDouble())
+    }
+
     /** Heuristic board quality. Higher is better. Locked bottles and
      *  unknown layers are neutral (unknown future), not penalized. */
     fun boardScore(board: Board, targetColors: Set<Int> = emptySet()): Double =
@@ -245,18 +304,24 @@ object Solver {
         score += completed * 1000.0
         // Extra for completing a rack-medallion target color.
         score += unlocked.count { it.isComplete && it.top in targetColors } * 250.0
+        // Sack unlock targets (v0.18): completing the icon color
+        // presumably uncovers that sack — worth more than a rack
+        // target because it reveals a whole bottle.
+        val sackTargets = board.bottles.filter { it.locked }
+            .mapNotNull { it.unlockColor }.toSet()
+        score += unlocked.count { it.isComplete && it.top in sackTargets } * 600.0
 
         // Per-color consolidation: reward gathering a color into one bottle.
         val colors = unlocked.flatMap { it.layers }.filter { it != UNKNOWN }.toSet()
         for (c in colors) {
             val best = unlocked.maxOfOrNull { b -> b.layers.count { it == c } } ?: 0
-            val w = if (c in targetColors) 22.0 else 11.0
+            val w = if (c in targetColors || c in sackTargets) 22.0 else 11.0
             score += best * best * w
             // Same-color adjacency anywhere (segments of c merged).
             var adj = 0
             for (b in unlocked) for (i in 1 until b.layers.size)
                 if (b.layers[i] == c && b.layers[i - 1] == c) adj++
-            score += adj * (if (c in targetColors) 14.0 else 7.0)
+            score += adj * (if (c in targetColors || c in sackTargets) 14.0 else 7.0)
         }
         // Strategy heuristics (v0.6, from guides + Sonam's tag rule):
         // finish one color before touching another; keep an empty bottle
@@ -313,6 +378,21 @@ object Solver {
                         score -= (b.layers.size - 1 - i) * 45.0
                 }
                 if (b.top == UNKNOWN) {
+                    // Probability arms (v0.18): value the pending
+                    // reveal by the hidden-color distribution —
+                    // entropy (information) + expected consolidation
+                    // if it matches a color already gathered.
+                    // Fully-accounted colors contribute 0 (excluded
+                    // from the pool by colorAccounting).
+                    val acct = colorAccounting(board)
+                    var expectedBest = 0.0
+                    for ((c, p) in acct.distribution) {
+                        if (c == NEW_COLOR) continue
+                        val best = unlocked.maxOfOrNull { bb ->
+                            bb.layers.count { it == c } } ?: 0
+                        expectedBest += p * best
+                    }
+                    score += expectedBest * 18.0
                     // Reveal-pending: the executor re-reads the real
                     // color before the next pour, so an unknown top is
                     // information about to arrive, not a defect. The
@@ -360,11 +440,21 @@ object Solver {
             score -= partials.count { it.free == 1 } * 35.0
             if (freeLayers <= 2) score -= 250.0
         }
-        // Dead end only if no legal move AND no reveal pending: a bottle
+        // Dead end if no legal move AND no reveal pending: a bottle
         // with UNKNOWN top will change when read again (v0.4 sim found
         // the planner refusing to pour the layer covering a "?").
-        if (unfinished && moves.isEmpty() &&
-            unlocked.none { it.top == UNKNOWN }) score -= 10000.0
+        // But no-moves + reveal pending is a GAMBLE, not safety
+        // (v0.18, relay 1741-1752): forest into the sole empty left
+        // zero legal moves hinging on the revealed "?" matching a
+        // usable top; it didn't and the game showed No Available
+        // Moves, while green into the empty exposed a known
+        // light-blue with a guaranteed clay pour. Price the gamble
+        // far below any line keeping a known legal move, far above
+        // a proven dead end (sometimes it is the only move left).
+        if (unfinished && moves.isEmpty()) {
+            if (unlocked.none { it.top == UNKNOWN }) score -= 10000.0
+            else score -= 1800.0
+        }
         // Mobility: few legal moves = fragile (whole-group rule makes
         // space scarce); prefer sequences keeping options open.
         // Stronger when no empty bottle (v0.12).
@@ -413,7 +503,17 @@ object Solver {
         // Completing now beats completing later via an empty-bottle
         // detour (beam peak alone preferred 0->empty over 0->purple x3
         // completing the rack target on the low-lock fixture).
-        if (completes) adj += 400.0
+        if (completes) adj += 800.0
+        // Completion into a no-moves + reveal-pending board is NOT
+        // the v0.18 reveal gamble: completing may unlock a sack /
+        // rack phase (new bottles), and the executor replans after
+        // the unlock — same exemption immediateDeadEnd already
+        // grants. Cancel the boardScore gamble penalty exactly.
+        if (completes && legalMoves(after).isEmpty() &&
+            after.bottles.any { !it.locked && it.top == UNKNOWN })
+            adj += 1800.0
+        if (completes && before.bottles.any {
+                it.locked && it.unlockColor == move.color }) adj += 600.0
         // Key progress (v0.16): pouring the key layer itself, or
         // uncovering it (key becomes top), likely opens a cabinet.
         if (srcBefore.hasKey &&
@@ -425,6 +525,12 @@ object Solver {
             adj += 300.0
         if (seals && !completes) {
             adj -= 1150.0
+            // Sealing unknowns whose hidden pool still holds many
+            // unaccounted layers of gathered colors is worse: those
+            // colors may be trapped under the seal (v0.18).
+            val acct = colorAccounting(before)
+            adj -= acct.remaining.values.sum() * 18.0 *
+                hiddenEntropy(before)
             // Sealing on a no-empty board is worse: no working space
             // to reopen the sealed bottle (Level 175: red into
             // ??red frees a bottle but seals two unknowns; pouring
@@ -434,7 +540,7 @@ object Solver {
         else if (dstBefore.layers.any { it == UNKNOWN } && !reveals)
             adj -= 180.0 // pours onto buried unknowns, burying deeper
         if (emptiesBefore == 0) {
-            if (reveals) adj += 280.0
+            if (reveals) adj += 280.0 + 160.0 * hiddenEntropy(before)
             if (frees) adj += 320.0
             if (!reveals && !frees && !completes) {
                 adj -= 140.0 // non-revealing consolidation, no space gained
@@ -442,7 +548,7 @@ object Solver {
                 else if (dstAfter.free == 1) adj -= 120.0
             }
         } else {
-            if (reveals) adj += 160.0
+            if (reveals) adj += 160.0 + 160.0 * hiddenEntropy(before)
             val emptiesAfter = after.bottles.count { !it.locked && it.isEmpty }
             if (emptiesAfter == 0 && !completes && !reveals) adj -= 180.0
         }
@@ -510,7 +616,8 @@ object Solver {
         history: Set<String> = emptySet(),
         maxDepth: Int = 8,
         beamWidth: Int = 300,
-        maxMillis: Long = 400
+        maxMillis: Long = 250,
+        forbidden: Set<Pair<Int, Int>> = emptySet()
     ): PartialPlan? {
         val t0 = System.currentTimeMillis()
         // Speed (v0.12, Sonam: "make it faster"): planning budget
@@ -543,7 +650,18 @@ object Solver {
             // (oscillation the game treats as no progress).
             return next.isEmpty() || next.all { it.from == m.to && it.to == m.from }
         }
-        val viable = firstMoves.filter { !immediateDeadEnd(board, it) }
+        var viable = firstMoves.filter { !immediateDeadEnd(board, it) }
+        // Anti-loop (v0.18, Level 179 red cycle 9->4, 4->3, 9->4...):
+        // a first move landing on an already-visited canonical state
+        // (history includes refinement-accepted boards) or explicitly
+        // forbidden by the executor's cycle detector is excluded
+        // whenever any alternative exists. The old -600 history
+        // penalty was outweighed by completion bonuses, so the cycle
+        // repeated until the 4-visit stop.
+        val nonLooping = viable.filter {
+            (it.from to it.to) !in forbidden &&
+                apply(board, it).canonical() !in history }
+        if (nonLooping.isNotEmpty()) viable = nonLooping
         if (viable.isEmpty()) return null
 
         data class State(val board: Board, val first: Move, val depth: Int,
@@ -557,7 +675,7 @@ object Solver {
             // value along the line; canonical key is cached in the
             // state instead of recomputed for history + dedup.
             var s = boardScore(b, targetColors, moves) - depth * 15.0 + transitionBonus
-            if (key in history) s -= 600.0
+            if (key in history) s -= 2500.0
             return s
         }
         // Survival-aware scoring (v0.10, watcher brute-force at relay
@@ -567,8 +685,14 @@ object Solver {
         // unknown top) separately from peak; a first move whose
         // lines all die inside the horizon is penalized, however
         // pretty the intermediate board looked.
+        // Reveal-pending counts as surviving only if a KNOWN legal
+        // move also remains (v0.18, relay 1741-1752): unknown top +
+        // zero legal moves is a coin flip on the revealed color,
+        // not survival — crediting it let forest->empty (dead unless
+        // "?" matched) beat green->empty (known light-blue follow-up).
         fun survivingTerminal(b: Board): Boolean =
-            b.isGoal() || b.bottles.any { !it.locked && it.top == UNKNOWN }
+            b.isGoal() || (b.bottles.any { !it.locked && it.top == UNKNOWN } &&
+                legalMoves(b).isNotEmpty())
         val bestPeakByFirst = HashMap<Move, Double>()
         val bestSurvivingByFirst = HashMap<Move, Double>()
         fun record(state: State, surviving: Boolean) {
@@ -662,10 +786,14 @@ object Solver {
             // All lines die inside horizon: heavy penalty vs any
             // surviving alternative; among dying lines, peak (with
             // depth discount = dies later / higher) still ranks.
-            val score = surviving ?: (peak - 1500.0)
+            // A completing first move is exempt: it may unlock a
+            // sack/rack phase, so its lines are not proven dead
+            // (same rule as immediateDeadEnd).
+            val score = surviving ?:
+                if (completes(board, m)) peak else (peak - 1500.0)
             ScoredMove(m, score,
                 moveReasons(board, m, apply(board, m), targetColors) +
-                    if (surviving == null)
+                    if (surviving == null && !completes(board, m))
                         listOf("WARNING: all lines die within horizon")
                     else emptyList())
         }.sortedByDescending { it.score }

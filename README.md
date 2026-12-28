@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.16)
+# Magic Sort Agent (v0.18)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -977,3 +977,80 @@ targets=purple,pink, clay red x4 + light-blue x5 cap=10, key in
 slate layer; guard sequence 8->10 animation rejected, total
 stays 8, confirmed increase raises, heal-down to modal 8.
 Fixture suite PASS, solver suite PASS.
+
+## v0.18: reveal gamble + heal-up unlock (Dec 28, 2026)
+
+Two live failures on the Level 177 board (relay 1681-1908):
+
+- **No Available Moves (relay 1741-1752)**: planner poured forest
+  into the sole empty bottle, leaving zero legal moves hinging on
+  the revealed "?" layer matching a usable top; it didn't and the
+  game ended the attempt. Green into the empty instead exposed a
+  known light-blue with a guaranteed clay pour. Root cause:
+  reveal-pending (UNKNOWN top) counted as "surviving" with no
+  gamble penalty, so the coin-flip line outscored the guaranteed
+  one. Fix: no-legal-moves + UNKNOWN top scores -1800 in
+  `boardScore`, and `survivingTerminal` requires a known legal
+  move alongside the unknown top. Completing pours are exempt
+  (may unlock a sack/rack phase — same rule as
+  `immediateDeadEnd`): the transition adjustment cancels the
+  gamble penalty and completing first moves skip the
+  all-lines-die penalty. Regression: exact relay-1741 board in
+  SolverTest; planner now picks green 7->1.
+- **Unlock stall (relay 1878-1908)**: racks dropped 2->0 on an
+  accepted 8-bottle read, then the unlocked 11-bottle board
+  appeared with racks already 0 — no longer "dropped", and the
+  pour had not completed a bottle, so every read was
+  UNEXPLAINED_INCREASE and settle loops spun until a manual
+  overlay restart (fresh read then accepted 11, play continued
+  11->14 bottles). Fix: heal-up consensus in
+  `BoardTotalGuard.Tracker` — an unexplained increase at the same
+  count for 4 consecutive reads (~2s of settled frames) is
+  accepted as PHASE_INCREASE; a FULL/drop read resets the streak,
+  and heal-down still repairs a phantom raise. Regression:
+  guard sequence in FixtureTest.
+
+Solver suite PASS, fixture suite PASS.
+
+### v0.18 addendum: Level 179 sacks, anti-loop, probability, speed
+
+Levels 177+178 beaten; Level 179 (Super Hard) stuck pouring in a red
+cycle (9->4, 4->3 completes, 9->4...). Source 9 was a pale-pink
+covered sack read as a normal bottle (covered=0); its base liquid
+peek was pourable in the model. Also one padlocked cabinet is
+bottle-width and entered the model as a bottle (11 bottles, racks=1).
+
+- **Pale sack detection**: pale-pink fabric (low saturation,
+  r>=b>g; pink liquid is saturated and never matches) = covered,
+  locked, never source/destination, base peek not a layer. Bottle
+  icon color = unlock target (purple + brown on 179); planner
+  bonuses for completing/consolidating unlock colors.
+- **Narrow cabinet**: wood planks full-height + taller than bottles
+  = rack even at bottle width; padlock vote now includes yellow.
+  179 fixture exact: bottles=10 covered=2 racks=2 ad=1
+  targets=yellow,pink sackTargets=purple,brown.
+- **Anti-loop**: first moves landing on a visited canonical state
+  (history includes refinement-accepted boards) or repeating a
+  from/to/color cycle within 6 moves are excluded when alternatives
+  exist; exact-solve first move checked against history too.
+- **Color-count probability accounting** (Sonam: mandatory this
+  iteration): each color totals 4 (clay color = capacity); visible
+  counted, remaining = hidden pool; fully-accounted colors are
+  never assumed hidden; excess unknown slots = unseen colors.
+  Unknown-top value = entropy (information) + expected
+  consolidation over the distribution; reveal bonus scales with
+  entropy; sealing penalty scales with remaining pool x entropy.
+  Tests prove fully-accounted exclusion, proportional distribution,
+  NEW_COLOR excess, clay capacity accounting, reveal scoring.
+- **Speed** (target ~1.5-2.5s/move, move_timing proves on device):
+  inter-tap 400->250ms, attempt-1 reuses loop-top reading instead
+  of a rate-limit-waiting recapture, verify first poll 650->450ms
+  (still past screenshot cache from pre-tap capture), refinement
+  consensus only when read quality <0.75, adaptive single-frame
+  threshold 0.75->0.70, consensus spacing 700->650ms, exact solve
+  cap 400->220ms, partial planner cap 400->250ms. Incomplete/
+  animation boards still never accepted.
+
+Retest: install over v0.17, resume Level 179 paused board (restart
+level in-game if red state is dead); expect covered=2 racks=2,
+no sack pours, faster move_timing totals.

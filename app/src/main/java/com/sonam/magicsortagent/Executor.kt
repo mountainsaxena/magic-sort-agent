@@ -62,6 +62,7 @@ class Executor(private val context: Context) {
     // v0.3 partial-plan loop state: visited states (loop avoidance),
     // progress tracking (stuck detection), unlock observation.
     private val history = HashSet<String>()
+    private val recentMoves = ArrayList<Triple<Int, Int, Int>>()
     private val stateVisits = HashMap<String, Int>()
     private var bestScore = Double.NEGATIVE_INFINITY
     private var movesSinceBest = 0
@@ -97,6 +98,7 @@ class Executor(private val context: Context) {
      *  fresh Start resets it. */
     private fun resetRunState() {
         history.clear()
+        recentMoves.clear()
         stateVisits.clear()
         bestScore = Double.NEGATIVE_INFINITY
         movesSinceBest = 0
@@ -378,7 +380,7 @@ class Executor(private val context: Context) {
                 if (planBoard.hasUnknown && !board.hasUnknown)
                     AgentBus.log("Low-confidence layers treated as unknown for planning " +
                         "(read conf=${"%.2f".format(reading.confidence)})")
-                val scoreNow = Solver.boardScore(planBoard, reading.targetColors.toSet())
+                val scoreNow = Solver.boardScore(planBoard, effectiveTargets(reading))
                 if (scoreNow > bestScore + 1.0) { bestScore = scoreNow; movesSinceBest = 0 }
                 else if (movesMade > 0) movesSinceBest++
                 if (movesSinceBest > 30) {
@@ -426,10 +428,17 @@ class Executor(private val context: Context) {
                     // cap, partial planner moves now and replans;
                     // a proven full solution is nice, not required.
                     when (val r = Solver.solve(planBoard,
-                        maxExpansions = 250_000, maxMillis = 400)) {
+                        maxExpansions = 120_000, maxMillis = 220)) {
                         is SolveResult.Solved -> {
-                            AgentBus.log("Solution: ${r.moves.size} moves (${r.expansions} expansions, ${r.millis}ms)")
-                            r.moves
+                            val first = r.moves.firstOrNull()
+                            if (first != null &&
+                                Solver.apply(planBoard, first).canonical() in history) {
+                                AgentBus.log("Exact solution revisits a seen state — partial planner (anti-loop)")
+                                partialPlan(planBoard, reading)
+                            } else {
+                                AgentBus.log("Solution: ${r.moves.size} moves (${r.expansions} expansions, ${r.millis}ms)")
+                                r.moves
+                            }
                         }
                         else -> {
                             AgentBus.log("Full solve unavailable ($r) — partial planner instead")
@@ -488,7 +497,13 @@ class Executor(private val context: Context) {
                     // no-change retry still guards registration.
                     val interTap = LiveCalibration.interTapMs + (attempt - 1) * 350L
                     val tapT0 = System.currentTimeMillis()
-                    val fresh = captureAndReadSingle() ?: run { stop("board unreadable before tap"); return }
+                    // v0.18 speed: attempt 1 reuses the loop-top
+                    // reading (just captured; identity objects are
+                    // its bottles) instead of a second capture that
+                    // waits out the 650ms screenshot rate limit.
+                    // Retries still take a fresh identity read.
+                    val fresh = if (attempt == 1) reading
+                        else captureAndReadSingle() ?: run { stop("board unreadable before tap"); return }
                     if (fresh.screen == ScreenKind.POPUP_NO_MOVES) {
                         stopNoMoves("before tap attempt $attempt"); return
                     }
@@ -565,14 +580,14 @@ class Executor(private val context: Context) {
                     // consensus before accepting (tolerant reading).
                     val verifyT0 = System.currentTimeMillis()
                     val acceptJump = expectedAfter.bottles[move.to].isComplete ||
-                        move.color in reading.targetColors
+                        move.color in effectiveTargets(reading)
                     var after: BoardReading? = null
                     var decision: BoardMatching.AfterPour? = null
                     var reason = ""
                     var poll = 0
                     while (poll < 6 && !stopRequested && !paused) {
                         poll++
-                        sleep(if (poll == 1) 650 else 700)
+                        sleep(if (poll == 1) 450 else 650)
                         val candidate = captureAndReadSingle(
                             acceptCountJump = acceptJump)
                         if (candidate == null) continue
@@ -619,11 +634,14 @@ class Executor(private val context: Context) {
                                 break
                             }
                             BoardMatching.AfterPour.REFINEMENT -> {
-                                // Divergence tolerated, but confirm with
-                                // consensus so an animation transient
-                                // does not become the new truth.
-                                val conf = captureAndReadAdaptive(
-                                    forceConsensus = true)
+                                // Divergence tolerated. v0.18 speed:
+                                // consensus-confirm only a shaky read;
+                                // a complete high-quality refinement
+                                // board is accepted single-frame (it
+                                // already passed total/plausibility).
+                                val conf = if (readQuality(candidate) >= 0.75) null
+                                    else captureAndReadAdaptive(
+                                        forceConsensus = true)
                                 if (conf?.board != null && conf.complete) {
                                     val (d2, why2) = BoardMatching.assessAfterPour(
                                         planBoard, expectedAfter, conf.board, move,
@@ -676,6 +694,11 @@ class Executor(private val context: Context) {
                         BoardMatching.AfterPour.VERIFIED,
                         BoardMatching.AfterPour.REFINEMENT -> {
                             movesMade++
+                            recentMoves.add(Triple(move.from, move.to, move.color))
+                            if (recentMoves.size > 24) recentMoves.removeAt(0)
+                            // Refinement boards count toward loop
+                            // detection exactly like verified ones.
+                            history.add(after.board.canonical())
                             AgentBus.log(
                                 if (decision == BoardMatching.AfterPour.VERIFIED)
                                     "Verified $move (move $movesMade, attempt $attempt): $reason"
@@ -755,7 +778,8 @@ class Executor(private val context: Context) {
     /** v0.3 uncertainty-aware partial plan: log chosen move, heuristic
      *  scores and top alternatives with reasons; return single move. */
     private fun partialPlan(board: Board, reading: BoardReading): List<Move>? {
-        val pp = Solver.planProgress(board, reading.targetColors.toSet(), history)
+        val pp = Solver.planProgress(board, effectiveTargets(reading), history,
+            forbidden = recentCycleMoves())
             ?: return null
         val alt = pp.alternatives.take(3).joinToString(" | ") { sm ->
             "${sm.move.from}->${sm.move.to} ${Palette.name(sm.move.color)}x${sm.move.amount} " +
@@ -776,6 +800,20 @@ class Executor(private val context: Context) {
                 .put("targetColors", JSONArray(reading.targetColors.map { Palette.name(it) }))
                 .put("alternatives", alt))
         return listOf(pp.move)
+    }
+
+    /** Rack/cabinet targets + sack icon unlock colors (v0.18). */
+    private fun effectiveTargets(reading: BoardReading): Set<Int> =
+        (reading.targetColors + reading.sackTargets).toSet()
+
+    /** Moves repeated in the last few pours (v0.18 cycle guard):
+     *  same from/to/color twice within 6 moves = cycle signature;
+     *  forbid that pair for the next plan if alternatives exist. */
+    private fun recentCycleMoves(): Set<Pair<Int, Int>> {
+        val recent = recentMoves.takeLast(6)
+        return recent.groupingBy { it }.eachCount()
+            .filter { it.value >= 2 }.keys
+            .map { it.first to it.second }.toSet()
     }
 
     private fun describeMoves(moves: List<Move>): String =
@@ -874,8 +912,8 @@ class Executor(private val context: Context) {
         if (!forceConsensus && first.screen == ScreenKind.BOARD &&
             first.complete && knownBottleTotal > 0 &&
             first.bottles.size == knownBottleTotal &&
-            readQuality(first) >= 0.75) return first
-        sleep(700)
+            readQuality(first) >= 0.70) return first
+        sleep(650)
         val second = captureAndReadSingle() ?: return first.also { noteAcceptedReading(it) }
         fun key(r: BoardReading) = r.screen to r.board?.canonical()
         if (key(first) == key(second) && first.complete == second.complete)
@@ -883,7 +921,7 @@ class Executor(private val context: Context) {
                 .also { noteAcceptedReading(it) }
         if (paused) return BoardConsensus.merge(listOf(first, second))
             .also { noteAcceptedReading(it) }
-        sleep(700)
+        sleep(650)
         val third = captureAndReadSingle()
             ?: return BoardConsensus.merge(listOf(first, second))
                 .also { noteAcceptedReading(it) }
@@ -991,7 +1029,7 @@ class Executor(private val context: Context) {
                                 val full = reading.copy(complete = true)
                                 if (verdict == BoardTotalGuard.Verdict.PHASE_INCREASE)
                                     AgentBus.log("Known bottle total $prevTotal -> " +
-                                        "${reading.bottles.size} (confirmed rack phase increase, 2 reads)")
+                                        "${reading.bottles.size} (confirmed phase increase)")
                                 if (verdict == BoardTotalGuard.Verdict.HEALED_DOWN)
                                     AgentBus.log("Known bottle total healed $prevTotal -> " +
                                         "${reading.bottles.size} (phantom raise; modal complete count, racks unchanged)")
