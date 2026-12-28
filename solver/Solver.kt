@@ -20,6 +20,11 @@ data class Bottle(
     val free get() = capacity - layers.size
     val top: Int? get() = layers.lastOrNull()
     val isFullSingleColor get() = layers.size == capacity && layers.distinct().size == 1 && top != UNKNOWN
+    /** Truly finished. A rope/tag bottle (onlyColor) is complete ONLY
+     *  when full of its tag color (Sonam, Dec 28: "Bottle with rope
+     *  around them only accept that color liquid"). Full of a wrong
+     *  color is not complete and must remain pourable-out. */
+    val isComplete get() = isFullSingleColor && (onlyColor == null || top == onlyColor)
     val isSingleColor get() = layers.isNotEmpty() && layers.distinct().size == 1 && top != UNKNOWN
     /** Size of the contiguous same-color group on top (0 if empty/unknown top). */
     val topGroup: Int get() {
@@ -39,7 +44,7 @@ data class Bottle(
 
 data class Board(val bottles: List<Bottle>) {
     val hasUnknown get() = bottles.any { b -> b.layers.any { it == UNKNOWN } }
-    fun isGoal(): Boolean = bottles.all { it.isEmpty || it.isFullSingleColor }
+    fun isGoal(): Boolean = bottles.all { it.isEmpty || it.isComplete }
     /** Canonical form for visited-set: bottle order (and empty-bottle identity) ignored. */
     fun canonical(): String = bottles.map {
         "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}"
@@ -74,7 +79,7 @@ object Solver {
             if (src.locked || src.isEmpty) continue
             val color = src.top ?: continue
             if (color == UNKNOWN) continue            // cannot pour a hidden layer
-            if (src.isFullSingleColor) continue       // finished bottle: never touch
+            if (src.isComplete) continue              // finished bottle: never touch (tagged-full-wrong stays pourable)
             for (j in bs.indices) {
                 if (i == j) continue
                 val dst = bs[j]
@@ -84,7 +89,8 @@ object Solver {
                 // Prune: moving a whole single-color bottle into an empty bottle
                 // changes nothing (same canonical state) — except into a tagged
                 // bottle, which can be real progress toward its required color.
-                if (dst.isEmpty && dst.onlyColor == null && src.isSingleColor) continue
+                if (dst.isEmpty && dst.onlyColor == null && src.isSingleColor &&
+                    !(src.onlyColor != null && src.top != src.onlyColor)) continue
                 val amount = minOf(src.topGroup, dst.free)
                 if (amount <= 0) continue
                 out.add(Move(i, j, amount, color))
@@ -199,10 +205,10 @@ object Solver {
     fun boardScore(board: Board, targetColors: Set<Int> = emptySet()): Double {
         var score = 0.0
         val unlocked = board.bottles.filter { !it.locked }
-        val completed = unlocked.count { it.isFullSingleColor }
+        val completed = unlocked.count { it.isComplete }
         score += completed * 1000.0
         // Extra for completing a rack-medallion target color.
-        score += unlocked.count { it.isFullSingleColor && it.top in targetColors } * 250.0
+        score += unlocked.count { it.isComplete && it.top in targetColors } * 250.0
 
         // Per-color consolidation: reward gathering a color into one bottle.
         val colors = unlocked.flatMap { it.layers }.filter { it != UNKNOWN }.toSet()
@@ -216,22 +222,50 @@ object Solver {
                 if (b.layers[i] == c && b.layers[i - 1] == c) adj++
             score += adj * (if (c in targetColors) 14.0 else 7.0)
         }
+        // Strategy heuristics (v0.6, from guides + Sonam's tag rule):
+        // finish one color before touching another; keep an empty bottle
+        // (or count free layers in half-filled bottles when none);
+        // reveal the bottle with only one unknown first; uncover "?"
+        // layers in several bottles before committing; rope/tag bottles
+        // accept ONLY their tag color and must finish full of it.
         for (b in unlocked) {
-            if (b.isSingleColor && !b.isFullSingleColor)
+            if (b.isSingleColor && !b.isComplete) {
                 score += b.layers.size * b.layers.size * 9.0  // building a bottle
+                // Finish-one-color commitment: near-complete single-color
+                // bottles are worth finishing before starting another.
+                if (b.layers.size == b.capacity - 1) score += 180.0
+                else if (b.layers.size == b.capacity - 2) score += 60.0
+            }
             score -= (b.segments - 1).coerceAtLeast(0) * 13.0 // fragmentation
             if (b.onlyColor != null) {
-                score += b.layers.count { it == b.onlyColor } * 30.0
-                score -= b.layers.count { it != UNKNOWN && it != b.onlyColor } * 60.0
+                val right = b.layers.count { it == b.onlyColor }
+                val wrong = b.layers.count { it != UNKNOWN && it != b.onlyColor }
+                // Consolidating tag color into its own bottle is progress
+                // no other bottle can substitute for; wrong colors inside
+                // must be poured out before it can ever finish.
+                score += right * 45.0 + right * right * 20.0
+                score -= wrong * 90.0
+                if (wrong == 0 && right > 0) score += 40.0 // clean tagged bottle
             }
-            // A buried unknown under a visible top is one pour from reveal.
-            if (b.layers.any { it == UNKNOWN } && b.top != UNKNOWN) score += 25.0
+            val unknowns = b.layers.count { it == UNKNOWN }
+            if (unknowns > 0) {
+                // Uncover-before-commit: each revealed layer is information.
+                score -= unknowns * 8.0
+                // Reveal-safest-first: a buried unknown under a visible
+                // top is one pour from reveal; fewest unknowns = safest.
+                if (b.top != UNKNOWN) score += 60.0 / unknowns
+            }
         }
         val empties = unlocked.count { it.isEmpty }
-        val unfinished = unlocked.any { !it.isEmpty && !it.isFullSingleColor }
+        val unfinished = unlocked.any { !it.isEmpty && !it.isComplete }
         if (unfinished) {
             score += minOf(empties, 2) * 45.0
             if (empties == 0) score -= 320.0  // no working space: danger
+            // Free-layer accounting: with no empty bottle, the free
+            // layers in half-filled bottles ARE the working space.
+            val freeLayers = unlocked.filter { !it.isComplete }.sumOf { it.free }
+            score += minOf(freeLayers, 8) * 6.0
+            if (freeLayers <= 2) score -= 150.0
         }
         // Dead end only if no legal move AND no reveal pending: a bottle
         // with UNKNOWN top will change when read again (v0.4 sim found
@@ -245,17 +279,26 @@ object Solver {
                             targetColors: Set<Int>): List<String> {
         val r = ArrayList<String>()
         val dstAfter = after.bottles[move.to]
-        if (dstAfter.isFullSingleColor && !before.bottles[move.to].isFullSingleColor)
+        if (dstAfter.isComplete && !before.bottles[move.to].isComplete)
             r.add("completes bottle ${move.to}" +
                 if (move.color in targetColors) " (rack target)" else " (may unlock sack)")
         if (before.bottles[move.to].isEmpty) r.add("uses an empty bottle")
         else r.add("consolidates color ${move.color} x${move.amount} onto matching top")
-        if (after.bottles[move.from].top == UNKNOWN) r.add("reveals hidden layer")
+        if (before.bottles[move.to].onlyColor == move.color)
+            r.add("into its rope/tag bottle (only accepts this color)")
+        if (before.bottles[move.from].onlyColor != null &&
+            move.color != before.bottles[move.from].onlyColor)
+            r.add("empties wrong color out of rope/tag bottle ${move.from}")
+        if (after.bottles[move.from].top == UNKNOWN) {
+            val unknowns = before.bottles[move.from].layers.count { it == UNKNOWN }
+            r.add("reveals hidden layer (bottle had $unknowns unknown" +
+                (if (unknowns == 1) " — safest reveal)" else "s)"))
+        }
         if (after.bottles[move.from].isEmpty && !before.bottles[move.from].isEmpty)
             r.add("frees bottle ${move.from}")
         if (move.color in targetColors) r.add("rack target color")
         if (after.bottles.count { !it.locked && it.isEmpty } == 0 &&
-            after.bottles.any { !it.locked && !it.isEmpty && !it.isFullSingleColor })
+            after.bottles.any { !it.locked && !it.isEmpty && !it.isComplete })
             r.add("WARNING: leaves no empty bottle")
         return r
     }
@@ -285,14 +328,14 @@ object Solver {
         val before = boardScore(board, targetColors)
 
         fun completes(b: Board, m: Move): Boolean =
-            apply(b, m).bottles[m.to].isFullSingleColor && !b.bottles[m.to].isFullSingleColor
+            apply(b, m).bottles[m.to].isComplete && !b.bottles[m.to].isComplete
         fun immediateDeadEnd(b: Board, m: Move): Boolean {
             val after = apply(b, m)
             // Exposing a hidden "?" layer changes the board on re-read;
             // never a proven dead end (same logic as sack-unlock completion).
             if (after.bottles[m.from].top == UNKNOWN) return false
             val unfinished = after.bottles.any {
-                !it.locked && !it.isEmpty && !it.isFullSingleColor }
+                !it.locked && !it.isEmpty && !it.isComplete }
             return unfinished && legalMoves(after).isEmpty() && !completes(b, m)
         }
         val viable = firstMoves.filter { !immediateDeadEnd(board, it) }
@@ -392,7 +435,7 @@ object Solver {
                     // treated as visible-but-unpourable) must not be stuck,
                     // unless every non-unknown bottle is already complete.
                     val stuck = legalMoves(next).isEmpty() &&
-                        next.bottles.any { !it.isEmpty && !it.isFullSingleColor && it.top != UNKNOWN }
+                        next.bottles.any { !it.isEmpty && !it.isComplete && it.top != UNKNOWN }
                     if (!stuck) {
                         val moves = ArrayList<Move>()
                         var n: Node? = Node(next, node.g + 1, node, move)

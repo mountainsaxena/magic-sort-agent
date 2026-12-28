@@ -66,6 +66,7 @@ class Executor(private val context: Context) {
     private var prevCovered = -1
     private var lastBottleCount = -1
     private var prevCompleted = -1
+    private val stuckRecoveredStates = HashSet<String>()
 
     val isRunning get() = thread?.isAlive == true && !stopRequested
 
@@ -192,7 +193,7 @@ class Executor(private val context: Context) {
                 // happens and adapt (keep consolidating/completing) either
                 // way; never assume.
                 val coveredNow = reading.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE }
-                val completedNow = board.bottles.count { !it.locked && it.isFullSingleColor }
+                val completedNow = board.bottles.count { !it.locked && it.isComplete }
                 if (prevCovered >= 0 && coveredNow < prevCovered)
                     AgentBus.log("Unlock observed: covered $prevCovered -> $coveredNow " +
                         "(completed bottles=$completedNow) — replanning with revealed bottle")
@@ -222,7 +223,7 @@ class Executor(private val context: Context) {
                 // All visible bottles done but sacks still locked: nothing
                 // legal to pour; unlock mechanic needs Sonam/HAL eyes.
                 if (coveredNow > 0 && board.bottles.all {
-                        it.locked || it.isEmpty || it.isFullSingleColor }) {
+                        it.locked || it.isEmpty || it.isComplete }) {
                     sendFrameForce("stuck-visible-complete-sacks-locked")
                     stop("stuck: visible bottles complete but $coveredNow covered sack(s) " +
                         "still locked — unlock rule not observed; frame sent to relay")
@@ -230,7 +231,7 @@ class Executor(private val context: Context) {
                 }
 
                 val override = overrideMove
-                val plan: List<Move> = if (override != null) {
+                val plan: List<Move>? = if (override != null) {
                     overrideMove = null
                     val (f, t) = override
                     if (f !in board.bottles.indices || t !in board.bottles.indices ||
@@ -258,23 +259,22 @@ class Executor(private val context: Context) {
                         }
                         else -> {
                             AgentBus.log("Full solve unavailable ($r) — partial planner instead")
-                            partialPlan(board, reading) ?: run {
-                                sendFrameForce("stuck-no-progress-move")
-                                stop("stuck: no legal progress move (full solve: $r) — frame sent to relay")
-                                return
-                            }
+                            partialPlan(board, reading)
                         }
                     }
                 } else {
                     // Uncertainty (covered sacks / hidden layers): v0.3
                     // partial planner. One progress move, re-read, replan.
                     // Never demands proof of full solvability.
-                    partialPlan(board, reading) ?: run {
-                        sendFrameForce("stuck-no-progress-move")
-                        stop("stuck: no legal progress move under uncertainty " +
-                            "(covered/hidden remain) — frame sent to relay")
-                        return
-                    }
+                    partialPlan(board, reading)
+                }
+                if (plan == null) {
+                    // Stuck recovery: fresh-frame re-read once per state
+                    // (tag misread can block the only legal move).
+                    if (tryStuckRecovery(board, reading)) continue
+                    sendFrameForce("stuck-no-progress-move")
+                    stop("stuck: no legal progress move — frame sent to relay")
+                    return
                 }
                 if (plan.isEmpty()) { stop("empty plan"); return }
                 history.add(board.canonical())
@@ -451,6 +451,27 @@ class Executor(private val context: Context) {
         } finally {
             AgentBus.running = false
         }
+    }
+
+    /** v0.6 stuck recovery: a single misread tag color can make the
+     *  only legal move illegal in the model (v0.5: red tag read slate,
+     *  red-onto-red-tagged blocked, agent stopped). Before stopping,
+     *  log every tag vote/confidence to relay and re-read a fresh
+     *  frame once per distinct board state; the loop then replans on
+     *  the new read. Never taps an illegal guess. */
+    private fun tryStuckRecovery(board: Board, reading: BoardReading): Boolean {
+        val canon = board.canonical()
+        val tags = reading.bottles.mapIndexedNotNull { i, o ->
+            if (o.tagConfidence >= 0) "bottle[$i] tag=${o.bottle?.onlyColor?.let { Palette.name(it) }} " +
+                "conf=${"%.2f".format(o.tagConfidence)} votes=[${o.tagVotes}]" else null
+        }
+        AgentBus.log("No legal progress move — tag votes: " +
+            (if (tags.isEmpty()) "(no tagged bottles)" else tags.joinToString("; ")))
+        RelayClient.event("stuck_tag_votes", tags.joinToString("; ").ifEmpty { "none" })
+        if (!stuckRecoveredStates.add(canon)) return false
+        AgentBus.log("Stuck recovery: re-reading fresh frame and replanning once")
+        sleep(900)
+        return true
     }
 
     /** v0.3 uncertainty-aware partial plan: log chosen move, heuristic

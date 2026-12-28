@@ -52,7 +52,11 @@ data class DetectedObject(
     val note: String = "",
     val samples: List<LayerSample> = emptyList(),
     /** Rack medallion target colors (RACK only). */
-    val targetColors: List<Int> = emptyList()
+    val targetColors: List<Int> = emptyList(),
+    /** Rope/tag color vote confidence 0..1 (tagged bottles; -1 = n/a). */
+    val tagConfidence: Double = -1.0,
+    /** Human-readable tag vote breakdown for relay/debug logs. */
+    val tagVotes: String = ""
 ) {
     val centerX get() = (left + right) / 2f
     val centerY get() = (top + bottom) / 2f
@@ -901,6 +905,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         var creamTag = 0
         var creamMinX = Int.MAX_VALUE; var creamMaxX = 0
         var creamMinY = Int.MAX_VALUE; var creamMaxY = 0
+        var creamSumX = 0L; var creamSumY = 0L
         var ty = c.top
         while (ty < c.top + ch / 4) {
             var tx = c.left + cw * 3 / 5
@@ -909,6 +914,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
                 if (r > 195 && g > 170 && b > 130) {
                     creamTag++
+                    creamSumX += tx; creamSumY += ty
                     if (tx < creamMinX) creamMinX = tx; if (tx > creamMaxX) creamMaxX = tx
                     if (ty < creamMinY) creamMinY = ty; if (ty > creamMaxY) creamMaxY = ty
                 }
@@ -928,58 +934,105 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 bottle = Bottle(List(cal.capacity) { UNKNOWN }, cal.capacity, locked = true),
                 note = "covered sack (tag 1): locked until uncovered")
         }
-        // Empty dark bottle.
-        if (liquidFrac < 0.12f) {
-            return DetectedObject(ObjectKind.EMPTY_BOTTLE, c.left, c.top, c.right, c.bottom,
-                bottle = Bottle(emptyList(), cal.capacity), note = "empty")
-        }
-        val samples = sampleLayers(c, px, bg)
-        val tagged = creamTag > 55
+        // Cream count scales with capture resolution (1080 live vs 944
+        // fixture gave a false tag on a corked pink bottle): normalize.
+        val tagged = creamTag > 55.0 * (cw * ch) / (130.0 * 340.0)
+        // Rope/tag color vote (v0.6). v0.5 live failure: red-tagged
+        // bottle (mostly empty, dark glass) read tag=slate, which made
+        // the only legal move (red onto red-tagged bottle) illegal in
+        // the model and the agent stopped stuck. The screenshot fixture
+        // parsed red; the live 1080x2342 capture blurred the small red
+        // icon, strong-tier votes fell below min/margin, and weak slate
+        // votes from dark neck glass (slate palette ~rgb 95,100,160)
+        // won by count. Fixes: (a) vote only near the cream-tag
+        // centroid, not the whole stray-pixel bbox; (b) weight votes by
+        // saturation x match quality instead of raw counts, so a few
+        // vivid red icon pixels outrank many dull glass pixels;
+        // (c) the ROPE around the neck is the same color signal (red
+        // rope vs slate/purple rope) — vote it too, lower weight;
+        // (d) slate (low saturation) only wins if no saturated color
+        // has meaningful weight. Confidence + breakdown are exposed
+        // for relay logging on stuck recovery.
+        var tagConfidence = -1.0
+        var tagVotes = ""
         val onlyColor = if (tagged) {
-            // Two-tier tag-color vote (v0.5): strongly saturated icon
-            // colors (red/purple) vote first — loosening the gate for
-            // slate (sat ~0.44) let dark neck/rope pixels outvote a red
-            // icon as slate. Only with no strong winner do
-            // low-saturation votes (slate) decide, tighter score gate.
-            val votesStrong = HashMap<Int, Int>()
-            val votesWeak = HashMap<Int, Int>()
-            var vy = creamMinY
-            while (vy <= creamMaxY) {
-                var vx = creamMinX
-                while (vx <= creamMaxX) {
+            val votes = HashMap<Int, Double>()
+            fun vote(r: Int, g: Int, b: Int, weight: Double) {
+                val sat = saturation(r, g, b)
+                if (maxOf(r, g, b) <= 70 || sat <= 0.30f) return
+                val m = Palette.match(r, g, b, 70.0)
+                // Exclude brown (rope/shadow), blue + light-blue (neck
+                // glass), gold (tag trim) artifacts.
+                if (m.id >= 100 || m.id == 0 || m.id == 4 || m.id == 8 || m.id == 12) return
+                if (m.score > 70.0) return
+                val w = weight * sat * (1.0 - m.score / 140.0)
+                votes[m.id] = (votes[m.id] ?: 0.0) + w
+            }
+            // Icon: around cream centroid, inside/near the cream bbox.
+            val cx = (creamSumX / creamTag).toInt()
+            val cy = (creamSumY / creamTag).toInt()
+            // Tight ellipse on the tag icon only: a broad region lets
+            // the liquid top layer vote (orange/purple tops outvoted
+            // slate/red icons in first v0.6 attempt).
+            val rx = cw * 22 / 100
+            val ry = ch * 55 / 1000
+            var vy = max(c.top, cy - ry)
+            while (vy <= min(c.bottom - 1, cy + ry)) {
+                var vx = max(c.left, cx - rx)
+                while (vx <= min(c.right - 1, cx + rx)) {
                     val col = px(vx, vy)
-                    val r = (col shr 16) and 0xFF; val g = (col shr 8) and 0xFF; val b = col and 0xFF
-                    val sat = saturation(r, g, b)
-                    if (maxOf(r, g, b) > 70 && sat > 0.32f) {
-                        val m = Palette.match(r, g, b, 70.0)
-                        // Exclude brown (rope/shadow), light-blue (neck
-                        // glass highlight), gold (tag trim) artifacts.
-                        if (m.id < 100 && m.id != 0 && m.id != 8 && m.id != 12) {
-                            if (sat > 0.60f && m.score <= 70.0)
-                                votesStrong[m.id] = (votesStrong[m.id] ?: 0) + 1
-                            if (m.score <= 50.0)
-                                votesWeak[m.id] = (votesWeak[m.id] ?: 0) + 1
-                        }
-                    }
+                    vote((col shr 16) and 0xFF, (col shr 8) and 0xFF, col and 0xFF, 1.0)
                     vx += 2
                 }
                 vy += 2
             }
-            fun winner(votes: Map<Int, Int>, minVotes: Int): Int? {
-                val ranked = votes.entries.sortedByDescending { it.value }
-                return if (ranked.isNotEmpty() && ranked[0].value >= minVotes &&
-                    (ranked.size == 1 || ranked[0].value > ranked[1].value * 1.3))
-                    ranked[0].key else null
+            // Rope: neck band above the liquid (top ~14% of bottle).
+            var ry2 = c.top
+            while (ry2 < c.top + ch * 11 / 100) {
+                var rx2 = c.left + cw / 10
+                while (rx2 < c.right - cw / 10) {
+                    val col = px(rx2, ry2)
+                    vote((col shr 16) and 0xFF, (col shr 8) and 0xFF, col and 0xFF, 0.45)
+                    rx2 += 2
+                }
+                ry2 += 2
             }
-            winner(votesStrong, 8) ?: winner(votesWeak, 8)
+            val ranked = votes.entries.sortedByDescending { it.value }
+            val total = votes.values.sum()
+            tagVotes = ranked.joinToString(",") {
+                "${Palette.name(it.key)}=${"%.1f".format(it.value)}" }
+            val saturated = ranked.filter { it.key != 16 } // not slate
+            val winner = when {
+                saturated.isNotEmpty() && saturated[0].value >= 2.0 -> saturated[0]
+                ranked.isNotEmpty() && ranked[0].value >= 2.0 -> ranked[0]
+                else -> null
+            }
+            if (winner != null && total > 0) {
+                tagConfidence = winner.value / total
+                winner.key
+            } else null
         } else null
+        // Empty dark bottle — but a rope/tag bottle emptied of wrong
+        // colors keeps its tag (it still only accepts the tag color).
+        if (liquidFrac < 0.12f) {
+            return DetectedObject(ObjectKind.EMPTY_BOTTLE, c.left, c.top, c.right, c.bottom,
+                bottle = Bottle(emptyList(), cal.capacity, onlyColor = onlyColor),
+                note = if (tagged) "empty tagged bottle onlyColor=" +
+                    "${Palette.name(onlyColor ?: UNKNOWN)} tagConf=${"%.2f".format(tagConfidence)}" +
+                    " votes=[$tagVotes]" else "empty",
+                tagConfidence = tagConfidence, tagVotes = tagVotes)
+        }
+        val samples = sampleLayers(c, px, bg)
         // Layers list is mutable and filled by resolveColors after adaptive
         // clustering across the whole frame.
         val layers = samples.map { UNKNOWN }.toMutableList()
         return DetectedObject(ObjectKind.LIQUID_BOTTLE, c.left, c.top, c.right, c.bottom,
             bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor),
-            note = if (tagged) "tagged bottle onlyColor=${Palette.name(onlyColor ?: UNKNOWN)}" else "",
-            samples = samples)
+            note = if (tagged) "tagged bottle onlyColor=${Palette.name(onlyColor ?: UNKNOWN)}" +
+                " tagConf=${"%.2f".format(tagConfidence)} votes=[$tagVotes]" else "",
+            samples = samples,
+            tagConfidence = tagConfidence,
+            tagVotes = tagVotes)
     }
 
     /** Sample layer colors bottom-to-top. Multiple columns avoiding the

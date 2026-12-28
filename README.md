@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.5)
+# Magic Sort Agent (v0.6)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -417,3 +417,46 @@ Retest: install `magicsortagent05.apk` over v0.4 (grants persist, no
 capture consent), confirm Capture "✓ accessibility screenshot (no
 prompt)", Start, switch to Magic Sort — same 12-bottle board resumes
 as-is. HAL tails relay live.
+
+## v0.6: rope/tag bottles + stuck recovery (Dec 28, 2026)
+
+v0.5 resumed the 12-bottle board, poured yellow and orange (revealing
+brown), then stopped "no legal progress move under uncertainty". The
+only legal move was red 10->6 into the red rope/tag bottle — but the
+tag had been read as slate, making that pour illegal in the model.
+Sonam: "Bottle with rope around them only accept that color liquid."
+
+Mechanics/strategy (Sonam + Apple editorial + guides): single-colour
+rope/tag bottles accept ONLY their tag colour and must finish full of
+it; wrong colours initially inside must be poured out. Finish one
+colour before touching another; keep an empty bottle, or count free
+layers in half-filled bottles when none; reveal the bottle with only
+one unknown first; uncover "?" layers in several bottles before
+committing.
+
+- **Tag detection**: weighted vote (saturation x match quality) over a
+  tight ellipse on the cream-tag icon PLUS the neck rope (same colour
+  signal, lower weight). Slate only wins with no saturated candidate —
+  dark neck glass matches slate and previously outvoted the small red
+  icon by raw count at live 1080x2342 capture scale. Cream-tag count
+  threshold normalized by bottle area (false tag on corked bottle at
+  live scale). Tag confidence + vote breakdown logged; an emptied
+  tagged bottle keeps its tag.
+- **Solver/planner**: `isComplete` requires tagged bottles full of tag
+  colour (full-of-wrong is not goal, stays pourable-out). Heuristics:
+  finish-one-colour near-complete bonus, tag-colour consolidation into
+  its own bottle, wrong-colour-in-tagged penalty, reveal-safest
+  (60/unknowns), unknown-layer information penalty, free-layer
+  accounting. Move reasons name tag/reveal logic.
+- **Stuck recovery**: no legal move -> log all tag votes/confidence to
+  relay, re-read a fresh frame once per board state and replan before
+  stopping. Never taps an illegal guess.
+
+Tests: fixture suite PASS incl. stuck board exact parse (tags red+slate,
+planner chooses 10->6 red, tag survives upscale to live 1080x2342);
+solver suite ALL PASS incl. tag-only-accepts, goal semantics, exact
+stuck state (tag=red moves, tag=slate null = v0.5 bug repro).
+
+Retest: install `magicsortagent06.apk` over v0.5 (grants persist, no
+capture consent), Start, switch to Magic Sort — same board resumes;
+first move should be red 10->6 into the red-tagged bottle.

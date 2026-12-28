@@ -309,6 +309,65 @@ fun main() {
             unlocked && revealed && board.isGoal(),
             "unlocked=$unlocked revealed=$revealed moves=$moves goal=${board.isGoal()}")
     }
+    // 21. v0.6 rope/tag bottles accept ONLY tag color (Sonam confirmed).
+    run {
+        // Wrong color into tagged bottle is illegal even onto matching
+        // top / into empty tagged bottle; tag color is legal.
+        val board = Board(listOf(
+            Bottle(listOf(3)),                       // red single
+            Bottle(listOf(1)),                       // yellow single
+            Bottle(listOf(3), onlyColor = 3),        // red-tagged
+            Bottle(emptyList(), onlyColor = 1)       // yellow-tagged empty
+        ))
+        val moves = Solver.legalMoves(board)
+        check("tag bottle rejects wrong color onto matching top",
+            moves.none { it.from == 1 && it.to == 2 }, "moves=$moves")
+        check("tag bottle accepts tag color",
+            moves.any { it.from == 0 && it.to == 2 && it.color == 3 }, "moves=$moves")
+        check("empty tag bottle rejects wrong color, accepts tag color",
+            moves.none { it.from == 0 && it.to == 3 } &&
+                moves.any { it.from == 1 && it.to == 3 }, "moves=$moves")
+        // Goal requires tagged bottle full of TAG color.
+        val wrongFull = Board(listOf(
+            Bottle(listOf(1, 1, 1, 1), onlyColor = 3), Bottle(listOf(3, 3, 3, 3))))
+        check("tagged full of wrong color is not goal/complete",
+            !wrongFull.isGoal() && !wrongFull.bottles[0].isComplete &&
+                wrongFull.bottles[0].isFullSingleColor)
+        val rightFull = Board(listOf(
+            Bottle(listOf(3, 3, 3, 3), onlyColor = 3), Bottle(listOf(1, 1, 1, 1))))
+        check("tagged full of tag color is goal", rightFull.isGoal())
+        // Wrong contents must be pourable OUT of a tagged bottle.
+        val mixed = Board(listOf(
+            Bottle(listOf(3, 3, 1, 1), onlyColor = 3),
+            Bottle(listOf(1, 1)), Bottle(emptyList())))
+        check("wrong color pourable out of tagged bottle",
+            Solver.legalMoves(mixed).any { it.from == 0 && it.color == 1 },
+            "moves=${Solver.legalMoves(mixed)}")
+        val fullWrong = Board(listOf(
+            Bottle(listOf(1, 1, 1, 1), onlyColor = 3), Bottle(emptyList())))
+        check("full-wrong tagged bottle pourable out",
+            Solver.legalMoves(fullWrong).any { it.from == 0 },
+            "moves=${Solver.legalMoves(fullWrong)}")
+    }
+    // 22. v0.6 exact stuck state (relay events 137-140): only legal
+    // progress move is red 10->6 into red-tagged bottle. With tag
+    // misread as slate (16) planner returns null — the v0.5 bug.
+    run {
+        fun stuckBoard(tag6: Int) = Board(listOf(
+            Bottle(listOf(2, 7)), Bottle(listOf(6, 6, 6, 6)),
+            Bottle(listOf(5, 5, 5, 5)), Bottle(listOf(UNKNOWN, 8, UNKNOWN, 8)),
+            Bottle(listOf(UNKNOWN, 3, 0)), Bottle(listOf(UNKNOWN, 16, UNKNOWN, 16)),
+            Bottle(listOf(3), onlyColor = tag6), Bottle(listOf(4, 4, 4, 4)),
+            Bottle(listOf(1, 1)), Bottle(listOf(0, 16, 2, 2)),
+            Bottle(listOf(1, 1, 7, 3)), Bottle(listOf(16, 8, 0, 2), onlyColor = 16)
+        ))
+        val pp = Solver.planProgress(stuckBoard(3))
+        check("stuck state planner chooses 10->6 red into red-tagged bottle",
+            pp != null && pp.move.from == 10 && pp.move.to == 6 && pp.move.color == 3,
+            "move=${pp?.move} reasons=${pp?.alternatives?.firstOrNull()?.reasons}")
+        check("stuck state with tag misread slate has no move (v0.5 bug repro)",
+            Solver.planProgress(stuckBoard(16)) == null)
+    }
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

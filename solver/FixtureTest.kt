@@ -456,6 +456,67 @@ fun main(args: Array<String>) {
         ColorRegistry.reset()
     }
 
+    // ---- v0.6: stuck board (v0.5 stopped here) ----
+    // Red-tagged bottle[6] (single red layer, mostly dark glass) read
+    // tag=slate live, blocking the only legal move 10->6 red.
+    ColorRegistry.reset()
+    val r5 = readFixture("board-level174-stuck.png")
+    println("note: ${r5.note}")
+    r5.bottles.forEachIndexed { i, b ->
+        println("stuck bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} " +
+            "tagConf=${"%.2f".format(b.tagConfidence)} votes=[${b.tagVotes}]")
+    }
+    check("stuck bottles=12 covered=0 racks=0 ad=1",
+        r5.screen == ScreenKind.BOARD && r5.bottles.size == 12 &&
+            r5.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 0 &&
+            r5.obstacles.count { it.kind == ObjectKind.RACK } == 0 &&
+            r5.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r5.note)
+    val expected5 = listOf(
+        listOf(2, 7), listOf(6, 6, 6, 6), listOf(5, 5, 5, 5),
+        listOf(UNKNOWN, 8, UNKNOWN, 8), listOf(UNKNOWN, 3, 0),
+        listOf(UNKNOWN, 16, UNKNOWN, 16), listOf(3), listOf(4, 4, 4, 4),
+        listOf(1, 1), listOf(0, 16, 2, 2), listOf(1, 1, 7, 3),
+        listOf(16, 8, 0, 2)
+    )
+    expected5.forEachIndexed { i, exp ->
+        val got = r5.bottles.getOrNull(i)?.bottle?.layers
+        check("stuck bottle[$i] layers", got == exp,
+            "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+    }
+    check("stuck tags red+slate, no false tags",
+        r5.bottles.getOrNull(6)?.bottle?.onlyColor == Palette.RED &&
+            r5.bottles.getOrNull(11)?.bottle?.onlyColor == 16 &&
+            r5.bottles.filterIndexed { i, _ -> i != 6 && i != 11 }
+                .all { it.bottle?.onlyColor == null },
+        "onlyColors=${r5.bottles.map { it.bottle?.onlyColor }} " +
+            "conf6=${r5.bottles.getOrNull(6)?.tagConfidence} votes6=[${r5.bottles.getOrNull(6)?.tagVotes}] " +
+            "conf11=${r5.bottles.getOrNull(11)?.tagConfidence} votes11=[${r5.bottles.getOrNull(11)?.tagVotes}]")
+    run {
+        val pp = Solver.planProgress(r5.board!!, r5.targetColors.toSet())
+        check("stuck parsed board planner chooses 10->6 red",
+            pp != null && pp.move.from == 10 && pp.move.to == 6 && pp.move.color == Palette.RED,
+            "move=${pp?.move} reasons=${pp?.alternatives?.firstOrNull()?.reasons}")
+        // Live capture is 1080x2342 (scale ~1.144 vs 944x2047 fixture):
+        // tag vote must survive the upscale blur that broke v0.5.
+        val img = ImageIO.read(File(dir, "board-level174-stuck.png"))
+        ColorRegistry.reset()
+        val scaled = BoardReader().read(1080, 2342) { x, y ->
+            val sx = (x * img.width / 1080).coerceIn(0, img.width - 1)
+            val sy = (y * img.height / 2342).coerceIn(0, img.height - 1)
+            img.getRGB(sx, sy)
+        }
+        println("stuck scaled1080: ${scaled.note} onlyColors=${scaled.bottles.map { it.bottle?.onlyColor }} " +
+            "conf6=${scaled.bottles.getOrNull(6)?.tagConfidence} votes6=[${scaled.bottles.getOrNull(6)?.tagVotes}]")
+        check("stuck scaled to live 1080 tag still red+slate",
+            scaled.bottles.size == 12 &&
+                scaled.bottles.getOrNull(6)?.bottle?.onlyColor == Palette.RED &&
+                scaled.bottles.getOrNull(11)?.bottle?.onlyColor == 16,
+            "onlyColors=${scaled.bottles.map { it.bottle?.onlyColor }}")
+        ColorRegistry.reset()
+    }
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
