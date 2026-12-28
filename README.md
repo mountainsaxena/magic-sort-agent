@@ -1093,3 +1093,37 @@ bright red rgb(249,38,36) matched orange).
 Retest: install over v0.18, restart Level 179 fresh, Start.
 Expect targets=yellow,pink,blue, first move blue consolidation
 exposing the key. Untested on-device.
+
+### v0.20: wood remnant exclusion, suspect-source recovery
+
+Level 179 v0.19 (relay 2978-3216): sacks/cabinets unlocked,
+bottles=13, purple + light-blue completed, then stuck pouring
+brown 8->4 (empty) with no effect x3. Bottle[8] samples were
+tan rgb(227,146,98)/(198,115,78)/(229,152,104) — a cabinet
+wood remnant read as a brown bottle with spurious tag=orange
+and key@layer2(pink). Tapping wood does nothing.
+
+- **Wood/tan exclusion** (`Palette.isWoodTan`): bright tan
+  planks (hue 15-42, value >=0.58, blue >=25% of red, g/r
+  0.42-0.74) vs brown liquid rgb(112,50,43) (dark, r=112
+  below floor) and orange/yellow liquid (blue ~0). Wood
+  never palette-matches, is masked from layer samples, key
+  scan and tag votes, and >10% wood interior classifies
+  RACK at any height (remnant is normal bottle height; the
+  old test required >1.12x median height and also matched
+  orange/yellow pixels).
+- **Suspect-source recovery**: pour no-effect twice marks
+  the source suspect/unreadable (position + layers), hard-
+  excluded as a source for the next planning cycles
+  (`Solver.planProgress excludedSources`, exact-solve first
+  move checked too), replanning an alternative instead of
+  a 3rd identical tap + stuck stop. Relay `suspect_source`.
+- Regression: wood/brown/orange/yellow/cream discrimination
+  in FixtureTest; relay-3191 board in SolverTest — bottle8
+  excluded, planner picks 6->4 brown; excluded-only-source
+  returns null (no fallback tap).
+
+Retest: install over v0.19, resume Level 179 board paused,
+restart agent. Expect wood remnant as rack/obstacle or
+suspect-excluded, alternative pour proceeds. Untested
+on-device.

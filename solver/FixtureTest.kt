@@ -1624,6 +1624,19 @@ run {
         check("settled pour verified",
             settled.first == BoardMatching.AfterPour.VERIFIED, settled.second)
     }
+    // v0.20 wood vs brown liquid discrimination (relay 3191).
+    check("wood tan samples are wood",
+        Palette.isWoodTan(227, 146, 98) && Palette.isWoodTan(198, 115, 78) &&
+            Palette.isWoodTan(229, 152, 104), "")
+    check("brown liquid rgb(112,50,43) is not wood",
+        !Palette.isWoodTan(112, 50, 43) &&
+            Palette.match(112, 50, 43).id == Palette.BROWN, "")
+    check("orange/yellow liquid not wood",
+        !Palette.isWoodTan(228, 88, 0) && !Palette.isWoodTan(253, 191, 12), "")
+    check("cream tag not wood", !Palette.isWoodTan(240, 210, 160), "")
+    check("wood never palette-matches brown",
+        Palette.match(227, 146, 98).id == UNKNOWN &&
+            Palette.match(198, 115, 78).id == UNKNOWN, "")
     ColorRegistry.reset()
 }
 

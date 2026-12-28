@@ -83,6 +83,13 @@ class Executor(private val context: Context) {
     // v0.12 speed: post-pour verified reading is reused as the next
     // main-loop reading (it IS the current board, <2s old, identity
     // re-checked before tapping) instead of a fresh consensus read.
+    // Suspect source (v0.20, relay 3191-3216): pour no-effect
+    // twice = source is wood/unreadable, not a tap problem.
+    // Excluded as source for the next planning cycles (matched
+    // by position + layers across re-reads), then cleared.
+    private data class SuspectSource(val x: Float, val y: Float,
+        val layers: List<Int>, var cyclesLeft: Int)
+    private var suspectSource: SuspectSource? = null
     private var pendingReading: BoardReading? = null
     private var pendingReadingMs: Long = 0
     // Per-move timing breakdown (v0.12) logged to relay.
@@ -106,6 +113,7 @@ class Executor(private val context: Context) {
         prevCompleted = -1
         identityFailStreak = 0
         stuckRecoveredStates.clear()
+        suspectSource = null
         overrideMove = null
         totalGuard.reset()
         lastFullReading = null
@@ -431,7 +439,10 @@ class Executor(private val context: Context) {
                         maxExpansions = 120_000, maxMillis = 220)) {
                         is SolveResult.Solved -> {
                             val first = r.moves.firstOrNull()
-                            if (first != null &&
+                            if (first != null && first.from in suspectIndices(reading)) {
+                                AgentBus.log("Exact solution starts from suspect source ${first.from} — partial planner excluding it")
+                                partialPlan(planBoard, reading)
+                            } else if (first != null &&
                                 Solver.apply(planBoard, first).canonical() in history) {
                                 AgentBus.log("Exact solution revisits a seen state — partial planner (anti-loop)")
                                 partialPlan(planBoard, reading)
@@ -739,10 +750,27 @@ class Executor(private val context: Context) {
                                 "tap may not have registered; retrying with longer waits")
                             logMoveTiming(move, movesMade + 1, attempt,
                                 tapMs, verifyMs, poll)
-                            if (attempt >= 3) {
-                                sendFrameForce("no-change-after-3-attempts")
-                                stop("stuck: pour had no effect after 3 attempts (repeated identical state) — frame sent to relay")
-                                return
+                            if (attempt >= 2) {
+                                // v0.20: two no-effect pours =
+                                // suspect source (wood remnant /
+                                // unreadable), not tap failure.
+                                // Exclude it one cycle and replan
+                                // an alternative instead of a 3rd
+                                // identical tap + stuck stop.
+                                val src = reading.bottles[move.from]
+                                suspectSource = SuspectSource(
+                                    src.centerX, src.centerY,
+                                    planBoard.bottles[move.from].layers, 3)
+                                pendingReading = null
+                                AgentBus.log("Pour no-effect x2: source ${move.from} " +
+                                    "marked suspect/unreadable at " +
+                                    "(${src.centerX.toInt()},${src.centerY.toInt()}) " +
+                                    "layers=${planBoard.bottles[move.from].layers.map { Palette.name(it) }} " +
+                                    "— excluded as source, replanning alternative")
+                                RelayClient.event("suspect_source",
+                                    "source ${move.from} no-effect x2, excluded one cycle")
+                                outcome = "identity"
+                                break
                             }
                             sleep(350)
                         }
@@ -791,12 +819,31 @@ class Executor(private val context: Context) {
         return true
     }
 
+    /** Indices matching the suspect source by position/layers. */
+    private fun suspectIndices(reading: BoardReading): Set<Int> {
+        val suspect = suspectSource ?: return emptySet()
+        return reading.bottles.indices.filter { i ->
+            val o = reading.bottles[i]
+            val dx = (o.centerX - suspect.x).toDouble(); val dy = (o.centerY - suspect.y).toDouble()
+            (dx * dx + dy * dy < 90.0 * 90.0) ||
+                (o.bottle?.layers == suspect.layers &&
+                    o.bottle?.layers?.isNotEmpty() == true)
+        }.toSet()
+    }
+
     /** v0.3 uncertainty-aware partial plan: log chosen move, heuristic
      *  scores and top alternatives with reasons; return single move. */
     private fun partialPlan(board: Board, reading: BoardReading): List<Move>? {
+        val excluded = suspectIndices(reading)
+        if (excluded.isNotEmpty())
+            AgentBus.log("Planning excluding suspect source(s) $excluded")
         val pp = Solver.planProgress(board, effectiveTargets(reading), history,
-            forbidden = recentCycleMoves())
-            ?: return null
+            forbidden = recentCycleMoves(), excludedSources = excluded)
+        suspectSource?.let {
+            it.cyclesLeft--
+            if (it.cyclesLeft <= 0) suspectSource = null
+        }
+        if (pp == null) return null
         val alt = pp.alternatives.take(3).joinToString(" | ") { sm ->
             "${sm.move.from}->${sm.move.to} ${Palette.name(sm.move.color)}x${sm.move.amount} " +
                 "score=${"%.0f".format(sm.score)} [${sm.reasons.joinToString("; ")}]"

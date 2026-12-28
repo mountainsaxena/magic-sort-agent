@@ -824,6 +824,33 @@ fun main() {
                 keyMoved.bottles[3].keyColor == null)
     }
 
+    // v0.20 relay 3191 regression: bottle8 wood remnant read
+    // [brown pink brown brown] tag=orange key; excluding it as
+    // suspect source, planner picks a legal alternative.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(16, 16)), Bottle(List(4) { 5 }),
+            Bottle(List(4) { 8 }), Bottle(listOf(6, 6, 6)),
+            Bottle(emptyList()), Bottle(listOf(4, 1, 1, 1)),
+            Bottle(listOf(16, 17, 2, 0)), Bottle(listOf(6, 0, 7)),
+            Bottle(listOf(0, 6, 0, 0), onlyColor = 2,
+                keyLayer = 2, keyColor = 6),
+            Bottle(listOf(4, 17, 0, 0)), Bottle(listOf(3, 6, 2, 7)),
+            Bottle(List(4) { UNKNOWN }, locked = true),
+            Bottle(listOf(3, 1, 3, 7))))
+        val plan = Solver.planProgress(board, setOf(7),
+            excludedSources = setOf(8))
+        check("3191 suspect bottle8 excluded, alternative chosen",
+            plan != null && plan.move.from != 8,
+            "plan=${plan?.move} alt=${plan?.alternatives}")
+        val onlySuspect = Board(listOf(
+            Bottle(listOf(0, 0)), Bottle(emptyList()),
+            Bottle(listOf(4, 4, 4, 4))))
+        check("excluded only source returns null, no fallback tap",
+            Solver.planProgress(onlySuspect,
+                excludedSources = setOf(0)) == null)
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

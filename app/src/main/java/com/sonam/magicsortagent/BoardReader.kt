@@ -212,6 +212,25 @@ object Palette {
         return chroma * 300 + hue * 0.4 + valueRatio * 35
     }
 
+    /** Cabinet wood tan (v0.20, Level 179 relay 3191): bright
+     *  tan planks rgb(227,146,98)/(198,115,78)/(229,152,104)
+     *  matched brown (chromaticity close, value ignored) and a
+     *  cabinet remnant entered the model as a brown bottle with
+     *  spurious tag/key; tapping wood pours nothing. Brown
+     *  LIQUID is dark rgb(112,50,43) value 0.44, hue ~7; wood
+     *  is bright value >=0.75, hue 15-42, blue channel >=25%
+     *  of red (orange/yellow liquid blue ~0). Cream tag cards
+     *  excluded by g/r (cream ~0.85, wood ~0.58-0.66). */
+    fun isWoodTan(r: Int, g: Int, b: Int): Boolean {
+        // Shaded plank variants rgb(154,87,61)/(184,93,66)
+        // included; brown liquid r=112 stays below the floor.
+        if (r < 145 || b < 40) return false
+        val (hue, sat, value) = hsv(r, g, b)
+        return hue in 15.0..42.0 && sat in 0.32..0.80 && value >= 0.58 &&
+            b.toDouble() / r >= 0.25 && g.toDouble() / r in 0.42..0.74 &&
+            r > g + 30 && g > b + 12
+    }
+
     data class Match(val id: Int, val score: Double, val secondScore: Double)
 
     /** Best palette match; id is synthetic hue-bucket if nothing is close
@@ -221,6 +240,7 @@ object Palette {
         // rgb(249,38,36) scored closer to orange (72.7) than red
         // (78.4) on chromaticity+value, but its hue is ~1deg vs
         // orange ~23deg. Hue decides red vs orange.
+        if (isWoodTan(r, g, b)) return Match(UNKNOWN, 999.0, 999.0)
         val (hue0, sat0, _) = hsv(r, g, b)
         if (sat0 > 0.5 && (hue0 <= 8.0 || hue0 >= 352.0) && r >= 170 && r > g * 2)
             return Match(RED, colorScore(r, g, b, rgb[RED][0], rgb[RED][1], rgb[RED][2]), 999.0)
@@ -1823,15 +1843,16 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 // is saturated (254,112,216) and never matches.
                 if (r > 205 && g > 160 && b > 165 && r >= b && b >= g - 12 &&
                     sat < 0.28) palePink++
-                // Cabinet wood (v0.18): tan planks rgb ~240,190,140.
-                if (r > 180 && g in 75..195 && b < 190 && r > g + 35 &&
-                    g > b + 15) wood++
+                // Cabinet wood: strict tan (v0.20) — old test also
+                // matched orange/yellow liquid (blue ~0).
+                if (Palette.isWoodTan(r, g, b)) wood++
                 // Liquid-ish pixel (v0.12 speed): saturated + far from
                 // background. The old per-pixel Palette.match over
                 // every interior sample was a major read cost and
                 // only fed this empty-vs-liquid fraction; exact color
                 // identity still comes from layer sampling/clustering.
-                if (sat > 0.30 && maxOf(r, g, b) > 55 &&
+                if (!Palette.isWoodTan(r, g, b) &&
+                    sat > 0.30 && maxOf(r, g, b) > 55 &&
                     Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55) liquid++
                 x += 4
             }
@@ -1874,10 +1895,15 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         // is bottle-width, so the wide-rack test missed it and it
         // entered the model as a bottle (11 bottles, racks=1).
         // Wood planks full-height + padlock vote = rack, never tap.
-        if (!forceLiquid && woodFrac > 0.38f && ch > medianH * 1.12) {
+        // v0.20: height condition dropped — a cabinet REMNANT
+        // after unlock is normal bottle height (relay 3191
+        // bottle[8] wood read as brown/tag/key, pour no-effect).
+        // Strict wood pixels never occur in liquid, so >0.18
+        // wood interior is cabinet at any height.
+        if (!forceLiquid && woodFrac > 0.10f) {
             val targets = readRackTargets(c, px)
             return DetectedObject(ObjectKind.RACK, c.left, c.top, c.right, c.bottom,
-                note = "narrow cabinet wood=${"%.2f".format(woodFrac)} " +
+                note = "cabinet/wood remnant wood=${"%.2f".format(woodFrac)} " +
                     "targets=${targets.joinToString(",") { Palette.name(it) }}: never tap",
                 targetColors = targets)
         }
@@ -1980,6 +2006,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val onlyColor = if (tagged) {
             val votes = HashMap<Int, Double>()
             fun vote(r: Int, g: Int, b: Int, weight: Double) {
+                if (Palette.isWoodTan(r, g, b)) return
                 val sat = saturation(r, g, b)
                 if (maxOf(r, g, b) <= 70 || sat <= 0.30f) return
                 val m = Palette.match(r, g, b, 70.0)
@@ -2200,6 +2227,8 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 val pb = col and 0xFF
                 // Mask cream tag pixels (tag card + medallion discs).
                 if (pr > 195 && pg > 170 && pb > 130) continue
+                // Mask cabinet wood (v0.20): never a liquid layer.
+                if (Palette.isWoodTan(pr, pg, pb)) continue
                 // Mask key-glyph pixels (v0.16, Level 177): light
                 // purple key inside a brown layer (rgb ~138,109,215;
                 // purple LIQUID is rgb 94,30,142, g<=45). Unmasked,
@@ -2359,6 +2388,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                         val pg = (col shr 8) and 0xFF
                         val pb = col and 0xFF
                         if (!(pr > 195 && pg > 170 && pb > 130) &&
+                            !Palette.isWoodTan(pr, pg, pb) &&
                             saturation(pr, pg, pb) > 0.40f &&
                             maxOf(pr, pg, pb) > 70) {
                             val m = Palette.match(pr, pg, pb, 75.0)

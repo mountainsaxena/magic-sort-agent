@@ -621,7 +621,8 @@ object Solver {
         maxDepth: Int = 8,
         beamWidth: Int = 300,
         maxMillis: Long = 250,
-        forbidden: Set<Pair<Int, Int>> = emptySet()
+        forbidden: Set<Pair<Int, Int>> = emptySet(),
+        excludedSources: Set<Int> = emptySet()
     ): PartialPlan? {
         val t0 = System.currentTimeMillis()
         // Speed (v0.12, Sonam: "make it faster"): planning budget
@@ -632,7 +633,12 @@ object Solver {
         // expansion too, not just between depths.
         val effDepth = minOf(maxDepth, 8)
         val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 100) else minOf(beamWidth, 140)
+        // Suspect-source exclusion (v0.20): a source whose pour
+        // had no effect twice (wood remnant/unreadable) is
+        // excluded for one cycle — hard exclusion, unlike
+        // forbidden pairs which yield when no alternative.
         val firstMoves = legalMoves(board)
+            .filter { it.from !in excludedSources }
         if (firstMoves.isEmpty()) return null
         val before = boardScore(board, targetColors)
 
