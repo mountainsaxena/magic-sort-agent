@@ -1,3 +1,4 @@
 *.apk
 debug.keystore
 build/
+*.apk.idsig
