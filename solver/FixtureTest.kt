@@ -2,6 +2,7 @@ package magicsort.solver
 
 import com.sonam.magicsortagent.BoardConsensus
 import com.sonam.magicsortagent.BoardMatching
+import com.sonam.magicsortagent.BoardTotalGuard
 import com.sonam.magicsortagent.ColorRegistry
 import com.sonam.magicsortagent.isMostlyBlack
 import com.sonam.magicsortagent.BoardReader
@@ -1128,6 +1129,121 @@ fun main(args: Array<String>) {
             clipped.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } <= 1 &&
                 clipped.bottles.size >= 12,
             clipped.note)
+        ColorRegistry.reset()
+    }
+
+
+    // ---- v0.13: known-total invariant (v0.12 Level 175 stuck) ----
+    // Relay 647-905: speed confirmed ~1.6-3.3s/move, 20 moves,
+    // pink/red/purple/light-blue completed, then stuck no legal
+    // move. Bottle count fluctuated 13->9->13->11->13->7: adaptive
+    // single-frame/poll accepted incomplete animation frames and
+    // the final 7-bottle partial model (missing empty, red done,
+    // orange/??, orange, light-blue done, green/?) dead-ended,
+    // though legal moves existed on the real 13-bottle board.
+    run {
+        // Guard sequence from the live run: every drop incomplete,
+        // full count accepted, total never ratchets down.
+        var known = -1; var knownCompleted = 0
+        fun verdict(count: Int, completed: Int = 4, racksKnown: Int = 0,
+                    racksRead: Int = 0, explained: Boolean = false) =
+            BoardTotalGuard.assess(known, knownCompleted, count, completed,
+                racksKnown, racksRead, explained)
+        check("total guard establishes on first full read",
+            verdict(13) == BoardTotalGuard.Verdict.ESTABLISH)
+        known = 13; knownCompleted = 4
+        for (drop in listOf(9, 11, 7, 12, 0)) {
+            check("total guard drop 13->$drop incomplete",
+                verdict(drop) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                    !BoardTotalGuard.acceptable(verdict(drop)))
+        }
+        check("total guard full 13 accepted",
+            verdict(13) == BoardTotalGuard.Verdict.FULL &&
+                BoardTotalGuard.acceptable(verdict(13)))
+        check("total guard completed regression incomplete",
+            verdict(13, completed = 3) ==
+                BoardTotalGuard.Verdict.COMPLETED_REGRESSION)
+        check("total guard rack phase increase accepted",
+            verdict(17, racksKnown = 2, racksRead = 0) ==
+                BoardTotalGuard.Verdict.PHASE_INCREASE)
+        check("total guard explained completion increase accepted",
+            verdict(15, explained = true) ==
+                BoardTotalGuard.Verdict.PHASE_INCREASE)
+        check("total guard unexplained increase rejected",
+            verdict(15) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
+                !BoardTotalGuard.acceptable(verdict(15)))
+        check("total guard huge increase rejected even if explained",
+            verdict(21, explained = true) ==
+                BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE)
+        // Consensus: incomplete reads never outvote a complete read,
+        // even 2-to-1 (the v0.12 modal-count poison).
+        fun simReading(n: Int, complete: Boolean) =
+            com.sonam.magicsortagent.BoardReading(ScreenKind.BOARD,
+                Board(List(n) { Bottle(listOf(1)) }),
+                List(n) { i -> DetectedObject(ObjectKind.LIQUID_BOTTLE,
+                    i * 120, 0, i * 120 + 100, 340, bottle = Bottle(listOf(1))) },
+                emptyList(), "sim", complete = complete)
+        val merged13 = BoardConsensus.merge(listOf(
+            simReading(13, true), simReading(7, false), simReading(7, false)))
+        check("consensus incomplete reads cannot outvote complete 13",
+            merged13.bottles.size == 13 && merged13.complete,
+            "merged=${merged13.bottles.size} complete=${merged13.complete}")
+    }
+    ColorRegistry.reset()
+    val r10 = readFixture("board-level175-v12stuck.png")
+    println("note: ${r10.note}")
+    r10.bottles.forEachIndexed { i, b ->
+        println("v12stuck bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} ${b.note}")
+    }
+    r10.obstacles.forEach { o ->
+        println("v12stuck obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
+    }
+    check("v12stuck bottles=13 empty=1 ad=1 racks=0",
+        r10.screen == ScreenKind.BOARD && r10.bottles.size == 13 &&
+            r10.bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE } == 1 &&
+            r10.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+            r10.obstacles.count { it.kind == ObjectKind.RACK } == 0 &&
+            r10.obstacles.none { it.tappable },
+        r10.note)
+    // ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6 green7
+    // light-blue8 slate16; bottom->top, row-major 5/5/3.
+    val expected10 = listOf(
+        listOf(4, 16, 7, 7),               // blue slate green green
+        listOf(16, 16),                    // slate slate
+        listOf(6, 6, 6, 6),                // pink complete
+        emptyList(),                       // empty dark bottle
+        listOf(0, 4, 4, 4),                // brown blue blue blue
+        listOf(1, 1, 1),                   // yellow yellow yellow
+        listOf(UNKNOWN, UNKNOWN, 0, 0),    // ?? brown brown
+        listOf(3, 3, 3, 3),                // red complete
+        listOf(UNKNOWN, UNKNOWN, 2, 2),    // ?? orange orange
+        listOf(2),                         // orange
+        listOf(5, 5, 5, 5),                // purple complete
+        listOf(8, 8, 8, 8),                // light-blue complete
+        listOf(UNKNOWN, 7)                 // ? green
+    )
+    expected10.forEachIndexed { i, exp ->
+        val got = r10.bottles.getOrNull(i)?.bottle?.layers
+        check("v12stuck bottle[$i] layers", got == exp,
+            "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+    }
+    check("v12stuck completed pink/red/purple/light-blue",
+        r10.board?.bottles?.count { !it.locked && it.isComplete } == 4 &&
+            listOf(2, 7, 10, 11).all {
+                r10.board?.bottles?.getOrNull(it)?.isComplete == true },
+        "completed=${r10.board?.bottles?.mapIndexedNotNull { i, b ->
+            if (b.isComplete) i to b.top?.let { Palette.name(it) } else null }}")
+    run {
+        val planBoard = BoardConsensus.planningBoard(r10)
+        val pp = Solver.planProgress(planBoard, r10.targetColors.toSet())
+        println("v12stuck planner move=${pp?.move} " +
+            "legal=${Solver.legalMoves(planBoard)}")
+        check("v12stuck planner legal move exists (not stuck)",
+            pp != null && Solver.legalMoves(planBoard).any {
+                it.from == pp.move.from && it.to == pp.move.to } &&
+                Solver.legalMoves(planBoard).isNotEmpty(),
+            "move=${pp?.move}")
         ColorRegistry.reset()
     }
 

@@ -64,7 +64,14 @@ class Executor(private val context: Context) {
     private var bestScore = Double.NEGATIVE_INFINITY
     private var movesSinceBest = 0
     private var prevCovered = -1
-    private var lastBottleCount = -1
+    // v0.13 known-total invariant: established board total (only
+    // ever raised by an explained rack phase increase, NEVER
+    // lowered by a short animation read), completed-bottle floor,
+    // rack count at last accepted read, best full reading seen.
+    private var knownBottleTotal = -1
+    private var knownCompletedCount = 0
+    private var knownRackCount = -1
+    private var lastFullReading: BoardReading? = null
     private var prevCompleted = -1
     private val stuckRecoveredStates = HashSet<String>()
     // v0.12 speed: post-pour verified reading is reused as the next
@@ -84,7 +91,10 @@ class Executor(private val context: Context) {
         stopRequested = false
         paused = false
         ColorRegistry.reset() // stable color ids for this session
-        lastBottleCount = -1
+        knownBottleTotal = -1
+        knownCompletedCount = 0
+        knownRackCount = -1
+        lastFullReading = null
         pendingReading = null
         RelayClient.localStopLatch = false
         AgentBus.log("Capture source: " + (AgentBus.frameSource()?.description
@@ -187,7 +197,9 @@ class Executor(private val context: Context) {
                 val pending = pendingReading
                 var reading = if (pending != null &&
                     System.currentTimeMillis() - pendingReadingMs < 2000 &&
-                    pending.screen == ScreenKind.BOARD) {
+                    pending.screen == ScreenKind.BOARD && pending.complete &&
+                    (knownBottleTotal <= 0 ||
+                        pending.bottles.size == knownBottleTotal)) {
                     pendingReading = null
                     pending
                 } else captureAndReadAdaptive() ?: run {
@@ -201,8 +213,30 @@ class Executor(private val context: Context) {
                     && !stopRequested) {
                     healAttempts++
                     AgentBus.log("Unknown screen (${reading.note}) — settle + consensus re-read $healAttempts/2")
-                    sleep(450)
+                    sleep(700)
                     reading = captureAndReadAdaptive(forceConsensus = true) ?: break
+                }
+                // v0.13: NEVER plan or declare stuck on an incomplete
+                // (count-drop) read. Settle + consensus re-read until
+                // the known total is restored; only a persistent
+                // failure to read the full board stops the run, as
+                // unreadable — not as "no legal move".
+                var incompleteAttempts = 0
+                while (reading.screen == ScreenKind.BOARD && !reading.complete &&
+                    incompleteAttempts < 3 && !stopRequested) {
+                    incompleteAttempts++
+                    AgentBus.log("Incomplete read (${reading.bottles.size}/" +
+                        "$knownBottleTotal bottles) — settle + consensus " +
+                        "re-read $incompleteAttempts/3, not planning on partial board")
+                    sleep(700)
+                    reading = captureAndReadAdaptive(forceConsensus = true) ?: break
+                }
+                if (reading.screen == ScreenKind.BOARD && !reading.complete) {
+                    sendFrameForce("incomplete-board-read")
+                    stop("board unreadable — could not restore full " +
+                        "$knownBottleTotal-bottle read (last ${reading.bottles.size}); " +
+                        "not planning/stuck on a partial board")
+                    return
                 }
                 when (reading.screen) {
                     ScreenKind.HOME -> {
@@ -381,8 +415,10 @@ class Executor(private val context: Context) {
                     if (fresh.screen == ScreenKind.POPUP_NO_MOVES) {
                         stopNoMoves("before tap attempt $attempt"); return
                     }
-                    if (fresh.screen != ScreenKind.BOARD || fresh.board == null) {
-                        AgentBus.log("Screen changed before tap (${fresh.screen}: ${fresh.note}) — replanning")
+                    if (fresh.screen != ScreenKind.BOARD || fresh.board == null ||
+                        !fresh.complete) {
+                        AgentBus.log("Screen changed/incomplete before tap " +
+                            "(${fresh.screen} complete=${fresh.complete}: ${fresh.note}) — replanning")
                         outcome = "identity"
                         break
                     }
@@ -450,9 +486,9 @@ class Executor(private val context: Context) {
                     var decision: BoardMatching.AfterPour? = null
                     var reason = ""
                     var poll = 0
-                    while (poll < 4 && !stopRequested) {
+                    while (poll < 6 && !stopRequested) {
                         poll++
-                        sleep(if (poll == 1) 650 else 450)
+                        sleep(if (poll == 1) 650 else 700)
                         val candidate = captureAndReadSingle(
                             acceptCountJump = acceptJump)
                         if (candidate == null) continue
@@ -464,6 +500,17 @@ class Executor(private val context: Context) {
                             candidate.board == null) {
                             after = candidate
                             if (poll >= 3) break else continue
+                        }
+                        // v0.13: verify accepts ONLY a full-total
+                        // board (or explained phase increase, marked
+                        // complete by the total guard). An incomplete
+                        // animation frame never verifies/refines.
+                        if (!candidate.complete) {
+                            AgentBus.log("Verify poll $poll: incomplete read " +
+                                "${candidate.bottles.size}/$knownBottleTotal " +
+                                "bottles — polling again, not verifying")
+                            after = candidate
+                            continue
                         }
                         val (d, why) = BoardMatching.assessAfterPour(
                             planBoard, expectedAfter, candidate.board, move,
@@ -478,7 +525,7 @@ class Executor(private val context: Context) {
                                 // the next board.
                                 val conf = captureAndReadAdaptive(
                                     forceConsensus = true)
-                                if (conf?.board != null) {
+                                if (conf?.board != null && conf.complete) {
                                     val (d2, why2) = BoardMatching.assessAfterPour(
                                         planBoard, expectedAfter, conf.board, move,
                                         reading.obstacles.count { it.kind == ObjectKind.RACK },
@@ -493,7 +540,7 @@ class Executor(private val context: Context) {
                                 // does not become the new truth.
                                 val conf = captureAndReadAdaptive(
                                     forceConsensus = true)
-                                if (conf?.board != null) {
+                                if (conf?.board != null && conf.complete) {
                                     val (d2, why2) = BoardMatching.assessAfterPour(
                                         planBoard, expectedAfter, conf.board, move,
                                         reading.obstacles.count { it.kind == ObjectKind.RACK },
@@ -523,11 +570,15 @@ class Executor(private val context: Context) {
                         AgentBus.log("Back on home screen after $move (level complete or exit) — stopping")
                         return
                     }
-                    if (after.screen != ScreenKind.BOARD || after.board == null) {
-                        // v0.9: unknown post-pour screen -> replan from
-                        // fresh consensus read (main loop self-heals),
-                        // not a stop. Popup/home handled above.
-                        AgentBus.log("Unknown screen after $move (${after.note}) — replanning")
+                    if (after.screen != ScreenKind.BOARD || after.board == null ||
+                        !after.complete) {
+                        // v0.9/v0.13: unknown or incomplete post-pour
+                        // read -> replan from fresh consensus read
+                        // (main loop settles until full total), not a
+                        // stop and never a verified/stuck verdict on a
+                        // partial board. Popup/home handled above.
+                        AgentBus.log("Unknown/incomplete screen after $move " +
+                            "(complete=${after.complete}: ${after.note}) — replanning")
                         outcome = "identity"
                         break
                     }
@@ -612,7 +663,7 @@ class Executor(private val context: Context) {
         RelayClient.event("stuck_tag_votes", tags.joinToString("; ").ifEmpty { "none" })
         if (!stuckRecoveredStates.add(canon)) return false
         AgentBus.log("Stuck recovery: re-reading fresh frame and replanning once")
-        sleep(450)
+        sleep(700)
         return true
     }
 
@@ -695,8 +746,20 @@ class Executor(private val context: Context) {
      *  to consensus. Hidden "?" layers are normal, not low quality. */
     private fun readQuality(r: BoardReading): Double {
         if (r.screen != ScreenKind.BOARD || r.board == null) return 0.0
+        // v0.13 quality gate: incomplete (count-drop) reads and
+        // completed-count regressions are never high quality, so
+        // they can never take the single-frame fast path.
+        if (!r.complete) return 0.1
+        if (knownBottleTotal > 0 && r.bottles.size < knownBottleTotal)
+            return 0.1
         if (!BoardMatching.plausible(r.board)) return 0.2
         var q = 1.0
+        val completed = r.board.bottles.count { !it.locked && it.isComplete }
+        if (completed < knownCompletedCount) q *= 0.3
+        // Empty count plausibility: empties are a subset of the
+        // total and cannot exceed the bottles not completed/locked.
+        val empty = r.bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE }
+        if (empty > r.bottles.size) q *= 0.3
         val samples = r.bottles.flatMap { it.samples }.filter { !it.gray }
         if (samples.isNotEmpty()) {
             val good = samples.count { it.matchScore in 0.0..40.0 }
@@ -710,32 +773,57 @@ class Executor(private val context: Context) {
         return q
     }
 
-    /** Adaptive consensus (v0.12 speed, Sonam: "make it faster"
-     *  without losing tolerant reading): single frame when the read
-     *  is high-quality board; 2nd/3rd frame only on low quality,
-     *  non-board screen (popup/home/unknown need majority), or
-     *  disagreement. [forceConsensus] for divergence confirmation
-     *  and unknown-screen healing. Screenshot rate limit is ~650ms,
-     *  so every avoided frame saves real time. */
+    /** Adaptive consensus (v0.12 speed; v0.13 stricter gate):
+     *  single frame ONLY when the read is complete, bottle count
+     *  equals the known total, completed/empty counts plausible,
+     *  and quality high. Establishing the total (first board of a
+     *  session) always takes consensus, so a mid-animation first
+     *  frame cannot set a short total. 2nd/3rd frames are spaced
+     *  past the 650ms screenshot cache — v0.12's back-to-back reads
+     *  could "agree" on the same cached incomplete frame. */
     private fun captureAndReadAdaptive(
         forceConsensus: Boolean = false
     ): BoardReading? {
         val first = captureAndReadSingle() ?: return null
         if (!forceConsensus && first.screen == ScreenKind.BOARD &&
+            first.complete && knownBottleTotal > 0 &&
+            first.bottles.size == knownBottleTotal &&
             readQuality(first) >= 0.75) return first
-        // Consensus path: no fixed 350ms sleeps — the screenshot
-        // source rate-limits/caches, and a cached identical frame
-        // still confirms screen kind; disagreement gets a third.
-        val second = captureAndReadSingle() ?: return first
+        sleep(700)
+        val second = captureAndReadSingle() ?: return first.also { noteAcceptedReading(it) }
         fun key(r: BoardReading) = r.screen to r.board?.canonical()
-        if (key(first) == key(second))
+        if (key(first) == key(second) && first.complete == second.complete)
             return BoardConsensus.merge(listOf(first, second))
+                .also { noteAcceptedReading(it) }
+        sleep(700)
         val third = captureAndReadSingle()
             ?: return BoardConsensus.merge(listOf(first, second))
+                .also { noteAcceptedReading(it) }
         val merged = BoardConsensus.merge(listOf(first, second, third))
         AgentBus.log("Consensus read: frames disagreed, merged 3 " +
-            "(screen=${merged.screen} conf=${"%.2f".format(merged.confidence)})")
+            "(screen=${merged.screen} complete=${merged.complete} " +
+            "bottles=${merged.bottles.size}/$knownBottleTotal " +
+            "conf=${"%.2f".format(merged.confidence)})")
+        noteAcceptedReading(merged)
         return merged
+    }
+
+    /** Record an accepted (complete) reading into the known-total
+     *  invariant: total only established/raised, completed floor
+     *  only raised, rack count refreshed, best full read kept. */
+    private fun noteAcceptedReading(r: BoardReading) {
+        if (r.screen != ScreenKind.BOARD || r.board == null || !r.complete)
+            return
+        if (knownBottleTotal <= 0 || r.bottles.size > knownBottleTotal) {
+            if (knownBottleTotal > 0)
+                AgentBus.log("Known bottle total $knownBottleTotal -> " +
+                    "${r.bottles.size} (rack phase increase)")
+            knownBottleTotal = r.bottles.size
+        }
+        val completed = r.board.bottles.count { !it.locked && it.isComplete }
+        if (completed > knownCompletedCount) knownCompletedCount = completed
+        knownRackCount = r.obstacles.count { it.kind == ObjectKind.RACK }
+        lastFullReading = r
     }
 
     /** Per-move timing breakdown to relay (v0.12): read/plan/tap/
@@ -756,6 +844,19 @@ class Executor(private val context: Context) {
             .put("totalMs", total))
     }
 
+    /** Single settled read (v0.13 known-total invariant).
+     *  Normal path is ONE frame (speed kept): a complete read at
+     *  the known total returns immediately. A count-drop /
+     *  completed-regression / unexplained-increase read is an
+     *  incomplete animation frame: settle past the 650ms
+     *  screenshot cache (v0.12 slept 450ms and re-read the SAME
+     *  cached frame, so short reads "agreed" and the total
+     *  ratcheted down) and re-read, up to ~7 frames, until the
+     *  total is restored. On timeout return the best incomplete
+     *  read flagged complete=false — callers settle/replan/stop
+     *  unreadable, never plan/verify/stuck on a partial board.
+     *  [acceptCountJump] = pour just completed a bottle/rack
+     *  target, so a capped increase is an explained phase change. */
     private fun captureAndReadSingle(acceptCountJump: Boolean = false): BoardReading? {
         // Accessibility screenshots are taken only while the game is
         // foreground (never other apps). After Start, give Sonam time to
@@ -764,7 +865,7 @@ class Executor(private val context: Context) {
             var waited = 0L
             while (!stopRequested && AgentBus.accessibility?.gameInForeground() != true &&
                 waited < 20000) {
-                if (waited == 0L) AgentBus.log("Waiting for Magic Sort foreground…")
+                if (waited == 0L) AgentBus.log("Waiting for Magic Sort foreground\u2026")
                 sleep(500); waited += 500
             }
         }
@@ -773,53 +874,68 @@ class Executor(private val context: Context) {
                 (AgentBus.captureFailureReason ?: "accessibility service not connected"))
             return null }
         val reader = BitmapBoardReader(BoardReader(LiveCalibration.snapshot()))
-        var lastReading: BoardReading? = null
-        // Animation guard (v0.4): unlock/pour animations transiently
-        // misread (live: bottles=6 covered=1 racks=3 mid-unlock). If the
-        // bottle count jumps vs the last settled read, wait and re-read
-        // until two consecutive reads agree on bottle+covered counts
-        // (max 3 reads) before planning on it.
-        repeat(6) { attempt ->
+        var bestIncomplete: BoardReading? = null
+        var lastUnknown: BoardReading? = null
+        repeat(7) { attempt ->
             val frame = capture.grabFrame()
             if (frame != null) {
                 val reading = reader.read(frame)
-                // Debug dumps only for interesting reads (v0.12
-                // speed: two PNG writes per read was a real cost).
                 if (reading.screen != ScreenKind.BOARD ||
                     readQuality(reading) < 0.6) saveDebug(frame, reading, reader)
-                if (reading.screen == ScreenKind.BOARD) {
-                    val count = reading.bottles.size
-                    val covered = reading.bottles.count {
-                        it.kind == ObjectKind.COVERED_BOTTLE }
-                    val prev = lastReading
-                    val prevCoveredCount = prev?.bottles?.count {
-                        it.kind == ObjectKind.COVERED_BOTTLE } ?: -1
-                    val abrupt = lastBottleCount > 0 && count != lastBottleCount &&
-                        !acceptCountJump
-                    val agreesWithPrev = prev != null && prev.bottles.size == count &&
-                        prevCoveredCount == covered
-                    if (!abrupt || agreesWithPrev || attempt == 5) {
-                        if (abrupt && !agreesWithPrev)
-                            AgentBus.log("Bottle count $lastBottleCount -> $count persisted " +
-                                "after settle reads; accepting")
-                        lastBottleCount = count
+                when (reading.screen) {
+                    ScreenKind.HOME, ScreenKind.POPUP_NO_MOVES ->
                         return reading
+                    ScreenKind.BOARD -> {
+                        val board = reading.board
+                        if (board == null) {
+                            lastUnknown = reading
+                        } else {
+                            val completed = board.bottles.count {
+                                !it.locked && it.isComplete }
+                            val racks = reading.obstacles.count {
+                                it.kind == ObjectKind.RACK }
+                            val verdict = BoardTotalGuard.assess(
+                                knownBottleTotal, knownCompletedCount,
+                                reading.bottles.size, completed,
+                                knownRackCount, racks, acceptCountJump)
+                            if (BoardTotalGuard.acceptable(verdict)) {
+                                val full = reading.copy(complete = true)
+                                // ESTABLISH stays provisional until
+                                // adaptive consensus confirms it, so a
+                                // mid-animation first frame cannot set
+                                // a short total for the session.
+                                if (verdict != BoardTotalGuard.Verdict.ESTABLISH)
+                                    noteAcceptedReading(full)
+                                return full
+                            }
+                            AgentBus.log("Incomplete read ${reading.bottles.size}/" +
+                                "$knownBottleTotal bottles ($verdict, " +
+                                "completed=$completed/$knownCompletedCount) " +
+                                "attempt ${attempt + 1}/7 — settling past " +
+                                "screenshot cache and re-reading")
+                            val incomplete = reading.copy(complete = false)
+                            if (bestIncomplete == null ||
+                                incomplete.bottles.size >
+                                    bestIncomplete!!.bottles.size)
+                                bestIncomplete = incomplete
+                        }
                     }
-                    AgentBus.log("Bottle count jumped $lastBottleCount -> $count " +
-                        "(animation?) — settling and re-reading")
-                    lastReading = reading
-                    sleep(450)
-                } else if (reading.screen == ScreenKind.HOME ||
-                    reading.screen == ScreenKind.POPUP_NO_MOVES) {
-                    return reading
-                } else {
-                    lastReading = reading
-                    if (attempt < 2) sleep(450) else return lastReading
+                    ScreenKind.UNKNOWN_SCREEN -> lastUnknown = reading
                 }
-            } else if (attempt < 2) sleep(450)
+            }
+            if (attempt < 6) sleep(700)
         }
-        val lr = lastReading
-        return if (lr != null && lr.screen != ScreenKind.UNKNOWN_SCREEN) lr else null
+        // Timeout: best full read is kept in lastFullReading for
+        // logging; return the flagged incomplete read so callers
+        // heal/replan instead of planning on partial state.
+        bestIncomplete?.let {
+            AgentBus.log("Could not restore full $knownBottleTotal-bottle " +
+                "read after settle attempts (best ${it.bottles.size}); " +
+                "returning flagged incomplete read")
+            return it
+        }
+        val lu = lastUnknown
+        return if (lu != null && lu.screen != ScreenKind.UNKNOWN_SCREEN) lu else lu
     }
 
     private fun saveDebug(frame: Bitmap, reading: BoardReading, reader: BitmapBoardReader) {

@@ -93,7 +93,13 @@ data class BoardReading(
      *  layers are handed to the planner as UNKNOWN, not hard facts. */
     val layerConfidence: List<List<Double>> = emptyList(),
     /** Overall read confidence 0..1 (mean layer agreement). */
-    val confidence: Double = 1.0
+    val confidence: Double = 1.0,
+    /** v0.13 known-total invariant: false = incomplete/animation
+     *  read (bottle count below the established board total, or a
+     *  completed bottle vanished). Incomplete reads are NEVER
+     *  planned on, verified against, or declared stuck on — the
+     *  executor settles and re-reads until the total is restored. */
+    val complete: Boolean = true
 )
 
 /** Named palette calibrated from the Level 174 fixture. Ids are stable so
@@ -851,9 +857,16 @@ object BoardConsensus {
             // representative reading of that kind.
             return readings.first { it.screen == screen }
         }
-        val boardReadings = readings.filter {
+        val allBoardReadings = readings.filter {
             it.screen == ScreenKind.BOARD && it.board != null }
-        if (boardReadings.isEmpty()) return readings.first()
+        if (allBoardReadings.isEmpty()) return readings.first()
+        // v0.13: incomplete/animation reads (count below the known
+        // total) never outvote a complete read. Live v0.12: counts
+        // fluctuated 13->9->13->11->13->7 and a 7-bottle partial
+        // model dead-ended the planner. If any complete read is in
+        // the set, merge only complete reads.
+        val completeReadings = allBoardReadings.filter { it.complete }
+        val boardReadings = completeReadings.ifEmpty { allBoardReadings }
         if (boardReadings.size == 1) return boardReadings[0]
         // Modal bottle count; merge only readings with that count.
         val modalCount = boardReadings.groupingBy { it.bottles.size }
@@ -928,7 +941,8 @@ object BoardConsensus {
             if (targets.isNotEmpty())
                 " targets=${targets.joinToString(",") { Palette.name(it) }}" else ""
         return BoardReading(ScreenKind.BOARD, board, bottles, obstacles,
-            note, targets, layerConf, confidence)
+            note, targets, layerConf, confidence,
+            complete = group.all { it.complete })
     }
 
     /** Confidence-aware planning board (v0.9): layers the consensus
@@ -961,6 +975,56 @@ object BoardConsensus {
                 b.copy(layers = sampled, locked = false)
             } else b.copy(layers = layers)
         })
+    }
+}
+
+/** Known-total invariant (v0.13). Once a board total is established
+ *  (e.g. 13 on Level 175), a read with FEWER bottles is an incomplete
+ *  animation frame, not a new board: bottles never leave the board.
+ *  v0.12's adaptive single-frame/poll accepted such frames (two
+ *  consecutive short reads "agreed" — partly the same cached frame
+ *  inside the 650ms screenshot rate limit — and the known total
+ *  ratcheted down 13->...->7), so the planner dead-ended in a
+ *  partial model missing the empty/completed/orange/green bottles
+ *  still visible on screen. Likewise completed (corked) bottles
+ *  never un-complete: a completed-count regression is a misread.
+ *  The only legitimate total change is UP, when a rack phase
+ *  transition reveals extra bottles (racks drop, or the pour just
+ *  completed a rack target). Pure logic for JVM tests. */
+object BoardTotalGuard {
+    enum class Verdict {
+        ESTABLISH,              // no known total yet: accept, set total
+        FULL,                   // count == known total: accept
+        PHASE_INCREASE,         // explained increase: accept, raise total
+        INCOMPLETE_DROP,        // count < known total: animation frame
+        UNEXPLAINED_INCREASE,   // count > known, no rack/completion cause
+        COMPLETED_REGRESSION    // a corked bottle vanished from the read
+    }
+
+    fun acceptable(v: Verdict): Boolean =
+        v == Verdict.ESTABLISH || v == Verdict.FULL ||
+            v == Verdict.PHASE_INCREASE
+
+    fun assess(
+        knownTotal: Int,
+        knownCompleted: Int,
+        count: Int,
+        completed: Int,
+        racksKnown: Int,
+        racksRead: Int,
+        explainedIncrease: Boolean
+    ): Verdict {
+        if (knownTotal <= 0) return Verdict.ESTABLISH
+        if (count < knownTotal) return Verdict.INCOMPLETE_DROP
+        if (completed < knownCompleted) return Verdict.COMPLETED_REGRESSION
+        if (count == knownTotal) return Verdict.FULL
+        // count > knownTotal: rack phase transition reveals bottles.
+        // Cap the jump (observed +2/+4) so animation duplicates of
+        // many bottles do not become the new total.
+        val racksDropped = racksKnown >= 0 && racksRead < racksKnown
+        return if ((racksDropped || explainedIncrease) &&
+            count - knownTotal <= 6) Verdict.PHASE_INCREASE
+        else Verdict.UNEXPLAINED_INCREASE
     }
 }
 

@@ -1,4 +1,4 @@
-# Magic Sort Agent (v0.12)
+# Magic Sort Agent (v0.13)
 
 Mini-agent-style plugin for Sonam's Pixel 11 Pro Fold that plays
 **Magic Sort!** (`com.grandgames.magicsort`, Grand Games) — water-sort
@@ -762,3 +762,60 @@ fresh), then Start. First move should pour FROM a `??`-bottle to
 reveal it, bottom row visible to the planner, pace visibly
 faster with `move_timing` in relay. Honest limit: v0.12
 untested on-device.
+
+## v0.13: known-total invariant (Dec 28, 2026)
+
+v0.12 Level 175 run (relay 647-905): speed confirmed
+~1.6-3.3s/move, 20 moves, pink/red/purple/light-blue completed,
+then stuck "no legal move". Root cause was the speed work itself:
+adaptive single-frame/verify-poll accepted incomplete animation
+frames. Bottle count fluctuated 13->9->13->11->13->7; the old
+animation guard accepted two consecutive short reads (partly the
+SAME cached frame inside the 650ms screenshot rate limit — settle
+slept only 450ms) or whatever persisted after retries, and the
+known count ratcheted down each time. Final read was a 7-bottle
+partial model missing the empty, red-complete, orange/??,
+orange, light-blue-complete and green/? bottles still visible in
+Sonam's screenshot (13 total); the planner dead-ended in that
+model though legal moves existed (green onto green, orange
+consolidation, empty available).
+
+Fix — known-total invariant (`BoardTotalGuard`, pure logic):
+once a board total is established it is never lowered. A read
+with fewer bottles, or with a completed bottle missing
+(completed-count regression), is an incomplete animation frame:
+settle past the screenshot cache (700ms) and re-read, up to ~7
+frames, until the total is restored. The only legitimate total
+change is up, capped at +6, when a rack phase transition explains
+it (racks dropped, or the pour just completed a bottle/rack
+target). Incomplete reads are flagged `complete=false` and are
+never planned on, never verify a pour, and never declared stuck:
+main loop heals with consensus re-reads and stops only as
+"board unreadable" if the full total cannot be restored.
+Consensus merge drops incomplete reads whenever a complete read
+exists (they cannot outvote it 2-to-1 via modal count).
+
+Stricter adaptive gate, speed kept: single frame only when the
+read is complete, count == known total, completed/empty counts
+plausible, quality high; establishing the total at session start
+always takes consensus (a mid-animation first frame cannot set a
+short total); consensus frames are spaced 700ms so they are real
+frames, not cache repeats; verify poll accepts only full-total
+(or explained phase-increase) boards and polls again on
+incomplete candidates. A normal full read is still one frame, so
+full-board pace stays ~2-3s/move with `move_timing` logging.
+
+Tests: fixture suite PASS (220 checks) incl. new
+`board-level175-v12stuck.png` exact parse — bottles=13 empty=1
+ad=1 racks=0, empty dark bottle detected, completed
+pink/red/purple/light-blue, planner legal move exists; guard
+sequence 13->9/11/7/12/0 all incomplete, full accepted,
+completed regression rejected, rack/explained increase accepted,
+unexplained/huge increase rejected; consensus incomplete reads
+cannot outvote a complete 13. Solver suite ALL PASS (54 checks).
+
+Retest: install `magicsortagent13.apk` over v0.12 (grants
+persist, no consent prompt), Start, resume the same Level 175
+board — no restart needed, legal moves exist. Expect incomplete
+animation reads logged and settled through, never a partial-board
+stuck. Honest limit: v0.13 untested on-device.
