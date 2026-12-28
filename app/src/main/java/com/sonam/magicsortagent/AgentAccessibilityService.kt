@@ -1,0 +1,49 @@
+package com.sonam.magicsortagent
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.view.accessibility.AccessibilityEvent
+
+/**
+ * Tap dispatch only. Config limits events to com.grandgames.magicsort, and
+ * every tap re-checks that the game is the foreground window — the agent
+ * must never tap in another app (or on a purchase sheet in another package).
+ */
+class AgentAccessibilityService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        AgentBus.accessibility = this
+        AgentBus.log("Accessibility service connected")
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) { /* no-op */ }
+    override fun onInterrupt() { /* no-op */ }
+
+    override fun onDestroy() {
+        if (AgentBus.accessibility == this) AgentBus.accessibility = null
+        super.onDestroy()
+    }
+
+    fun gameInForeground(): Boolean {
+        val pkg = rootInActiveWindow?.packageName?.toString()
+        return pkg == AgentBus.GAME_PACKAGE
+    }
+
+    /** Single tap. Returns false (and taps nothing) if the game is not foreground. */
+    fun tap(x: Float, y: Float, onDone: (Boolean) -> Unit) {
+        if (!gameInForeground()) {
+            AgentBus.log("Tap refused: game not in foreground")
+            onDone(false); return
+        }
+        val path = Path().apply { moveTo(x, y) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
+            .build()
+        val ok = dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(g: GestureDescription?) = onDone(true)
+            override fun onCancelled(g: GestureDescription?) = onDone(false)
+        }, null)
+        if (!ok) onDone(false)
+    }
+}

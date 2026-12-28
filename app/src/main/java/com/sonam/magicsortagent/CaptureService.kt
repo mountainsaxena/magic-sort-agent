@@ -1,0 +1,111 @@
+package com.sonam.magicsortagent
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.IBinder
+import android.util.DisplayMetrics
+import android.view.WindowManager
+
+/**
+ * MediaProjection screen capture. Keeps the latest frame as a Bitmap the
+ * executor can grab on demand. Foreground service (mediaProjection type),
+ * started only from MainActivity after the user grants capture consent.
+ */
+class CaptureService : Service() {
+
+    private var projection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+
+    @Volatile private var latestFrame: Bitmap? = null
+    @Volatile var frameWidth = 0; private set
+    @Volatile var frameHeight = 0; private set
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            AgentBus.log("Capture start refused: no consent data")
+            stopSelf(); return START_NOT_STICKY
+        }
+        startForeground(NOTIF_ID, buildNotification())
+
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val proj = mpm.getMediaProjection(resultCode, data)
+        projection = proj
+        proj.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() { AgentBus.log("MediaProjection stopped by system") }
+        }, null)
+
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
+        frameWidth = metrics.widthPixels; frameHeight = metrics.heightPixels
+
+        val r = ImageReader.newInstance(frameWidth, frameHeight, PixelFormat.RGBA_8888, 2)
+        reader = r
+        r.setOnImageAvailableListener({ rd ->
+            val image = rd.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                val plane = image.planes[0]
+                val rowPadding = plane.rowStride - plane.pixelStride * frameWidth
+                val bmp = Bitmap.createBitmap(
+                    frameWidth + rowPadding / plane.pixelStride, frameHeight, Bitmap.Config.ARGB_8888)
+                bmp.copyPixelsFromBuffer(plane.buffer)
+                latestFrame = if (rowPadding == 0) bmp
+                    else Bitmap.createBitmap(bmp, 0, 0, frameWidth, frameHeight)
+            } catch (e: Exception) {
+                AgentBus.log("Frame grab error: ${e.message}")
+            } finally { image.close() }
+        }, null)
+
+        virtualDisplay = proj.createVirtualDisplay(
+            "magic-sort-agent", frameWidth, frameHeight, metrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null)
+        AgentBus.capture = this
+        AgentBus.log("Capture running ${frameWidth}x$frameHeight")
+        return START_NOT_STICKY
+    }
+
+    /** Latest frame copy, or null if none yet. Caller may keep/mutate it. */
+    fun grabFrame(): Bitmap? = latestFrame?.copy(Bitmap.Config.ARGB_8888, false)
+
+    override fun onDestroy() {
+        if (AgentBus.capture == this) AgentBus.capture = null
+        virtualDisplay?.release(); reader?.close(); projection?.stop()
+        super.onDestroy()
+    }
+
+    private fun buildNotification(): Notification {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(NotificationChannel(
+            CHANNEL, "Magic Sort Agent", NotificationManager.IMPORTANCE_LOW))
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle("Magic Sort Agent")
+            .setContentText("Screen capture active for board reading")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .build()
+    }
+
+    companion object {
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_DATA = "data"
+        private const val CHANNEL = "magic-sort-agent"
+        private const val NOTIF_ID = 42
+    }
+}

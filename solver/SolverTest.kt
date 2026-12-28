@@ -1,0 +1,152 @@
+package magicsort.solver
+
+import kotlin.random.Random
+import kotlin.system.exitProcess
+
+var failures = 0
+fun check(name: String, cond: Boolean, detail: String = "") {
+    if (cond) println("PASS  $name  $detail") else { println("FAIL  $name  $detail"); failures++ }
+}
+
+fun boardOf(vararg bottles: List<Int>): Board = Board(bottles.map { Bottle(it) })
+
+fun expectSolved(name: String, board: Board, maxMoves: Int = 200) {
+    val t0 = System.currentTimeMillis()
+    when (val r = Solver.solve(board)) {
+        is SolveResult.Solved -> {
+            val end = Solver.replay(board, r.moves)
+            check(name, end.isGoal() && r.moves.size <= maxMoves,
+                "moves=${r.moves.size} expansions=${r.expansions} solverMs=${r.millis} wallMs=${System.currentTimeMillis()-t0}")
+            if (!end.isGoal()) println(end)
+        }
+        else -> check(name, false, "result=$r")
+    }
+}
+
+/** Solvable-by-construction scramble: reverse pours from a solved board.
+ *  A reverse move splits a top group (or moves it whole into an empty bottle)
+ *  so the forward pour back is always legal. */
+fun scramble(colors: Int, empties: Int, reverseMoves: Int, seed: Int): Board {
+    val rnd = Random(seed)
+    var bottles = (0 until colors).map { c -> Bottle(List(4) { c }) } +
+        List(empties) { Bottle() }
+    var done = 0; var guard = 0
+    while (done < reverseMoves && guard++ < 100_000) {
+        val srcIdx = bottles.indices.filter { bottles[it].topGroup > 0 }
+        if (srcIdx.isEmpty()) break
+        val i = srcIdx.random(rnd); val src = bottles[i]
+        val color = src.top!!
+        val dstIdx = bottles.indices.filter { j ->
+            j != i && bottles[j].free > 0 && bottles[j].top != color
+        }
+        if (dstIdx.isEmpty()) continue
+        val j = dstIdx.random(rnd); val dst = bottles[j]
+        val maxAmt = minOf(src.topGroup, dst.free)
+        // Whole-group move only into an empty bottle (reverse pour then legal);
+        // otherwise split the group so src keeps the color on top.
+        val amt = if (dst.isEmpty) rnd.nextInt(1, maxAmt + 1)
+                  else if (maxAmt >= 2 && src.topGroup >= 2) rnd.nextInt(1, minOf(maxAmt, src.topGroup - 1) + 1)
+                  else continue
+        val bs = bottles.toMutableList()
+        bs[i] = src.copy(layers = src.layers.dropLast(amt))
+        bs[j] = dst.copy(layers = dst.layers + List(amt) { color })
+        bottles = bs; done++
+    }
+    return Board(bottles.shuffled(rnd))
+}
+
+fun main() {
+    // 1. Trivial
+    expectSolved("trivial 3 bottles", boardOf(listOf(0,0,1,1), listOf(1,1,0,0), emptyList()))
+    // 2. Classic 5-bottle
+    expectSolved("classic 5 bottles", boardOf(
+        listOf(0,1,2,1), listOf(2,0,1,2), listOf(1,2,0,0), emptyList(), emptyList()))
+    // 3. Already solved
+    expectSolved("already solved", boardOf(listOf(0,0,0,0), listOf(1,1,1,1), emptyList()))
+    // 4. Medium scramble: 7 colors + 2 empty = 9 bottles
+    expectSolved("scramble 9 bottles", scramble(7, 2, 40, seed = 42))
+    // 5. Hard scramble: 10 colors + 2 empty = 12 bottles
+    expectSolved("scramble 12 bottles", scramble(10, 2, 80, seed = 7))
+    // 6. Harder: 12 colors + 2 empty = 14 bottles
+    expectSolved("scramble 14 bottles", scramble(12, 2, 120, seed = 99))
+    // 7. One empty bottle only (tighter)
+    expectSolved("scramble 9 bottles 1 empty", scramble(8, 1, 50, seed = 1234))
+
+    // 7b. Genuinely hard random boards (found by offline seed search):
+    // 11 bottles / 9 colors and 13 bottles / 11 colors, 2 empties.
+    expectSolved("hard random 11 bottles", boardOf(
+        listOf(3,6,3,1), listOf(6,7,3,6), listOf(2,0,6,8), listOf(7,0,7,3),
+        listOf(5,5,2,4), listOf(2,5,8,1), listOf(4,8,2,4), listOf(4,0,1,0),
+        listOf(7,5,8,1), emptyList(), emptyList()))
+    expectSolved("hard random 13 bottles", boardOf(
+        listOf(4,7,10,2), listOf(2,3,1,0), listOf(9,3,6,5), listOf(3,5,8,1),
+        listOf(9,8,6,8), listOf(10,9,9,7), listOf(4,6,5,1), listOf(2,10,6,0),
+        listOf(3,0,4,8), listOf(7,1,4,0), listOf(7,10,2,5), emptyList(), emptyList()))
+
+    // 8. Unsolvable: no empty bottle, nothing pourable
+    run {
+        val r = Solver.solve(boardOf(listOf(0,1,0,1), listOf(1,0,1,0)))
+        check("unsolvable detected", r is SolveResult.NoSolution, "result=$r")
+    }
+    // 9. Cap respected on a hard board with a tiny cap
+    run {
+        val r = Solver.solve(scramble(12, 2, 120, seed = 99), maxExpansions = 5, maxMillis = 5_000)
+        check("cap exceeded graceful", r is SolveResult.CapExceeded, "result=$r")
+    }
+    // 10. Tagged bottle: bottle 2 accepts only color 1
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(0,0,1,1)),
+            Bottle(listOf(1,1,0,0)),
+            Bottle(emptyList(), onlyColor = 1),
+            Bottle(emptyList())
+        ))
+        val r = Solver.solve(board)
+        val ok = r is SolveResult.Solved && Solver.replay(board, r.moves).let { end ->
+            end.isGoal() && end.bottles[2].layers.all { it == 1 }
+        }
+        check("tagged bottle respected", ok, "result=$r")
+    }
+    // 11. Locked bottle is never used
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(0,0,1,1)),
+            Bottle(listOf(1,1,0,0)),
+            Bottle(emptyList(), locked = true),
+            Bottle(emptyList())
+        ))
+        val r = Solver.solve(board)
+        val ok = r is SolveResult.Solved && r.moves.none { it.from == 2 || it.to == 2 } &&
+            Solver.replay(board, r.moves).isGoal()
+        check("locked bottle untouched", ok, "result=$r")
+    }
+    // 12. Hidden layers: solve() refuses, planReveal reveals safely
+    run {
+        val board = boardOf(
+            listOf(UNKNOWN, UNKNOWN, 0, 0),
+            listOf(1, 1, 0, 0),
+            listOf(UNKNOWN, 1, 1, 0),
+            emptyList(), emptyList()
+        )
+        check("hidden board needs reveal", Solver.solve(board) is SolveResult.NeedsReveal)
+        val plan = Solver.planReveal(board)
+        val ok = plan != null && Solver.replay(board, plan).bottles.any { it.top == UNKNOWN }
+        check("planReveal reveals a hidden layer", ok, "plan=$plan")
+        if (plan != null) println("      reveal plan: $plan")
+    }
+    // 13. Hidden board with no safe reveal (no empty bottle, no matches)
+    run {
+        val board = boardOf(listOf(UNKNOWN, 0, 1, 0), listOf(1, 0, 1, 1))
+        check("planReveal none when stuck", Solver.planReveal(board) == null)
+    }
+    // 14. Pour semantics: partial pour limited by free space
+    run {
+        val board = boardOf(listOf(1,0,0,0), listOf(1,1,0), emptyList())
+        val moves = Solver.legalMoves(board)
+        val partial = moves.firstOrNull { it.from == 0 && it.to == 1 }
+        check("partial pour amount", partial?.amount == 1, "moves=$moves")
+    }
+
+    println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
+    if (failures > 0) exitProcess(1)
+}

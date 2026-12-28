@@ -1,0 +1,132 @@
+package com.sonam.magicsortagent
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+
+/**
+ * Setup checklist + Start/Stop. Framework views only (manual APK pipeline).
+ * Flow: grant Accessibility -> grant overlay -> grant screen capture ->
+ * open Magic Sort on a level -> come back / use overlay STOP as kill switch.
+ */
+class MainActivity : Activity() {
+
+    private lateinit var statusView: TextView
+    private lateinit var logView: TextView
+    private var executor: Executor? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 64, 48, 48)
+        }
+        root.addView(TextView(this).apply {
+            text = "Magic Sort Agent"
+            textSize = 26f
+        })
+        statusView = TextView(this).apply { textSize = 16f }
+        root.addView(statusView)
+
+        root.addView(button("1. Grant Accessibility (tap service)") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
+        root.addView(button("2. Grant overlay (STOP button)") {
+            startActivity(Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")))
+        })
+        root.addView(button("3. Grant screen capture") {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            @Suppress("DEPRECATION") startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+        })
+        root.addView(button("Arm one Level tap from home screen") {
+            AgentBus.armedStartFromHome = true
+            AgentBus.log("Armed: agent may tap Level button once from home")
+            refreshStatus()
+        })
+        root.addView(button("▶ Start solving") { startAgent() })
+        root.addView(button("■ Stop") { stopAgent() })
+
+        logView = TextView(this).apply { textSize = 13f; text = AgentBus.recentLog() }
+        val scroll = ScrollView(this)
+        scroll.addView(logView)
+        root.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(root)
+
+        AgentBus.logListener = { msg ->
+            runOnUiThread {
+                logView.append("\n$msg")
+                refreshStatus()
+            }
+        }
+        refreshStatus()
+    }
+
+    override fun onResume() { super.onResume(); refreshStatus() }
+
+    private fun button(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            setOnClickListener { onClick() }
+        }
+
+    private fun refreshStatus() {
+        val a11y = if (AgentBus.accessibility != null) "✓" else "✗"
+        val overlay = if (Settings.canDrawOverlays(this)) "✓" else "✗"
+        val capture = if (AgentBus.capture != null) "✓" else "✗"
+        val running = if (AgentBus.running) "RUNNING" else "idle"
+        statusView.text = "Accessibility $a11y   Overlay $overlay   Capture $capture   Agent: $running\n" +
+            "Guardrails: taps only inside Magic Sort, never spends coins, stops on popups/divergence."
+    }
+
+    @Deprecated("framework-only shell; fine for v1")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_CAPTURE && resultCode == RESULT_OK && data != null) {
+            val svc = Intent(this, CaptureService::class.java).apply {
+                putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
+                putExtra(CaptureService.EXTRA_DATA, data)
+            }
+            startForegroundService(svc)
+            AgentBus.log("Capture consent granted, service starting")
+        } else if (requestCode == REQ_CAPTURE) {
+            AgentBus.log("Capture consent declined")
+        }
+        refreshStatus()
+    }
+
+    private fun startAgent() {
+        if (AgentBus.accessibility == null) { AgentBus.log("Grant Accessibility first"); return }
+        if (AgentBus.capture == null) { AgentBus.log("Grant screen capture first"); return }
+        if (!Settings.canDrawOverlays(this)) { AgentBus.log("Grant overlay first (kill switch)"); return }
+        val exec = Executor(applicationContext)
+        executor = exec
+        Overlay.show(applicationContext) { stopAgent() }
+        AgentBus.log("Starting — switch to Magic Sort, open a level. STOP overlay is the kill switch.")
+        // Give Sonam a few seconds to switch to the game before first capture.
+        Thread {
+            Thread.sleep(4000)
+            exec.start()
+        }.start()
+        refreshStatus()
+    }
+
+    private fun stopAgent() {
+        executor?.stop()
+        Overlay.hide(applicationContext)
+        refreshStatus()
+    }
+
+    companion object { private const val REQ_CAPTURE = 7 }
+}
