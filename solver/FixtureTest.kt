@@ -1435,6 +1435,7 @@ fun main(args: Array<String>) {
     fixture193Tags(::check, ::readFixture, dir)
     fixture199(::check, ::readFixture)
     fixture200(::check, ::readFixture)
+    fixture232(::check, ::readFixture)
     fixture209(::check, ::readFixture, dir)
 
     // v0.43 (Sonam Dec 29 2026): extreme rescue REVOKED —
@@ -1958,6 +1959,68 @@ fun fixture200(check: (String, Boolean, String) -> Unit,
     ColorRegistry.reset()
 }
 
+
+fun fixture232(check: (String, Boolean, String) -> Unit,
+               readFixture: (String) -> BoardReading) {
+    // ---- v0.49: Level 232 five-bottle ice row (relay
+    // 29333-29378) ---- The frozen row merges into one ~0.75w
+    // component; the old 0.48w comp cap discarded it before the
+    // ice-cluster split, so v0.48 read bottles=6 frozen=0 and
+    // stopped proven-dead. The thaw bottle (center) is frozen
+    // light-blue x2; its bottom tip is exact light-blue liquid
+    // that the frozen bottom-band ice mask also matched, so it
+    // read [?, light-blue] = mixed frozen = banned destination.
+    ColorRegistry.reset()
+    val r232 = readFixture("board-level232-v48stuck.png")
+    println("232 note: ${r232.note}")
+    r232.bottles.forEachIndexed { i, b ->
+        println("232 bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "frozen=${b.bottle?.frozen} sink=${b.bottle?.sinkOnly} ${b.note}")
+    }
+    check("232 board detected (11 bottles, 5-bottle ice row split)",
+        r232.screen == ScreenKind.BOARD && r232.bottles.size == 11,
+        r232.note)
+    check("232 frozen=5 top row, racks=2 ad=1",
+        r232.bottles.count { it.bottle?.frozen == true } == 5 &&
+            r232.obstacles.count { it.kind == ObjectKind.RACK } == 2 &&
+            r232.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r232.note)
+    check("232 thaw bottle frozen light-blue x2 single-color",
+        r232.bottles.getOrNull(2)?.bottle?.let {
+            it.frozen && it.layers == listOf(8, 8) && it.isSingleColor
+        } == true,
+        "bottle2=${r232.bottles.getOrNull(2)?.bottle}")
+    check("232 hidden bottom stays ? (flank ice not light-blue)",
+        r232.bottles.getOrNull(4)?.bottle?.layers?.firstOrNull() == UNKNOWN,
+        "bottle4=${r232.bottles.getOrNull(4)?.bottle?.layers}")
+    // Planner must find the thaw line from the stuck frame:
+    // pour into the iced light-blue partial, never out of frozen,
+    // and complete it (ice breaks) within a few moves.
+    run {
+        var b = BoardConsensus.planningBoard(r232)
+        val hist = HashSet<String>()
+        var last: magicsort.solver.Move? = null; var thawIdx = -1
+        var firstIntoFrozen = false
+        for (i in 0 until 10) {
+            val pp = Solver.planProgress(b, r232.targetColors.toSet(),
+                history = hist, lastMove = last) ?: break
+            check("232 thaw line move $i never frozen source",
+                !b.bottles[pp.move.from].frozen, "move=${pp.move}")
+            if (i == 0) firstIntoFrozen = b.bottles[pp.move.to].frozen
+            hist.add(b.canonical())
+            val wasFrozen = b.bottles.any { it.frozen }
+            b = Solver.apply(b, pp.move); last = pp.move
+            if (wasFrozen && b.bottles.none { it.frozen }) {
+                thawIdx = i; break
+            }
+        }
+        check("232 planner first move pours into iced partial",
+            firstIntoFrozen, "")
+        check("232 planner thaws ice cluster within 10 moves",
+            thawIdx in 0..9, "thawIdx=$thawIdx")
+    }
+    ColorRegistry.reset()
+}
 
 fun fixture209(check: (String, Boolean, String) -> Unit,
                readFixture: (String) -> BoardReading,

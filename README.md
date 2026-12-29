@@ -2345,3 +2345,60 @@ near-seal pricing extended to one-empty boards.
 Regression: FixtureTest v0.48 sanitizer checks (3) + SolverTest
 v0.48 seal checks (2). Suites: solver 189 PASS, fixture 351 PASS.
 Retest: install `magicsortagent48.apk` over v0.47, Start.
+
+## v0.49: five-bottle ice row + frozen light-blue thaw bottle (Dec 29)
+
+Relay 29333-29378, Level 232: the frozen row is five bottles in one
+connected ice strip (~0.75w merged component). The component width
+cap (0.48w) discarded it before the v0.34 ice-cluster split ever saw
+it — L200's cluster was 3 bottles/0.42w and passed. v0.48 read
+bottles=6 frozen=0 (middle row + pink clay sink + 2 cabinets), poured
+the two pink tops into the sink, then stopped proven-dead without
+tapping bottom buttons. Fix: admit components up to 0.85w for
+splitting/classify; non-ice wide comps classify RACK/OTHER (never
+tappable) and the booster panel sits below the board area, so width
+alone admits nothing tappable.
+
+Second bug on the same board: the thaw bottle (center) is frozen
+light-blue x2, but its bottom tip is exact light-blue liquid
+rgb(0,153,213), which the frozen bottom-band ice mask also matches,
+so it read [?, light-blue] — mixed frozen is a banned destination,
+so no thaw line existed even with the row detected. Fix: exact
+light-blue liquid pixels (r<=20, g 135..185, b 195..235) are exempt
+from the ice mask when >=3 sample columns in a row agree (real
+liquid fills the tip width; flank ice touches one column and a
+hidden "?" bottom stays "?"). Ice facets are brighter (g>=185,
+b>=240) or deeper (g~104) and stay masked.
+
+Regression: FixtureTest fixture232 (board-level232-v48stuck.png,
+relay frame upscaled 2x) — 11 bottles, frozen=5, thaw bottle
+[light-blue, light-blue], planner pours into the iced partial first
+and thaws within 10 moves (8 in simulation). Retest: install
+`magicsortagent49.apk` over v0.48, Start on Level 232.
+
+### v0.49 picking/planner improvements (Dec 29)
+
+Move-picking audit + self-play benchmark (100 random full boards,
+9-12 colors, 1-2 empties, greedy replan): v0.48 planner solved
+68/100; with these changes 71/100, similar move count.
+
+- Effective mobility: raw legal count deduped by (color, amount,
+  destination class); empty-swaps count zero. Used in boardScore
+  mobility and the alternatives legal-count. Two empties no longer
+  inflate a fragile board's mobility.
+- Exposed known top priced generally (was racks-only v0.38):
+  completes-next +420, matching destination +240, empty landing
+  +60, stranded distinct top -260 (-450 no-empty).
+- Reveal EV: an empty bottle is not a match (pouring the revealed
+  layer there spends the empty); empty-only landing earns 0.2 of
+  the probability, matching top/tag/clay earns full.
+- Color spread: holders beyond the first per color -35 (-55 for
+  rack/sack targets), complete/sink holders exempt.
+- Orphan tops priced on one-empty boards too (40 vs 85 no-empty).
+- Surviving-breadth bonus: distinct surviving beam states per
+  first move, capped 24 x 12 — one surviving thread no longer
+  ties twenty under hidden layers.
+
+Regression: SolverTest v0.49 block (5 checks: mobility dedupe,
+exposed usable vs stranded + planner pick, reveal EV, gathered
+vs spread). No bottom buttons; dead boards still stop for Sonam.

@@ -1776,7 +1776,19 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             // Board area is 0.25h..0.85h, so 0.62h still excludes
             // header/booster merges while admitting row-spanning
             // sinks; classify() tall path handles capacity/clay.
-            if (cw in (w * 0.05).toInt()..(w * 0.48).toInt() &&
+            // v0.49 Level 232 (relay 29333-29378): a FIVE-bottle
+            // ice row merges into one ~0.75w component, wider
+            // than the old 0.48w cap, so the whole frozen row was
+            // discarded before the ice-cluster split below ever
+            // saw it (read bottles=6 frozen=0, planner stopped
+            // proven-dead on a board whose thaw line was in the
+            // missing row). L200's cluster was 3 bottles/0.42w
+            // and passed. Admit wide comps up to 0.85w for
+            // splitting/classify: non-ice wide comps classify
+            // RACK/OTHER (never tappable), and the booster panel
+            // sits below areaBottom, so nothing tappable is
+            // admitted by width alone.
+            if (cw in (w * 0.05).toInt()..(w * 0.85).toInt() &&
                 ch in (h * 0.05).toInt()..(h * 0.62).toInt() &&
                 area > 200
             ) comps.add(comp)
@@ -2735,6 +2747,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         var y = interiorTopOverride ?: (c.top + ch * 16 / 100)
         while (y < c.bottom - 4) {
             val pixels = ArrayList<Triple<Int, Int, Int>>()
+            val frozenLbPixels = ArrayList<Triple<Int, Int, Int>>()
             var keyPx = 0
             for (x in xs) {
                 val col = px(x, y)
@@ -2748,11 +2761,32 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 // columns are ice and outvoted the tip color
                 // (L200 orange/brown/red/yellow tips read
                 // light-blue). Remaining pixels are the tip
-                // liquid. Caveat: a light-blue tip itself is
-                // ice-colored and would be masked — ambiguous
-                // by construction, noted in README.
+                // liquid.
+                // v0.49 Level 232 (relay 29333-29378): the thaw
+                // bottle is light-blue x2 frozen; its bottom tip
+                // is exact light-blue liquid rgb(0,153,213),
+                // which isIceMaskPixel also matches, so the
+                // bottom layer read "?" and the bottle looked
+                // mixed — mixed frozen is a banned destination,
+                // so no thaw line existed. Exact light-blue
+                // liquid (r<=20, g 135..185, b 195..235) is
+                // exempt from the mask: ice facets are brighter
+                // (g>=185 ridge, b>=240) or deeper (g~104), so
+                // they stay masked and only real liquid survives.
+                // A single flank column can still hit the exact
+                // shade (L232 bottle[4] hidden bottom), so exempt
+                // pixels are held aside and only admitted when
+                // >=3 sample columns in the row agree — real
+                // light-blue liquid fills the tip width, flank
+                // ice touches one column.
+                val exactLightBlue = pr <= 20 && pg in 135..185 &&
+                    pb in 195..235
                 if (frozen && y >= c.bottom - ch * 22 / 100 &&
-                    IceDetector.isIceMaskPixel(pr, pg, pb)) continue
+                    IceDetector.isIceMaskPixel(pr, pg, pb)) {
+                    if (exactLightBlue)
+                        frozenLbPixels.add(Triple(pr, pg, pb))
+                    continue
+                }
                 // Mask cabinet wood (v0.20): never a liquid layer.
                 if (Palette.isWoodTan(pr, pg, pb)) continue
                 // Mask key-glyph pixels (v0.16, Level 177): light
@@ -2765,6 +2799,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 }
                 pixels.add(Triple(pr, pg, pb))
             }
+            if (frozenLbPixels.size >= 3) pixels.addAll(frozenLbPixels)
             if (pixels.size < 2) {
                 if (keyPx > 0) rows.add(RowInfo(y, 0, 0, 0, 0, keyPx))
                 y += 3; continue
