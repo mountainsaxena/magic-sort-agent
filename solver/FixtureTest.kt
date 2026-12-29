@@ -1582,6 +1582,8 @@ fun main(args: Array<String>) {
         ColorRegistry.reset()
     }
 
+    fixture185(::check, ::readFixture)
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
@@ -1673,4 +1675,45 @@ run {
     ColorRegistry.reset()
 }
 
+}
+
+fun fixture185(check: (String, Boolean, String) -> Unit,
+               readFixture: (String) -> BoardReading) {
+// ---- v0.26 Level 185: super-tall clay sinks spanning rows ----
+// Relay 6888-6915: bottles=12 covered=6 empty=0, stuck twice.
+// Two super-tall clay-base sinks (light-blue, purple) were
+// invisible to the reader, so all normal tops were distinct
+// full bottles with no empty and no legal move. Sinks must be
+// destination-only matching-color bottles with large capacity.
+run {
+    ColorRegistry.reset()
+    val r185 = readFixture("board-level185.png")
+    println("185 note: ${r185.note}")
+    r185.bottles.forEachIndexed { i, b ->
+        println("185 bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
+            "layers=${b.bottle?.layers?.map { Palette.name(it) }} cap=${b.bottle?.capacity} " +
+            "sink=${b.bottle?.sinkOnly} only=${b.bottle?.onlyColor?.let { Palette.name(it) }} ${b.note}")
+    }
+    r185.obstacles.forEach { o ->
+        println("185 obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
+    }
+    val sinks = r185.bottles.filter { it.bottle?.sinkOnly == true }
+    check("185 two super-tall clay sinks detected",
+        sinks.size == 2, "sinks=${sinks.size} bottles=${r185.bottles.size}")
+    val plan185 = BoardConsensus.planningBoard(r185)
+    val planSinks = plan185.bottles.filter { it.sinkOnly }
+    check("185 sink colors light-blue + purple, cap>=8",
+        planSinks.mapNotNull { it.onlyColor }.toSet() ==
+            setOf(8, Palette.PURPLE) &&
+            planSinks.all { it.capacity >= 8 },
+        "sinks=${planSinks.map { it.onlyColor?.let { c -> Palette.name(c) } to it.capacity }}")
+    val pp185 = Solver.planProgress(plan185,
+        (r185.targetColors + r185.sackTargets).toSet())
+    println("185 planner move=${pp185?.move}")
+    check("185 planner finds legal progress move (not stuck)",
+        pp185 != null, "move=${pp185?.move}")
+    check("185 sinks never sources",
+        pp185 == null || !plan185.bottles[pp185.move.from].sinkOnly, "")
+    ColorRegistry.reset()
+}
 }

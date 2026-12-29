@@ -1353,3 +1353,28 @@ Retest: install `magicsortagent25.apk` over v0.24, resume
 Level 184 board (no restart needed), Start. Expect cabinet
 counted as rack, pink padlock target, no pour from cabinet.
 Untested on-device.
+
+### v0.26: super-tall clay sinks spanning rows (Level 185)
+
+Live Level 185 (relay 6888-6915): agent_stuck "no legal
+progress move" twice, bottles=12 covered=6 empty=0. Two
+super-tall clay-base sink bottles (light-blue, purple) span
+all three rows (~1119px = 0.55h at 944x2047) and were
+excluded by the component height cap 0.46h in
+detectObjects — invisible to the reader. The six normal
+bottles all had distinct tops, no empty existed, so the
+planner correctly found no move in a model missing the
+only destinations.
+
+Fix: component height cap 0.46h -> 0.62h (board area is
+0.25h..0.85h, so header/booster merges still excluded).
+Existing tall-bottle classify path then reads them as
+clay sinks: cap=15, prefilled x8, sinkOnly, matching-color
+only (planningBoard pins onlyColor). Fixture
+board-level185.png (Sonam screenshot): bottles=14
+covered=6, two sinks light-blue/purple, planner picks
+purple 2->8 into the purple sink. Solver + fixture
+suites PASS (286 fixture checks).
+Retest: install `magicsortagent26.apk` over v0.25, resume
+Level 185 board as-is, Start. Expect pours into the tall
+sinks. Untested on-device.

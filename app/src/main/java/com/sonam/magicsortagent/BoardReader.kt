@@ -1471,8 +1471,15 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             // the old 0.28h height cap, agent read 6 of 8 bottles and
             // stuck with no legal move). Keep oversized comps for
             // splitting below; booster panel is wider still.
+            // v0.26 Level 185: super-tall clay sinks span all three
+            // rows (~1119px = 0.55h at 944x2047) and were excluded
+            // by the 0.46h cap — reader saw 12 bottles, no sinks,
+            // no empty, planner stuck twice (relay 6888-6915).
+            // Board area is 0.25h..0.85h, so 0.62h still excludes
+            // header/booster merges while admitting row-spanning
+            // sinks; classify() tall path handles capacity/clay.
             if (cw in (w * 0.05).toInt()..(w * 0.48).toInt() &&
-                ch in (h * 0.05).toInt()..(h * 0.46).toInt() &&
+                ch in (h * 0.05).toInt()..(h * 0.62).toInt() &&
                 area > 200
             ) comps.add(comp)
         }
