@@ -1999,3 +1999,43 @@ synthetic L209 board + canProveDead controls. Suites: solver
 `magicsortagent38.apk` over v0.37, resume Level 209, Start —
 expect green 0->10 progress pour, no proven-dead stop; rescue
 only if the board later truly dies/stalls.
+
+## v0.39: terminal-pour gate — hidden layers don't excuse zero legal moves (relay 17638-17716)
+
+Level 209 continued on v0.38. Relay: proven-dead stop at
+17663 (11 bottles, racks=2), Sonam resumed/poured blue into
+its tag bottle, board expanded 11 -> 13 -> 15 bottles
+(racks 2 -> 1 -> 0), pink 5->12 poured, then at 17703 the
+only legal moves were hue162 6->10 / 8->10 — both fill
+bottle 10, mobility legal=0, planner all-lines-die. v0.38
+poured 6->10 anyway; game_no_moves popup at 17712,
+agent_stuck 17714.
+
+Root cause: hidden "?" layers made death "unproven"
+(`canProveDead=false`, so `provenAllLinesDie=false`), and
+the executor gate only fired on proven death / proven
+all-lines-die / last-empty spend. But a pour leaving zero
+known legal moves is terminal in the game regardless of
+hidden contents — there is no move left to reveal or reach
+them with, unless the pour itself completes a bottle, pours
+a key layer, or thaws ice.
+
+Fix: `Solver.isTerminalPour(board, move)` — after-state has
+zero legal moves (empty-swaps count as legal, matching the
+game) on an unfinished board, with no completion / key-pour
+/ ice-thaw transition. Executor gate treats a terminal pour
+like proven death: relaxed-destination trial first, fresh
+re-read once, then extreme rescue / stop WITHOUT pouring
+(hidden-top/rack/covered "escape" no longer applies — it
+cannot be reached without a legal move). Sonam can still tap
+the gamble himself after the stop.
+
+Regression (SolverTest): exact relay-17703 15-bottle board —
+both hue162 pours flagged terminal; completing pour, reveal
+pour leaving a legal move, and empty-swap after-state are
+not terminal. Suites: solver 162 PASS, fixture 350 PASS.
+Retest: install `magicsortagent39.apk` over v0.38, Start,
+resume board if still open — on a zero-legal-move-after
+board expect the gate log (`terminalPour=true`), rescue or
+stop with the dying move NOT poured, no No-Moves popup
+caused by the agent.

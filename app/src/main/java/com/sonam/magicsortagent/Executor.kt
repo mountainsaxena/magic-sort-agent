@@ -913,10 +913,23 @@ class Executor(private val context: Context) {
                     val m0 = plan.first()
                     val spendsLast =
                         Solver.spendsLastEmptyNonCompleting(planBoard, m0)
-                    if (lastSolveProvenDead || lastPlanAllDie || spendsLast) {
+                    // v0.39 (relay 17703-17714): a pour leaving zero
+                    // known legal moves without completing/unlocking
+                    // is terminal even when hidden layers make death
+                    // "unproven" — the game showed No Available
+                    // Moves right after hue162 6->10. Gate it like
+                    // proven death: trial, fresh re-read, rescue/stop
+                    // WITHOUT pouring; Sonam can still tap the gamble
+                    // himself after the stop.
+                    val terminalPour =
+                        Solver.isTerminalPour(planBoard, m0)
+                    if (lastSolveProvenDead || lastPlanAllDie ||
+                        spendsLast || terminalPour) {
                         val trigger = when {
                             lastSolveProvenDead -> "exact solver: no solution"
                             lastPlanAllDie -> "planner all-lines-die"
+                            terminalPour -> "terminal pour: zero legal " +
+                                "moves after, no completion/unlock"
                             else -> "chosen move spends last empty " +
                                 "without completing"
                         }
@@ -927,9 +940,16 @@ class Executor(private val context: Context) {
                             plan = trial.plan; trialMove = trial.move
                             lastSolveProvenDead = false
                             lastPlanAllDie = false
-                        } else if (lastSolveProvenDead || lastPlanAllDie) {
+                        } else if (lastSolveProvenDead || lastPlanAllDie ||
+                            terminalPour) {
                             val after0 = Solver.apply(planBoard, m0)
-                            val escape = after0.bottles[m0.to].isComplete ||
+                            // A terminal pour has no escape by
+                            // construction (zero legal moves, no
+                            // completion/key/thaw) — hidden tops,
+                            // racks and covered bottles cannot be
+                            // reached without a legal move (v0.39).
+                            val escape = !terminalPour &&
+                                (after0.bottles[m0.to].isComplete ||
                                 after0.bottles.any { !it.locked &&
                                     it.top == magicsort.solver.UNKNOWN } ||
                                 planBoard.bottles.any { it.locked } ||
@@ -937,12 +957,13 @@ class Executor(private val context: Context) {
                                 // death unproven (v0.38 L209).
                                 rackCount > 0 || coveredNow > 0 ||
                                 // Ice thaw is an unlock transition (v0.34).
-                                Solver.thawsIce(planBoard, m0)
+                                Solver.thawsIce(planBoard, m0))
                             if (lastSolveProvenDead || !escape) {
                                 if (rescueGateStates.add(canon)) {
                                     AgentBus.log("Proven-dead/all-die board " +
                                         "(solveDead=$lastSolveProvenDead " +
-                                        "allDie=$lastPlanAllDie) — fresh " +
+                                        "allDie=$lastPlanAllDie " +
+                                        "terminalPour=$terminalPour) — fresh " +
                                         "re-read once before stopping")
                                     sleep(700)
                                     continue

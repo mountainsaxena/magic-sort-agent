@@ -1789,6 +1789,35 @@ object Solver {
         return !after.bottles[move.to].isComplete
     }
 
+    /** True if [move] leaves ZERO known legal moves on an
+     *  unfinished board without completing a bottle, pouring a
+     *  key layer, or thawing ice — relay 17703-17714 (v0.38):
+     *  hue162 6->10 filled bottle 10, mobility legal=0, planner
+     *  all-lines-die, but hidden "?" layers made death
+     *  "unproven" (canProveDead=false) so the proven-dead gate
+     *  never fired and the pour was made; the game immediately
+     *  showed No Available Moves. A hidden top is a gamble, not
+     *  mobility: with no known legal move after the pour there
+     *  is nothing to continue with unless the pour itself
+     *  triggers an unlock transition (completion / key pour /
+     *  ice thaw). Empty-swaps count as legal here (the game
+     *  allows them), so a swap-only board is not terminal. */
+    fun isTerminalPour(board: Board, move: Move): Boolean {
+        if (move.from !in board.bottles.indices ||
+            move.to !in board.bottles.indices) return false
+        val after = apply(board, move)
+        if (after.bottles[move.to].isComplete &&
+            !board.bottles[move.to].isComplete) return false
+        val src = board.bottles[move.from]
+        if (src.hasKey && src.keyLayer >= src.layers.size - move.amount)
+            return false
+        if (thawsIce(board, move)) return false
+        val unfinished = after.bottles.any {
+            !it.locked && !it.isEmpty && !it.isComplete }
+        if (!unfinished) return false
+        return legalMoves(after, allowEmptySwap = true).isEmpty()
+    }
+
     /** Replan on the relaxed-destination board and apply the
      *  acceptance gate above. Null = no trial (nothing was
      *  relaxed, relaxed line dies/proven dead, first move does

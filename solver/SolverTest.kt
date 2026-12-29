@@ -1579,6 +1579,49 @@ fun main() {
             "move=${pp0?.move} proven=${pp0?.provenAllLinesDie}")
     }
 
+    // ---- v0.39: terminal pour gate (relay 17703-17714) ----
+    // 15-bottle board, racks=0, hidden "?" layers, no empty.
+    // Only legal moves: hue162 6->10 / 8->10, both fill bottle
+    // 10 and leave zero known legal moves. v0.38 poured 6->10
+    // (death "unproven" due to unknowns) and the game showed
+    // No Available Moves. isTerminalPour must flag both.
+    run {
+        val b17703 = Board(listOf(
+            Bottle(listOf(3, 17, 3, 1)), Bottle(listOf(2, 3, 4, 1)),
+            Bottle(listOf(4, 4), onlyColor = 4),
+            Bottle(listOf(0, 7, 16, 16)), Bottle(listOf(7, 8, 3, 11)),
+            Bottle(listOf(UNKNOWN, 17, UNKNOWN, 11)),
+            Bottle(listOf(UNKNOWN, 17, UNKNOWN, 127)),
+            Bottle(listOf(UNKNOWN, 8)),
+            Bottle(listOf(UNKNOWN, 0, UNKNOWN, 127)),
+            Bottle(listOf(6, 11, 2)), Bottle(listOf(1, 1, 127)),
+            Bottle(listOf(8, 0)), Bottle(listOf(5, 5, 5, 5)),
+            Bottle(listOf(0, 2, 2, 17)), Bottle(listOf(7, 6, 6, 6))))
+        check("v0.39 relay17703 hue162 6->10 is terminal pour",
+            Solver.isTerminalPour(b17703, Move(6, 10, 1, 127)))
+        check("v0.39 relay17703 hue162 8->10 is terminal pour",
+            Solver.isTerminalPour(b17703, Move(8, 10, 1, 127)))
+        // Completing pour is never terminal (unlock transition),
+        // even with no legal move after it.
+        val completing = Board(listOf(
+            Bottle(listOf(5, 5, 5)), Bottle(listOf(5)),
+            Bottle(listOf(1, 2))))
+        check("v0.39 completing pour not terminal",
+            !Solver.isTerminalPour(completing, Move(1, 0, 1, 5)))
+        // Reveal pour leaving a known legal move is not terminal.
+        val reveal = Board(listOf(
+            Bottle(listOf(UNKNOWN, 6)), Bottle(listOf(7, 6, 6)),
+            Bottle(listOf(2)), Bottle(listOf(3, 2))))
+        check("v0.39 reveal with legal move after not terminal",
+            !Solver.isTerminalPour(reveal, Move(0, 1, 1, 6)))
+        // Empty-swap-only after-state is not terminal (game
+        // allows the swap; no No-Moves popup).
+        val swapOnly = Board(listOf(
+            Bottle(listOf(2, 2)), Bottle(listOf(1, 1)), Bottle()))
+        check("v0.39 empty-swap after-state not terminal",
+            !Solver.isTerminalPour(swapOnly, Move(0, 2, 2, 2)))
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
