@@ -31,12 +31,13 @@ data class Bottle(
     val unlockColor: Int? = null,
     // Ice bottle (v0.34, Level 200): bottom row sits in a bright
     // cyan ice strip/base. Sonam: "One of them have to be solved
-    // for the ice to break." Model (corrected from the L200
-    // fixture): iced bottles are NORMAL sources and destinations
-    // — mixed full iced bottles cannot complete by pouring in,
-    // so pour-out must be allowed. Solving ONE iced bottle
-    // (completing it OR emptying it by a pour) thaws the whole
-    // frozen cluster. Planner strongly prioritizes that solve.
+    // for the ice to break." v0.35 correction (relay 14167-14208):
+    // iced bottles CANNOT be lifted/poured out — taps on frozen
+    // sources no-op. Frozen = DESTINATION-ONLY (like clay sink,
+    // normal capacity): solve one by pouring IN to complete a
+    // partial single-color iced bottle (slate/orange on L200),
+    // which thaws the whole cluster; then normal rules. Planner
+    // strongly prioritizes completing an iced bottle.
     val frozen: Boolean = false
 ) {
     val hasKey get() = keyLayer in layers.indices
@@ -125,7 +126,7 @@ object Solver {
         val bs = board.bottles
         for (i in bs.indices) {
             val src = bs[i]
-            if (src.locked || src.isEmpty || src.sinkOnly) continue // clay-base: pour-in only, never source
+            if (src.locked || src.isEmpty || src.sinkOnly || src.frozen) continue // clay/ice: pour-in only, never source (v0.35 relay 14167-14208: frozen source taps no-op)
             val color = src.top ?: continue
             if (color == UNKNOWN) continue            // cannot pour a hidden layer
             if (src.isComplete) continue              // corked: never a source, whatever the tag read
@@ -135,6 +136,11 @@ object Solver {
                 if (dst.locked || dst.isComplete || dst.free == 0) continue // corked: never a destination
                 if (dst.onlyColor != null && dst.onlyColor != color) continue
                 if (!dst.isEmpty && dst.top != color) continue  // includes unknown top
+                // v0.35 ice: pouring into a MIXED frozen bottle can
+                // never complete it and traps the group (frozen
+                // cannot pour back out) — banned. Frozen destination
+                // must be empty or single-color (completable).
+                if (dst.frozen && !dst.isEmpty && !dst.isSingleColor) continue
                 // Prune: moving a whole single-color bottle into an empty bottle
                 // changes nothing (same canonical state) — except into a tagged
                 // bottle, which can be real progress toward its required color.
@@ -147,15 +153,13 @@ object Solver {
                 // group into the last empty, reveal added bottles
                 // with empty=0, board died (game_no_moves 4304/4442).
                 if (dst.isEmpty && dst.onlyColor == null && src.isSingleColor &&
-                    !allowEmptySwap && !src.frozen && !dst.frozen &&
+                    !allowEmptySwap && !dst.frozen &&
                     !(src.onlyColor != null && src.top != src.onlyColor)) continue
-                // v0.34 ice exception above: whole single-color
-                // FROZEN source into an empty bottle EMPTIES the
-                // iced bottle (solves it -> cluster thaws), and
-                // pouring into an empty FROZEN bottle can complete
-                // it — neither is a no-op swap. Frozen bottles are
-                // otherwise normal sources/destinations: matching
-                // top or empty destination, whole-group rule.
+                // v0.35 ice: frozen is destination-only. Pouring
+                // into an empty FROZEN bottle commits that color
+                // (cannot pour back out) but can complete it and
+                // thaw — not a no-op swap; planner penalizes the
+                // non-completing commit (transitionAdjustment).
                 // WHOLE-GROUP rule (v0.7, live Level 174): Magic Sort
                 // does NOT split the top group to fit a smaller gap.
                 // Evidence: after move 8 the only model-legal pour was
@@ -188,13 +192,12 @@ object Solver {
                 dst.layers.size + (src.keyLayer - (src.layers.size - move.amount))
                 else dst.keyLayer,
             keyColor = if (keyPoured) src.keyColor else dst.keyColor)
-        // Ice thaw (v0.34, L200): solving ONE iced bottle breaks
-        // the ice for the whole cluster. Solved = the iced bottle
-        // becomes COMPLETE (pour in) or EMPTY (pour out) via this
-        // pour. Completing a non-frozen bottle does NOT thaw.
-        val srcAfter = bs[move.from]; val dstAfter = bs[move.to]
-        val thaws = (src.frozen && srcAfter.isEmpty) ||
-            (dst.frozen && dstAfter.isComplete && !dst.isComplete)
+        // Ice thaw (v0.35, L200): completing ONE iced bottle by
+        // pouring IN breaks the ice for the whole cluster.
+        // Frozen bottles cannot pour out, so emptying is not a
+        // thaw path. Completing a non-frozen bottle does NOT thaw.
+        val dstAfter = bs[move.to]
+        val thaws = dst.frozen && dstAfter.isComplete && !dst.isComplete
         if (thaws) {
             for (k in bs.indices)
                 if (bs[k].frozen) bs[k] = bs[k].copy(frozen = false)
@@ -363,27 +366,25 @@ object Solver {
         return h / kotlin.math.ln(dist.size.toDouble())
     }
 
-    /** How close a frozen bottle is to being SOLVED (v0.34):
-     *  1.0 = empty or complete (thaw trigger), near 0 = full
-     *  mixed. Two paths: emptying (few layers left) and
-     *  completing (single-color, near full). Mixed bottles can
-     *  only be solved by emptying, so their completion path is
-     *  discounted by top-group share. */
+    /** How close a frozen bottle is to being SOLVED (v0.35):
+     *  destination-only, so the ONLY path is completing it by
+     *  pouring in: single-color partial = layers/capacity.
+     *  Mixed frozen = 0 (unsolvable until another iced bottle
+     *  thaws the cluster); empty frozen = 0 (needs a full x4
+     *  pour-in to complete). Complete = 1.0 (thaw trigger). */
     fun frozenSolveCloseness(b: Bottle): Double {
-        if (!b.frozen || b.isEmpty || b.isComplete) return 1.0
-        val emptyPath = 1.0 - b.layers.size.toDouble() / b.capacity
-        val completePath = if (b.isSingleColor)
-            b.layers.size.toDouble() / b.capacity
-        else b.topGroup.toDouble() / b.capacity * 0.5
-        return maxOf(emptyPath, completePath)
+        if (!b.frozen) return 1.0
+        if (b.isComplete) return 1.0
+        if (!b.isSingleColor) return 0.0
+        return b.layers.size.toDouble() / b.capacity
     }
 
     /** True if [move] on [before] solves an iced bottle and
-     *  thaws the frozen cluster (v0.34). */
+     *  thaws the frozen cluster (v0.35: completing it pour-in). */
     fun thawsIce(before: Board, move: Move): Boolean {
         val src = before.bottles.getOrNull(move.from) ?: return false
         val dst = before.bottles.getOrNull(move.to) ?: return false
-        if (!src.frozen && !dst.frozen) return false
+        if (src.frozen || !dst.frozen) return false // frozen never source
         val after = apply(before, move)
         return before.bottles.any { it.frozen } &&
             after.bottles.none { it.frozen }
@@ -408,15 +409,12 @@ object Solver {
         val sackTargets = board.bottles.filter { it.locked }
             .mapNotNull { it.unlockColor }.toSet()
         score += unlocked.count { it.isComplete && it.top in sackTargets } * 600.0
-        // Ice cluster (v0.34, L200): every still-frozen bottle is
-        // locked potential; the board gets much better as the
-        // CLOSEST iced bottle approaches solved (empty/complete),
-        // because solving one thaws all. Price the best closeness
-        // heavily and each frozen bottle's closeness lightly, so
-        // lines that work an iced bottle toward solved (pour out
-        // toward empty, pour in toward complete) beat unrelated
-        // consolidations. A thawed board (no frozen) keeps the
-        // full bonus via the transition adjustment + freed moves.
+        // Ice cluster (v0.35, L200): frozen = destination-only;
+        // board improves as the CLOSEST completable iced bottle
+        // (single-color partial) approaches complete, because
+        // completing one thaws all. Price best closeness heavily
+        // so lines bringing its color from unfrozen bottles beat
+        // unrelated consolidations.
         val frozenBottles = unlocked.filter { it.frozen && !it.isComplete }
         if (frozenBottles.isNotEmpty()) {
             val bestClose = frozenBottles.maxOf { frozenSolveCloseness(it) }
@@ -691,30 +689,20 @@ object Solver {
             adj += 1800.0
         if (completes && before.bottles.any {
                 it.locked && it.unlockColor == move.color }) adj += 600.0
-        // Ice (v0.34, L200): thawing the cluster is an unlock
-        // transition on par with a rack phase change — the whole
-        // frozen row becomes normal. Price it above a plain
-        // completion so the planner solves an iced bottle first
-        // whenever a thawing pour exists. Non-thawing pours that
-        // move an iced bottle toward solved (out toward empty,
-        // in toward complete) earn closeness-proportional bonus;
-        // pouring INTO a mixed iced bottle without completing
-        // (burying it further from empty) is penalized.
-        val thaws = (srcBefore.frozen && srcAfter.isEmpty) ||
-            (dstBefore.frozen && completes)
+        // Ice (v0.35, L200): thawing the cluster is an unlock
+        // transition — price above plain completion. Frozen is
+        // destination-only: pours INTO a single-color iced
+        // partial earn closeness bonus (bring its color from
+        // unfrozen); pour into EMPTY frozen without completing
+        // commits/traps that color — penalized like empty clay.
+        val thaws = dstBefore.frozen && completes
         if (thaws) adj += 2600.0
-        else {
-            if (srcBefore.frozen && !srcBefore.isComplete) {
-                val gain = frozenSolveCloseness(srcAfter.copy(frozen = true)) -
-                    frozenSolveCloseness(srcBefore)
-                adj += 500.0 * gain + 60.0 * move.amount
-            }
-            if (dstBefore.frozen && !dstBefore.isComplete) {
+        else if (dstBefore.frozen && !dstBefore.isComplete) {
+            if (dstBefore.isEmpty) adj -= 350.0
+            else {
                 val gain = frozenSolveCloseness(dstAfter.copy(frozen = true)) -
                     frozenSolveCloseness(dstBefore)
-                adj += 500.0 * gain +
-                    if (dstBefore.isSingleColor || dstBefore.isEmpty)
-                        60.0 * move.amount else -140.0
+                adj += 500.0 * gain + 60.0 * move.amount
             }
         }
         // Key progress (v0.16): pouring the key layer itself, or
@@ -876,15 +864,10 @@ object Solver {
                 if (move.color in targetColors) " (rack target)" else " (may unlock sack)")
         if (before.bottles[move.to].isEmpty) r.add("uses an empty bottle")
         else r.add("consolidates color ${move.color} x${move.amount} onto matching top")
-        if (before.bottles[move.from].frozen &&
-                after.bottles[move.from].isEmpty)
-            r.add("EMPTIES iced bottle ${move.from} — solves it, ice cluster breaks/thaws")
-        else if (before.bottles[move.to].frozen && dstAfter.isComplete)
+        if (before.bottles[move.to].frozen && dstAfter.isComplete)
             r.add("COMPLETES iced bottle ${move.to} — solves it, ice cluster breaks/thaws")
-        else if (before.bottles[move.from].frozen)
-            r.add("pours OUT of iced bottle ${move.from} toward solving it (empty/complete breaks ice)")
         else if (before.bottles[move.to].frozen)
-            r.add("pours INTO iced bottle ${move.to} toward completing it (breaks ice)")
+            r.add("pours INTO iced bottle ${move.to} toward completing it (destination-only; completing breaks ice)")
         if (before.bottles[move.to].sinkOnly)
             r.add("into clay-base bottle ${move.to} (pour-in only, matching color, committed)")
         else if (before.bottles[move.to].onlyColor == move.color)
@@ -973,11 +956,9 @@ object Solver {
         val effHistory = history
         fun isEmptySwap(m: Move): Boolean {
             val src = board.bottles[m.from]; val dst = board.bottles[m.to]
-            // v0.34: emptying/completing an ICED bottle via an
-            // empty destination thaws the cluster — real progress,
-            // never a swap (swap gating would drop the thaw move
-            // whenever another safe move exists).
-            if (src.frozen || dst.frozen) return false
+            // v0.35: pouring into an empty ICED bottle commits
+            // the color / can complete+thaw — never a swap.
+            if (dst.frozen) return false
             return dst.isEmpty && dst.onlyColor == null &&
                 src.isSingleColor && m.amount == src.layers.size
         }
@@ -996,6 +977,7 @@ object Solver {
         // detected earlier/deeper, before the fatal pour.
         val effDepth = minOf(maxDepth,
             if (racks > 0 || board.bottles.any { it.hasKey } ||
+                board.bottles.any { it.frozen && !it.isComplete } ||
                 board.bottles.none { !it.locked && it.isEmpty }) 12 else 10)
         val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 140)
             else minOf(beamWidth, 220)
@@ -1064,7 +1046,7 @@ object Solver {
         }
         fun triggersTransition(m: Move): Boolean =
             completes(board, m) || poursKey(m) || exposesKey(m) ||
-                thawsIce(board, m) // v0.34 ice thaw = unlock transition
+                thawsIce(board, m) // v0.35 ice thaw = unlock transition
         fun exempt(m: Move): Boolean {
             if (!triggersTransition(m)) return false
             val after = apply(board, m)

@@ -1322,11 +1322,12 @@ fun main() {
     }
 
 
-    // ---- v0.34 ice bottles (Level 200) ----
+    // ---- v0.35 ice bottles (Level 200, relay 14167-14208) ----
     // Sonam: "One of them have to be solved for the ice to
-    // break." Iced bottles are normal sources/destinations
-    // (mixed full iced bottles cannot complete by pouring in);
-    // solving one (empty OR complete via pour) thaws all.
+    // break." v0.34 poured OUT of iced bottles (6->2 yellow,
+    // 11->2 green): source never lifted, taps no-op. Frozen =
+    // DESTINATION-ONLY; solve by pouring IN to complete a
+    // partial single-color iced bottle -> cluster thaws.
     run {
         val ice = Board(listOf(
             Bottle(listOf(2, 7, 1, 1), frozen = true),   // 0 mixed full iced
@@ -1337,28 +1338,17 @@ fun main() {
             Bottle(emptyList()),                         // 5 empty
             Bottle(emptyList(), frozen = true)))         // 6 empty iced
         val legal = Solver.legalMoves(ice)
-        check("ice: frozen source allowed (pour out of mixed iced)",
-            legal.any { it.from == 0 && it.to == 5 }, "legal=$legal")
-        check("ice: matching pour into frozen allowed",
+        check("ice v0.35: frozen never source (relay 14167 pour-out banned)",
+            legal.none { ice.bottles[it.from].frozen }, "legal=$legal")
+        check("ice: matching pour into frozen partial allowed",
             legal.any { it.from == 3 && it.to == 1 }, "legal=$legal")
         check("ice: non-matching pour into frozen banned",
             legal.none { it.to == 1 && it.color != 16 } &&
                 legal.none { it.to == 2 && it.color != 2 }, "legal=$legal")
-        check("ice: whole single-color frozen into empty allowed (thaw, not swap)",
-            legal.any { it.from == 1 && it.to == 5 && it.amount == 2 },
-            "legal=$legal")
-        check("ice: pour into empty frozen allowed",
+        check("ice: pour into mixed frozen banned (traps group)",
+            legal.none { it.to == 0 }, "legal=$legal")
+        check("ice: pour into empty frozen allowed (commit/complete)",
             legal.any { it.from == 4 && it.to == 6 }, "legal=$legal")
-        // Emptying an iced bottle thaws the whole cluster.
-        val thawed = Solver.apply(ice, Move(1, 5, 2, 16))
-        check("ice: emptying iced bottle thaws all frozen",
-            thawed.bottles.none { it.frozen } &&
-                thawed.bottles[1].isEmpty &&
-                thawed.bottles[5].layers == listOf(16, 16),
-            "after=$thawed")
-        check("ice: thawsIce detects emptying thaw",
-            Solver.thawsIce(ice, Move(1, 5, 2, 16)) &&
-                !Solver.thawsIce(ice, Move(3, 1, 1, 16)))
         // Completing an iced bottle thaws all.
         val ice2 = Board(listOf(
             Bottle(listOf(16, 16, 16), frozen = true),
@@ -1368,6 +1358,9 @@ fun main() {
         check("ice: completing iced bottle thaws all frozen",
             thawed2.bottles.none { it.frozen } &&
                 thawed2.bottles[0].isComplete, "after=$thawed2")
+        check("ice: thawsIce detects completing thaw only",
+            Solver.thawsIce(ice2, Move(2, 0, 1, 16)) &&
+                !Solver.thawsIce(ice, Move(3, 1, 1, 16)))
         // Completing a NON-frozen bottle does not thaw.
         val ice3 = Board(listOf(
             Bottle(listOf(16, 16), frozen = true),
@@ -1376,11 +1369,11 @@ fun main() {
         val notThawed = Solver.apply(ice3, Move(2, 1, 1, 3))
         check("ice: completing non-frozen bottle does not thaw",
             notThawed.bottles[0].frozen && notThawed.bottles[1].isComplete)
-        // Partial pour out of frozen keeps the cluster frozen.
-        val partial = Solver.apply(ice, Move(0, 5, 2, 1))
-        check("ice: partial pour out keeps frozen",
+        // Partial pour into frozen keeps cluster frozen.
+        val partial = Solver.apply(ice, Move(3, 1, 1, 16))
+        check("ice: partial pour in keeps frozen",
             partial.bottles.count { it.frozen } == 4 &&
-                partial.bottles[0].layers == listOf(2, 7))
+                partial.bottles[1].layers == listOf(16, 16, 16))
         // Canonical / toString / goal semantics.
         check("ice: canonical includes frozen",
             Board(listOf(Bottle(listOf(1, 1), frozen = true))).canonical() !=
@@ -1395,19 +1388,21 @@ fun main() {
                 Bottle(emptyList()))).isGoal() &&
                 Board(listOf(Bottle(listOf(1, 1, 1, 1), frozen = true),
                     Bottle(emptyList()))).isGoal())
-        // Scoring: thaw transition >> non-thaw; closeness gradient.
+        // Scoring: thaw >> non-thaw; closeness completion-only.
         check("ice: thaw transition bonus is unlock-class",
-            Solver.transitionAdjustment(ice, Move(1, 5, 2, 16), thawed) > 2000.0,
-            "adj=${Solver.transitionAdjustment(ice, Move(1, 5, 2, 16), thawed)}")
-        check("ice: closeness x3 single > x2 single > full mixed",
+            Solver.transitionAdjustment(ice2, Move(2, 0, 1, 16), thawed2) > 2000.0,
+            "adj=${Solver.transitionAdjustment(ice2, Move(2, 0, 1, 16), thawed2)}")
+        check("ice: closeness x3 single > x2 single > mixed/empty=0",
             Solver.frozenSolveCloseness(Bottle(listOf(1, 1, 1), frozen = true)) >
                 Solver.frozenSolveCloseness(Bottle(listOf(1, 1), frozen = true)) &&
-                Solver.frozenSolveCloseness(Bottle(listOf(1, 1), frozen = true)) >
+                Solver.frozenSolveCloseness(Bottle(listOf(1, 1), frozen = true)) > 0.0 &&
                 Solver.frozenSolveCloseness(
-                    Bottle(listOf(2, 7, 1, 1), frozen = true)))
-        // Planner prioritizes the iced-solve path on the true
-        // L200 board: slate into iced slate, then emptying it
-        // thaws within 2 planner moves.
+                    Bottle(listOf(2, 7, 1, 1), frozen = true)) == 0.0 &&
+                Solver.frozenSolveCloseness(
+                    Bottle(emptyList(), frozen = true)) == 0.0)
+        // True L200 board: planner FIRST move pours INTO an iced
+        // partial (slate 0->7), never out of frozen; thaws by
+        // completing slate (uncover bottle4 slate via empties).
         var l200 = Board(listOf(
             Bottle(listOf(3, 1, 0, 16)), Bottle(listOf(0, 6, 0, 4)),
             Bottle(), Bottle(),
@@ -1420,10 +1415,12 @@ fun main() {
             Bottle(listOf(1, 3, 5, 7), frozen = true)))
         val hist200 = HashSet<String>(); var last200: Move? = null
         var thawMoveIdx = -1; var firstMove: Move? = null
-        for (i in 0 until 4) {
+        var everFrozenSource = false
+        for (i in 0 until 8) {
             val pp = Solver.planProgress(l200, history = hist200,
                 lastMove = last200) ?: break
             if (i == 0) firstMove = pp.move
+            if (l200.bottles[pp.move.from].frozen) everFrozenSource = true
             hist200.add(l200.canonical())
             val wasFrozen = l200.bottles.any { it.frozen }
             l200 = Solver.apply(l200, pp.move); last200 = pp.move
@@ -1431,17 +1428,21 @@ fun main() {
                 thawMoveIdx = i; break
             }
         }
-        check("ice L200: planner first move works an iced bottle",
-            firstMove != null &&
-                (firstMove.from in 6..11 || firstMove.to in 6..11),
+        check("ice L200 v0.35: planner first move pours INTO iced partial",
+            firstMove != null && firstMove.to in 6..11 &&
+                !Board(listOf(Bottle(listOf(2, 7, 1, 1), frozen = true)))
+                    .bottles[0].isSingleColor &&
+                firstMove.color == 16,
             "first=$firstMove")
-        check("ice L200: planner thaws cluster within 4 moves",
-            thawMoveIdx in 0..3, "thawMoveIdx=$thawMoveIdx")
-        // Exact solver handles frozen cluster to goal.
-        expectSolved("ice: exact solve with frozen cluster", Board(listOf(
-            Bottle(listOf(0, 1), frozen = true),
-            Bottle(listOf(1, 0), frozen = true),
-            Bottle(listOf(0, 0)), Bottle(listOf(1, 1)),
+        check("ice L200 v0.35: never frozen source in thaw line",
+            !everFrozenSource)
+        check("ice L200 v0.35: planner thaws cluster within 8 moves",
+            thawMoveIdx in 0..7, "thawMoveIdx=$thawMoveIdx board=$l200")
+        // Exact solver: frozen source ban + thaw transition.
+        expectSolved("ice: exact solve completes iced then normal", Board(listOf(
+            Bottle(listOf(0, 0, 0), frozen = true),
+            Bottle(listOf(1, 1, 1), frozen = true),
+            Bottle(listOf(0)), Bottle(listOf(1)),
             Bottle(emptyList()))))
         // Reshuffle never picks a frozen bottle.
         check("ice: reshuffle never picks frozen",

@@ -729,14 +729,15 @@ class Executor(private val context: Context) {
                         !reading.bottles[f].tappable || !reading.bottles[t].tappable ||
                         board.bottles[f].isEmpty || board.bottles[t].locked ||
                         board.bottles[f].isComplete || board.bottles[t].isComplete ||
-                        board.bottles[f].sinkOnly // clay-base: pour-in only
+                        board.bottles[f].sinkOnly || // clay-base: pour-in only
+                        board.bottles[f].frozen // ice: destination-only (v0.35)
                     ) {
                         AgentBus.log("Tap-pair override $f->$t invalid on current board — ignoring")
                         continue
                     }
-                    // Ice (v0.34): frozen source/destination are
-                    // tappable (normal pour rules); a non-matching
-                    // pour into a non-empty frozen bottle is not.
+                    // Ice (v0.35): frozen destination-only; a
+                    // non-matching pour into a non-empty frozen
+                    // bottle is not tappable either.
                     if (board.bottles[t].frozen && !board.bottles[t].isEmpty &&
                         board.bottles[t].top != board.bottles[f].top) {
                         AgentBus.log("Tap-pair override $f->$t: non-matching pour into iced bottle — ignoring")
@@ -749,16 +750,13 @@ class Executor(private val context: Context) {
                     }
                     listOf(Move(f, t, amount, board.bottles[f].top ?: -1))
                 } else if (planBoard.bottles.any { it.frozen && !it.isComplete }) {
-                    // Ice cluster (v0.34, L200): partial planner
-                    // first — it strongly prioritizes solving an
-                    // iced bottle (empty/complete -> cluster thaws)
-                    // and replans after the thaw. Exact A* would
-                    // happily pour out of mixed iced bottles for
-                    // many moves before thawing, which is exactly
-                    // the unverified mechanic to test last, not
-                    // first. Once thawed, exact solving resumes.
-                    AgentBus.log("Ice cluster: ${planBoard.bottles.count { it.frozen }} frozen bottle(s) — " +
-                        "partial planner prioritizing iced-bottle solve/thaw")
+                    // Ice cluster (v0.35, L200): partial planner
+                    // first — frozen destination-only, it brings
+                    // the completable iced partial's color from
+                    // unfrozen bottles, completes it, cluster
+                    // thaws, replans. Once thawed, exact resumes.
+                    AgentBus.log("Ice cluster: ${planBoard.bottles.count { it.frozen }} frozen bottle(s) destination-only — " +
+                        "partial planner prioritizing completing an iced bottle/thaw")
                     partialPlan(planBoard, reading)
                 } else if (!planBoard.hasUnknown && planBoard.bottles.none { it.locked }) {
                     // Fully known board: exact solver first. If it cannot
@@ -893,8 +891,8 @@ class Executor(private val context: Context) {
                 // tag read says. Planner legalMoves already excludes
                 // them; this is belt-and-braces before any tap.
                 if (expectedSrc.isComplete || expectedDst.isComplete ||
-                    expectedSrc.sinkOnly) {
-                    AgentBus.log("Plan $move touches a completed/corked or clay-base source bottle — replanning, no tap")
+                    expectedSrc.sinkOnly || expectedSrc.frozen) {
+                    AgentBus.log("Plan $move touches a completed/corked or clay/ice source bottle — replanning, no tap")
                     continue
                 }
                 if (expectedDst.frozen && !expectedDst.isEmpty &&
@@ -907,9 +905,7 @@ class Executor(private val context: Context) {
                     "${Palette.name(move.color)} x${move.amount}" +
                     when {
                         Solver.thawsIce(planBoard, move) ->
-                            " — solves iced bottle, expecting ice cluster to break/thaw"
-                        expectedSrc.frozen ->
-                            " — pours OUT of iced bottle ${move.from} toward solving it"
+                            " — completes iced bottle, expecting ice cluster to break/thaw"
                         expectedDst.frozen ->
                             " — pours INTO iced bottle ${move.to} toward completing it"
                         else -> ""
@@ -1002,14 +998,15 @@ class Executor(private val context: Context) {
                     }
                     if (srcObj.bottle?.isComplete == true ||
                         dstObj.bottle?.isComplete == true ||
-                        srcObj.bottle?.sinkOnly == true) {
+                        srcObj.bottle?.sinkOnly == true ||
+                        srcObj.bottle?.frozen == true) {
                         AgentBus.log("Fresh read: $move source/destination is " +
-                            "completed/corked or clay-base source — replanning, no tap")
+                            "completed/corked or clay/ice source — replanning, no tap")
                         outcome = "identity"
                         break
                     }
-                    // Ice fresh-read guard (v0.34, like sinkOnly):
-                    // frozen SOURCE is tappable by design; frozen
+                    // Ice fresh-read guard (v0.35, like sinkOnly):
+                    // frozen source never tapped (above); frozen
                     // destination must be empty or matching-top.
                     if (dstObj.bottle?.frozen == true &&
                         dstObj.bottle.isEmpty.not() &&

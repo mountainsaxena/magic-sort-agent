@@ -1796,3 +1796,31 @@ Retest: install `magicsortagent34.apk` over v0.33 (grants
 persist), Start on Level 200; expect "Ice cluster: 6 frozen
 bottle(s)" then an iced-solve move (slate toward iced
 slate / emptying it) and the ice breaking.
+
+## v0.35: ice destination-only (Level 200, relay 14167-14208)
+
+Sonam: "Not working." v0.34 read L200 correctly (12 bottles,
+frozen=6) but poured OUT of iced bottles (6->2 yellow,
+11->2 green): frozen source never lifted, taps no-op.
+Conclusion: iced bottles cannot be lifted/poured out.
+
+Model corrected: frozen = DESTINATION-ONLY (like clay sink,
+normal capacity). Solve one by pouring IN to complete a
+partial single-color iced bottle (L200: slate x2 bottle7,
+orange x2 bottle10); completing thaws the whole cluster,
+then normal rules. Pour into mixed frozen banned (can never
+complete, traps the group); pour into empty frozen allowed
+but penalized unless completing (commits/traps the color).
+Closeness is completion-only (single-color layers/capacity;
+mixed/empty = 0). Executor guards: frozen source never
+tapped (plan, override, fresh-read), like sinkOnly. Exact
+solver: frozen source ban + thaw on iced completion.
+Planner depth 12 on frozen boards.
+
+Regression: L200 fixture planner FIRST move 0->7 slate x1
+INTO iced slate partial (never frozen source in thaw line),
+thaws in simulation by completing slate (uncovering
+bottle4's slate via the empties). Solver + fixture suites
+PASS. Retest: install `magicsortagent35.apk` over v0.34,
+resume Level 200, Start; expect slate pours into iced
+slate, then ice breaks on completion.

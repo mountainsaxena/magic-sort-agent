@@ -1820,18 +1820,21 @@ fun fixture200(check: (String, Boolean, String) -> Unit,
     val plan200 = BoardConsensus.planningBoard(r200)
     val pp200 = Solver.planProgress(plan200, r200.targetColors.toSet())
     println("200 planner move=${pp200?.move} alternatives=${pp200?.alternatives}")
-    check("200 planner move exists and works an iced bottle",
+    check("200 v0.35 planner first move pours INTO iced partial, never out",
         pp200 != null &&
-            (plan200.bottles[pp200.move.from].frozen ||
-                plan200.bottles[pp200.move.to].frozen),
+            !plan200.bottles[pp200.move.from].frozen &&
+            plan200.bottles[pp200.move.to].frozen &&
+            plan200.bottles[pp200.move.to].isSingleColor,
         "move=${pp200?.move}")
     // Planner thaws the cluster within a few moves (simulated).
     run {
         var b = plan200; val hist = HashSet<String>()
         var last: magicsort.solver.Move? = null; var thawIdx = -1
-        for (i in 0 until 4) {
+        for (i in 0 until 8) {
             val pp = Solver.planProgress(b, history = hist, lastMove = last)
                 ?: break
+            check("200 thaw line move $i never frozen source",
+                !b.bottles[pp.move.from].frozen, "move=${pp.move}")
             hist.add(b.canonical())
             val wasFrozen = b.bottles.any { it.frozen }
             b = Solver.apply(b, pp.move); last = pp.move
@@ -1839,8 +1842,8 @@ fun fixture200(check: (String, Boolean, String) -> Unit,
                 thawIdx = i; break
             }
         }
-        check("200 planner thaws ice cluster within 4 moves",
-            thawIdx in 0..3, "thawIdx=$thawIdx")
+        check("200 planner thaws ice cluster within 8 moves",
+            thawIdx in 0..7, "thawIdx=$thawIdx")
     }
     // Ice pixel classifier unit checks.
     check("ice pixel: bright facet + deep facet classified",
