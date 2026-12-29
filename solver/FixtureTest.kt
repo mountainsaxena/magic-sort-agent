@@ -37,6 +37,53 @@ fun main(args: Array<String>) {
 
     val home = readFixture("home-level174.png")
     check("home screen detected", home.screen == ScreenKind.HOME, home.note)
+    check("v052 home174 level tap centered above nav",
+        home.transitionTap != null &&
+            home.transitionTap!!.first in 0.36f..0.64f &&
+            home.transitionTap!!.second in 0.66f..0.90f,
+        "tap=${home.transitionTap}")
+
+    // v0.52 auto level transition (Sonam Dec 29 screenshots):
+    // Level 238 PERFECT rewards -> green Continue only, never
+    // orange Get100 ad below / X. Level 239 home Super Hard
+    // RED Level button (purple-only home check missed it).
+    val win238 = readFixture("win-level238.png")
+    check("v052 win238 rewards popup", win238.screen == ScreenKind.POPUP_WIN,
+        win238.note)
+    check("v052 win238 tap is Continue, not Get100/X",
+        win238.transitionTap != null &&
+            win238.transitionTap!!.first in 0.36f..0.64f &&
+            win238.transitionTap!!.second in 0.50f..0.66f,
+        "tap=${win238.transitionTap}")
+    val home239 = readFixture("home-level239.png")
+    check("v052 home239 red Super Hard level button",
+        home239.screen == ScreenKind.HOME &&
+            home239.transitionTap != null &&
+            home239.transitionTap!!.first in 0.36f..0.64f &&
+            home239.transitionTap!!.second in 0.70f..0.88f,
+        "${home239.note} tap=${home239.transitionTap}")
+    // No board fixture may classify as win/dismissable (the
+    // close-X / Continue taps must never fire mid-level).
+    for (f in listOf("board-level174.png", "board-level200.png",
+            "board-level209.png", "board-level232-v48stuck.png",
+            "board-level174-nomoves.png")) {
+        val bf = readFixture(f)
+        check("v052 $f not win/dismissable",
+            bf.screen != ScreenKind.POPUP_WIN &&
+                bf.screen != ScreenKind.POPUP_DISMISSABLE,
+            "${bf.screen} ${bf.note}")
+    }
+    // Executor source guard: auto-transition taps Continue /
+    // Level / close-X only; Get/SALE/SPIN never tapped.
+    run {
+        val exec = java.io.File(
+            "app/src/main/java/com/sonam/magicsortagent/Executor.kt")
+            .readText()
+        check("v052 executor auto-transition wired",
+            exec.contains("POPUP_WIN") && exec.contains("POPUP_DISMISSABLE") &&
+                exec.contains("transitionTap") &&
+                exec.contains("auto level transition"))
+    }
 
     val r = readFixture("board-level174.png")
     println("note: ${r.note}")

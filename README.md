@@ -2430,3 +2430,44 @@ read plus any other change still aborts as manual intervention.
 Regression: SolverTest v0.51 block (5 checks, exact relay
 30866/30874 boards + pour/merged-plus-change/non-prefix controls).
 Retest: install `magicsortagent51.apk` over v0.50, Start.
+
+## v0.52 auto level transition (Dec 29)
+
+Sonam: "ship an improvement that helps me transition between
+levels without me interfering" + "Navigate any ads or sales
+spin also" (navigate PAST them). Screenshots: Level 238
+PERFECT rewards (green Continue, orange Get100 ad below, red
+X corner), home Super Hard Level 239 (RED Level button —
+the old purple-only home check missed it; 930 coins, 1 heart).
+
+Detection (BoardReader, shape/color components, tap = component
+center, no hardcoded coordinates):
+- POPUP_WIN: purple panel + huge centered green Continue with
+  white lettering + orange Get below or close X. Tap ONLY
+  Continue — never Get/ad, never X.
+- HOME: purple nav + largest centered purple-or-red Level
+  button above it (SALE/SPIN side icons never match). Tap it.
+- POPUP_DISMISSABLE: red close-X disc (white X, upper right,
+  below the agent overlay row so STOP can never be tapped) on
+  a purple/dimmed popup. Tap ONLY the X — never SALE/SPIN/
+  Get/purchase/ad-watch.
+- Unknown screen during transition (ad interstitial whose
+  close appears after a delay): wait/re-read up to 10x2s,
+  tapping nothing, until it classifies.
+
+Executor: Start is the authorization (arm button retired).
+Win counted once per level; Continue -> (dismiss interstitials)
+-> home Level -> fresh board resets per-level state and play
+resumes, looping levels hands-free. Every transition tap is
+verified by the next read; same-screen persistence caps
+(Continue/Level x3, close-X x6, sorted-board-no-popup x8) stop
+for human choice. Dead boards/No-Moves unchanged: stop, ask
+Sonam, bottom buttons never tapped. PAUSE/STOP still win.
+
+Fixtures: win-level238.png (Continue tap 0.50,0.57),
+home-level239.png (Level tap 0.50,0.79), home174 + board/
+nomoves negative controls. Suites: solver 199 PASS,
+fixture 374 PASS.
+Retest: install `magicsortagent52.apk` over v0.51, Start —
+agent should Continue past rewards, dismiss ad/sale/spin
+popups via X, tap Level on home, and play the next level.

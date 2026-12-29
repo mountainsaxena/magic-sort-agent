@@ -31,7 +31,7 @@ import kotlin.math.sqrt
  * runs in JVM fixture tests. Bitmap adaptation lives in BitmapBoardReader.
  */
 
-enum class ScreenKind { HOME, BOARD, POPUP_NO_MOVES, UNKNOWN_SCREEN }
+enum class ScreenKind { HOME, BOARD, POPUP_NO_MOVES, POPUP_WIN, POPUP_DISMISSABLE, UNKNOWN_SCREEN }
 enum class ObjectKind { LIQUID_BOTTLE, EMPTY_BOTTLE, COVERED_BOTTLE, RACK, AD_BOTTLE, OTHER }
 
 /** One sampled layer: raw median RGB + resolved color id (bottom->top order
@@ -113,7 +113,11 @@ data class BoardReading(
      *  completed bottle vanished). Incomplete reads are NEVER
      *  planned on, verified against, or declared stuck on — the
      *  executor settles and re-reads until the total is restored. */
-    val complete: Boolean = true
+    val complete: Boolean = true,
+    /** v0.52 auto-transition tap target as screen fractions
+     *  (win Continue / home Level button / popup close X).
+     *  Null = nothing safe to tap on this screen. */
+    val transitionTap: Pair<Float, Float>? = null
 )
 
 /** Named palette calibrated from the Level 174 fixture. Ids are stable so
@@ -1614,9 +1618,35 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             return BoardReading(ScreenKind.POPUP_NO_MOVES, null, emptyList(), emptyList(),
                 "game_no_moves popup (No Available Moves / Play On) — never tap Play On/coins/ad")
         }
+        // v0.52 (Sonam Dec 29: transition between levels without
+        // interfering; navigate PAST ads/sales/spin): win rewards
+        // popup -> tap ONLY the big green Continue (never the
+        // orange Get/ad button below it, never the X).
+        winContinueTap(width, height, getPixel)?.let { tap ->
+            return BoardReading(ScreenKind.POPUP_WIN, null, emptyList(), emptyList(),
+                "win/rewards popup — green Continue at " +
+                    "(${"%.2f".format(tap.first)},${"%.2f".format(tap.second)}); " +
+                    "never tap Get/ad/X",
+                transitionTap = tap)
+        }
         if (isHomeScreen(width, height, getPixel)) {
+            val tap = levelButtonTap(width, height, getPixel)
             return BoardReading(ScreenKind.HOME, null, emptyList(), emptyList(),
-                "home screen (Level button + bottom nav); not in a level")
+                "home screen (Level button + bottom nav); Level tap " +
+                    (tap?.let { "(${"%.2f".format(it.first)},${"%.2f".format(it.second)})" }
+                        ?: "not located"),
+                transitionTap = tap)
+        }
+        // v0.52 dismissable interstitial (ad/sale/spin/reward):
+        // a red close-X disc on a popup panel. Tap ONLY the X —
+        // never SALE/SPIN/Get/purchase/ad-watch content.
+        closeXTap(width, height, getPixel)?.let { tap ->
+            return BoardReading(ScreenKind.POPUP_DISMISSABLE, null,
+                emptyList(), emptyList(),
+                "dismissable popup (ad/sale/spin) — close X at " +
+                    "(${"%.2f".format(tap.first)},${"%.2f".format(tap.second)}); " +
+                    "tap X only, never the offer",
+                transitionTap = tap)
         }
         val objects = detectObjects(width, height, getPixel)
         val bottles = objects.filter {
@@ -1642,26 +1672,167 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             sackTargets = sackTargets)
     }
 
-    /** Home: purple bottom nav bar + big purple Level button above it. */
-    fun isHomeScreen(w: Int, h: Int, px: (Int, Int) -> Int): Boolean {
-        fun purpleFrac(y0: Float, y1: Float, x0: Float, x1: Float): Float {
-            var purple = 0; var total = 0
-            var y = (h * y0).toInt()
-            while (y < h * y1) {
-                var x = (w * x0).toInt()
-                while (x < w * x1) {
-                    val c = px(x, y)
-                    val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF; val b = c and 0xFF
-                    if (b > 140 && r in 60..190 && g < 110 && b > r) purple++
-                    total++; x += 8
-                }
-                y += 8
+    // ---------- v0.52 auto level transition ----------
+    // Pure shape/color detection, no hardcoded coordinates:
+    // buttons are located as large filled components and the
+    // tap point is the component center. Every target is
+    // verified by the executor (screen must change after tap).
+
+    private fun colorFrac(w: Int, h: Int, px: (Int, Int) -> Int,
+        x0: Float, x1: Float, y0: Float, y1: Float,
+        pred: (Int, Int, Int) -> Boolean): Float {
+        var n = 0; var t = 0
+        var y = (h * y0).toInt()
+        while (y < h * y1) {
+            var x = (w * x0).toInt()
+            while (x < w * x1) {
+                val c = px(x, y)
+                if (pred((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) n++
+                t++; x += 4
             }
-            return if (total == 0) 0f else purple.toFloat() / total
+            y += 4
         }
-        val nav = purpleFrac(0.90f, 0.99f, 0.05f, 0.95f)
-        val levelButton = purpleFrac(0.75f, 0.85f, 0.30f, 0.70f)
-        return nav > 0.45f && levelButton > 0.35f
+        return if (t == 0) 0f else n.toFloat() / t
+    }
+
+    private fun isPurplePx(r: Int, g: Int, b: Int) =
+        b > 140 && r in 60..190 && g < 110 && b > r
+    private fun isGreenBtnPx(r: Int, g: Int, b: Int) =
+        g > 150 && r < 170 && b < 120 && g > r + 30
+    private fun isRedBtnPx(r: Int, g: Int, b: Int) =
+        r > 170 && g < 115 && b < 115
+    private fun isOrangeBtnPx(r: Int, g: Int, b: Int) =
+        r > 200 && g in 80..190 && b < 100
+    private fun isWhitePx(r: Int, g: Int, b: Int) =
+        r > 215 && g > 215 && b > 215
+
+    /** Largest filled component of [pred] inside a fractional
+     *  region; returns bbox fractions + fill ratio, or null. */
+    private fun largestComponent(w: Int, h: Int, px: (Int, Int) -> Int,
+        x0: Float, x1: Float, y0: Float, y1: Float,
+        pred: (Int, Int, Int) -> Boolean): FloatArray? {
+        val step = 4
+        val gx0 = (w * x0).toInt() / step; val gx1 = (w * x1).toInt() / step
+        val gy0 = (h * y0).toInt() / step; val gy1 = (h * y1).toInt() / step
+        val gw = gx1 - gx0; val gh = gy1 - gy0
+        if (gw <= 0 || gh <= 0) return null
+        val mask = BooleanArray(gw * gh)
+        for (gy in 0 until gh) for (gx in 0 until gw) {
+            val c = px((gx0 + gx) * step, (gy0 + gy) * step)
+            mask[gy * gw + gx] = pred((c shr 16) and 0xFF,
+                (c shr 8) and 0xFF, c and 0xFF)
+        }
+        val seen = BooleanArray(gw * gh)
+        var best: FloatArray? = null; var bestArea = 0
+        val stack = ArrayDeque<Int>()
+        for (i in mask.indices) {
+            if (!mask[i] || seen[i]) continue
+            var minX = gw; var maxX = 0; var minY = gh; var maxY = 0; var area = 0
+            stack.clear(); stack.add(i); seen[i] = true
+            while (stack.isNotEmpty()) {
+                val cur = stack.removeLast(); val cx = cur % gw; val cy = cur / gw
+                area++
+                if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
+                for ((dx, dy) in DIRS) {
+                    val nx = cx + dx; val ny = cy + dy
+                    if (nx !in 0 until gw || ny !in 0 until gh) continue
+                    val ni = ny * gw + nx
+                    if (mask[ni] && !seen[ni]) { seen[ni] = true; stack.add(ni) }
+                }
+            }
+            if (area > bestArea) {
+                bestArea = area
+                val bw = (maxX - minX + 1).toFloat(); val bh = (maxY - minY + 1).toFloat()
+                best = floatArrayOf(
+                    (gx0 + minX) * step / w.toFloat(),
+                    (gy0 + minY) * step / h.toFloat(),
+                    (gx0 + maxX + 1) * step / w.toFloat(),
+                    (gy0 + maxY + 1) * step / h.toFloat(),
+                    area / (bw * bh))
+            }
+        }
+        return best
+    }
+
+    /** Win/rewards popup (Level 238 fixture): purple panel +
+     *  huge green Continue button, orange Get/ad below it.
+     *  Returns Continue center fractions. The green component
+     *  must be button-scale and centered; boards (green liquid
+     *  is narrow bottles) and the No-Moves popup (handled
+     *  first, green Play-On is lower-left) never match. */
+    fun winContinueTap(w: Int, h: Int, px: (Int, Int) -> Int): Pair<Float, Float>? {
+        val panel = colorFrac(w, h, px, 0.12f, 0.88f, 0.20f, 0.80f,
+            ::isPurplePx)
+        if (panel < 0.28f) return null
+        val btn = largestComponent(w, h, px, 0.08f, 0.92f, 0.42f, 0.76f,
+            ::isGreenBtnPx) ?: return null
+        val bw = btn[2] - btn[0]; val bh = btn[3] - btn[1]
+        val cx = (btn[0] + btn[2]) / 2; val cy = (btn[1] + btn[3]) / 2
+        if (bw < 0.42f || bh !in 0.045f..0.16f || btn[4] < 0.45f) return null
+        if (cx !in 0.36f..0.64f) return null
+        // White "Continue" lettering inside the button.
+        val white = colorFrac(w, h, px, btn[0], btn[2], btn[1], btn[3],
+            ::isWhitePx)
+        if (white !in 0.015f..0.40f) return null
+        // Rewards context: orange Get/ad button below, or the
+        // red close X at the panel corner. Either confirms a
+        // win popup rather than some other green CTA.
+        val orangeBelow = colorFrac(w, h, px, 0.20f, 0.80f,
+            btn[3], min(0.85f, btn[3] + 0.16f), ::isOrangeBtnPx)
+        if (orangeBelow < 0.08f && closeXTap(w, h, px) == null) return null
+        return cx to cy
+    }
+
+    /** Red close-X disc (win popup corner / ad / sale / spin
+     *  interstitials): near-square red component in the upper
+     *  right with white X lettering. Center must sit below
+     *  the agent overlay row (STOP button, y~0.05-0.11h) so
+     *  the agent can never tap its own STOP. */
+    fun closeXTap(w: Int, h: Int, px: (Int, Int) -> Int): Pair<Float, Float>? {
+        val disc = largestComponent(w, h, px, 0.68f, 1.0f, 0.08f, 0.42f,
+            ::isRedBtnPx) ?: return null
+        val bwPx = (disc[2] - disc[0]) * w; val bhPx = (disc[3] - disc[1]) * h
+        val cx = (disc[0] + disc[2]) / 2; val cy = (disc[1] + disc[3]) / 2
+        if (bwPx !in w * 0.055f..w * 0.20f) return null
+        if (bhPx !in w * 0.055f..w * 0.20f) return null
+        if (bwPx / bhPx !in 0.65f..1.55f || disc[4] < 0.40f) return null
+        if (cy < 0.13f || cx < 0.76f) return null
+        val white = colorFrac(w, h, px, disc[0], disc[2], disc[1], disc[3],
+            ::isWhitePx)
+        if (white !in 0.03f..0.45f) return null
+        // Popup context: purple panel or a dimmed surround —
+        // a red disc alone on a live board is not a close X.
+        val panel = colorFrac(w, h, px, 0.10f, 0.90f, 0.15f, 0.85f,
+            ::isPurplePx)
+        val dark = colorFrac(w, h, px, 0.02f, 0.98f, 0.05f, 0.95f) { r, g, b ->
+            maxOf(r, g, b) < 70 }
+        if (panel < 0.15f && dark < 0.25f) return null
+        return cx to cy
+    }
+
+    /** Home: purple bottom nav + big Level button above it.
+     *  Button is purple normally, RED on Super Hard levels
+     *  (Level 239 fixture — old purple-only check missed it). */
+    fun isHomeScreen(w: Int, h: Int, px: (Int, Int) -> Int): Boolean {
+        val nav = colorFrac(w, h, px, 0.05f, 0.95f, 0.90f, 0.99f, ::isPurplePx)
+        if (nav < 0.45f) return false
+        return levelButtonTap(w, h, px) != null
+    }
+
+    /** Level-button center fractions: largest purple-or-red
+     *  button component above the nav, centered. SALE/SPIN
+     *  side icons are small/off-center and never match. */
+    fun levelButtonTap(w: Int, h: Int, px: (Int, Int) -> Int): Pair<Float, Float>? {
+        for (pred in listOf(::isPurplePx, ::isRedBtnPx)) {
+            val btn = largestComponent(w, h, px, 0.12f, 0.88f, 0.66f, 0.90f,
+                pred) ?: continue
+            val bw = btn[2] - btn[0]; val bh = btn[3] - btn[1]
+            val cx = (btn[0] + btn[2]) / 2; val cy = (btn[1] + btn[3]) / 2
+            if (bw >= 0.38f && bh in 0.05f..0.20f && btn[4] >= 0.40f &&
+                cx in 0.36f..0.64f) return cx to cy
+        }
+        return null
     }
 
     /** "No Available Moves" popup (v0.7, live Level 174): two huge
@@ -1696,8 +1867,6 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         return greenLeft > 0.12f && magentaRight > 0.12f
     }
 
-    /** Level-button center as fractions, for armed start-from-home only. */
-    fun levelButtonCenter(w: Int, h: Int): Pair<Float, Float> = (w * 0.50f) to (h * 0.80f)
 
     // Bottom buttons (undo/reshuffle/+bottle) are NEVER
     // detected for tapping: v0.43 Sonam revoked extreme

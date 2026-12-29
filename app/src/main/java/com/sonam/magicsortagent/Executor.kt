@@ -62,8 +62,17 @@ import java.util.concurrent.TimeUnit
  *    misread tag/capacity, only if the relaxed line survives.
  *    The game arbitrates: rejection = no-change pour, suspect-
  *    pair learning + session trial exclusion prevent any loop.
- *  - Home screen: no tap unless Sonam explicitly armed start-from-home,
- *    in which case exactly one tap on the Level button, then re-detect.
+ *  - Auto level transition (v0.52, Sonam Dec 29: "transition
+ *    between levels without me interfering" + navigate PAST
+ *    ads/sales/spin): win rewards popup -> tap ONLY green
+ *    Continue (never orange Get/ad, never X); home -> tap
+ *    Level button; ad/sale/spin interstitial -> tap ONLY its
+ *    close X (never SALE/SPIN/Get/purchase/ad-watch); unknown
+ *    interstitial during transition -> wait/re-read for a
+ *    close X to appear, tap nothing else. Every transition
+ *    tap is verified by the next read (screen must change);
+ *    repeated same-screen taps stop for human choice. Start
+ *    is the authorization; STOP/PAUSE still win instantly.
  *  - Relay commands (stop/pause/resume/retry-read/set-calibration/tap-pair)
  *    go through the same guardrails; local STOP latch always wins.
  */
@@ -148,6 +157,14 @@ class Executor(private val context: Context) {
     private var cycleReadMs: Long = 0
     private var cyclePlanMs: Long = 0
     private var lastMovesMade = 0
+    // v0.52 auto level transition state.
+    private var levelsCompleted = 0
+    private var transitionPending = false
+    private var winCounted = false
+    private var winTapAttempts = 0
+    private var homeTapAttempts = 0
+    private var dismissAttempts = 0
+    private var goalBoardWaits = 0
 
     val isRunning get() = thread?.isAlive == true && !stopRequested
 
@@ -360,6 +377,43 @@ class Executor(private val context: Context) {
             r.obstacles.none { it.kind == ObjectKind.RACK })
     }
 
+    /** v0.52: count/log a win exactly once per level. */
+    private fun noteLevelComplete(moves: Int, how: String) {
+        if (winCounted) return
+        winCounted = true
+        levelsCompleted++
+        transitionPending = true
+        AgentBus.log("Level solved 🎉 ($moves moves, $how) — " +
+            "auto level transition #$levelsCompleted")
+        RelayClient.event("level_complete",
+            "level solved in $moves moves ($how); auto-transitioning")
+    }
+
+    /** v0.52: tap a detected transition target (Continue /
+     *  Level / close X fractions). Verification is the next
+     *  loop read: if the same screen persists, attempt caps
+     *  stop the run instead of tapping forever. */
+    private fun tapTransition(reading: BoardReading, label: String): Boolean {
+        val tap = reading.transitionTap ?: run {
+            AgentBus.log("Auto-transition: $label target not located — not tapping blind")
+            return false
+        }
+        val frame = AgentBus.frameSource()?.grabFrame() ?: run {
+            AgentBus.log("Auto-transition: no frame for $label tap")
+            return false
+        }
+        AgentBus.log("Auto level transition: tapping $label at " +
+            "(${"%.2f".format(tap.first)},${"%.2f".format(tap.second)})")
+        RelayClient.event("level_transition",
+            "tapping $label (auto level transition)")
+        if (!tapAndWait(tap.first * frame.width, tap.second * frame.height)) {
+            AgentBus.log("Auto-transition: $label tap refused")
+            return false
+        }
+        sleep(2000)
+        return true
+    }
+
     private fun handleNoMoves(where: String): Boolean {
         popupContradictsBoard()?.let { why ->
             AgentBus.log("Contradictory popup ($where): $why — " +
@@ -392,7 +446,7 @@ class Executor(private val context: Context) {
     private fun runLoop() {
         try {
             var movesMade = 0; lastMovesMade = 0
-            while (!stopRequested && movesMade < 200) {
+            while (!stopRequested) {
                 waitIfPaused()
                 if (stopRequested) break
                 if (restartRequested) {
@@ -424,11 +478,20 @@ class Executor(private val context: Context) {
                 // Self-healing re-read (v0.9): unknown screen is a
                 // settle/re-read, not a stop, until 3 consensus attempts.
                 var healAttempts = 0
-                while (reading.screen == ScreenKind.UNKNOWN_SCREEN && healAttempts < 2
-                    && !stopRequested && !paused) {
+                // v0.52: unknown screen during a level transition
+                // is usually an ad/sale/spin interstitial whose
+                // close X appears after a delay — wait/re-read
+                // (tap nothing) until it classifies dismissable.
+                val healCap = if (transitionPending) 10 else 2
+                while (reading.screen == ScreenKind.UNKNOWN_SCREEN &&
+                    healAttempts < healCap && !stopRequested && !paused) {
                     healAttempts++
-                    AgentBus.log("Unknown screen (${reading.note}) — settle + consensus re-read $healAttempts/2")
-                    sleep(700)
+                    AgentBus.log("Unknown screen (${reading.note}) — " +
+                        (if (transitionPending)
+                            "transition interstitial? waiting for close X, tapping nothing"
+                         else "settle + consensus re-read") +
+                        " $healAttempts/$healCap")
+                    sleep(if (transitionPending) 2000 else 700)
                     reading = captureAndReadAdaptive(forceConsensus = true) ?: break
                 }
                 // v0.13: NEVER plan or declare stuck on an incomplete
@@ -455,39 +518,99 @@ class Executor(private val context: Context) {
                     return
                 }
                 when (reading.screen) {
+                    ScreenKind.POPUP_WIN -> {
+                        if (movesMade > 0 || lastMovesMade > 0)
+                            noteLevelComplete(maxOf(movesMade, lastMovesMade),
+                                "win rewards popup")
+                        transitionPending = true
+                        if (++winTapAttempts > 3) {
+                            stopForHumanChoice(
+                                "win popup persisted after Continue taps",
+                                "win-popup-stuck")
+                            return
+                        }
+                        if (!tapTransition(reading, "green Continue (never Get/ad)")) {
+                            stopForHumanChoice("win Continue not tappable",
+                                "win-popup-no-target")
+                            return
+                        }
+                        continue
+                    }
+                    ScreenKind.POPUP_DISMISSABLE -> {
+                        // Ad/sale/spin: navigate PAST it — close X
+                        // only, never the offer itself.
+                        if (++dismissAttempts > 6) {
+                            stopForHumanChoice(
+                                "dismissable popup persisted after close-X taps",
+                                "dismiss-popup-stuck")
+                            return
+                        }
+                        if (!tapTransition(reading, "close X (ad/sale/spin, never the offer)")) {
+                            stopForHumanChoice("close X not tappable",
+                                "dismiss-popup-no-target")
+                            return
+                        }
+                        continue
+                    }
                     ScreenKind.HOME -> {
-                        if (homeIsWin()) {
-                            AgentBus.log("Level solved 🎉 ($lastMovesMade moves, home-screen transition)")
-                            RelayClient.event("level_complete",
-                                "level solved in $lastMovesMade moves (home-screen transition)")
+                        if (homeIsWin())
+                            noteLevelComplete(lastMovesMade,
+                                "home-screen transition")
+                        transitionPending = true
+                        if (++homeTapAttempts > 3) {
+                            stopForHumanChoice(
+                                "home screen persisted after Level taps " +
+                                    "(out of hearts?)",
+                                "home-stuck")
                             return
                         }
-                        if (!AgentBus.armedStartFromHome) {
-                            stop("on home screen, not in a level — not tapping (arm start-from-home to allow Level tap)")
+                        if (!tapTransition(reading, "Level button")) {
+                            stopForHumanChoice("Level button not tappable",
+                                "home-no-target")
                             return
                         }
-                        val frame = AgentBus.frameSource()?.grabFrame()
-                        if (frame == null) { stop("no frame for home tap"); return }
-                        val (x, y) = BoardReader(LiveCalibration.snapshot())
-                            .levelButtonCenter(frame.width, frame.height)
-                        AgentBus.log("Armed: tapping Level button once")
-                        if (!tapAndWait(x, y)) { stop("Level tap refused"); return }
-                        AgentBus.armedStartFromHome = false // one tap only, re-arm required
-                        sleep(2500)
+                        // Fresh level: reset per-level state; play
+                        // resumes when a BOARD read appears.
+                        resetRunState()
+                        movesMade = 0; lastMovesMade = 0
+                        sleep(800)
                         continue
                     }
                     ScreenKind.POPUP_NO_MOVES -> { if (handleNoMoves("main loop")) continue else return }
                     ScreenKind.UNKNOWN_SCREEN -> {
                         stop("unknown screen: ${reading.note}"); return
                     }
-                    ScreenKind.BOARD -> { /* fall through */ }
+                    ScreenKind.BOARD -> {
+                        // Board appeared: transition complete.
+                        if (transitionPending)
+                            AgentBus.log("Auto level transition complete — " +
+                                "board detected, resuming play")
+                        transitionPending = false
+                        winCounted = false
+                        winTapAttempts = 0; homeTapAttempts = 0
+                        dismissAttempts = 0
+                    }
                 }
                 val board = reading.board!!
                 AgentBus.log("Board: ${reading.note}\n${Palette.describeBoard(board)}")
                 sendStateEvent(reading)
                 if (isTrueGoal(reading)) {
-                    AgentBus.log("Level solved 🎉 ($movesMade moves)")
-                    RelayClient.event("level_complete", "level solved in $movesMade moves")
+                    noteLevelComplete(movesMade, "sorted board")
+                    if (++goalBoardWaits > 8) {
+                        stopForHumanChoice(
+                            "sorted board but no win popup/home appeared",
+                            "goal-no-transition")
+                        return
+                    }
+                    AgentBus.log("Sorted — waiting for win popup/home " +
+                        "($goalBoardWaits/8), tapping nothing")
+                    sleep(1500)
+                    continue
+                }
+                goalBoardWaits = 0
+                if (movesMade >= 200) {
+                    sendFrameForce("stuck-move-cap")
+                    stop("move cap 200 reached — stuck guard; frame sent to relay")
                     return
                 }
 
@@ -1135,21 +1258,34 @@ class Executor(private val context: Context) {
                             outcome = "identity"; break
                         } else return
                     }
+                    if (after.screen == ScreenKind.POPUP_WIN ||
+                        after.screen == ScreenKind.POPUP_DISMISSABLE) {
+                        // v0.52: winning pour landed on the rewards
+                        // popup (or an interstitial) — main loop
+                        // taps Continue / close X, never Get/ad.
+                        movesMade++; lastMovesMade = movesMade
+                        if (after.screen == ScreenKind.POPUP_WIN)
+                            noteLevelComplete(movesMade, "win rewards popup")
+                        transitionPending = true
+                        pendingReading = null
+                        outcome = "identity"
+                        break
+                    }
                     if (after.screen == ScreenKind.HOME) {
-                        // v0.46: expected board sorted/goal, or
-                        // last full board sorted => win, not exit.
+                        // v0.46/v0.52: sorted => win; main loop
+                        // taps the Level button either way.
                         val sorted = expectedAfter.bottles.all {
                             it.isEmpty || it.isComplete } &&
                             expectedAfter.bottles.count {
                                 it.isComplete } >= 3
-                        if (sorted || homeIsWin()) {
-                            val n = movesMade + 1
-                            AgentBus.log("Level solved 🎉 ($n moves, home-screen transition)")
-                            RelayClient.event("level_complete",
-                                "level solved in $n moves (home-screen transition)")
-                        } else AgentBus.log(
-                            "Back on home screen after $move (exit, board not sorted) — stopping")
-                        return
+                        movesMade++; lastMovesMade = movesMade
+                        if (sorted || homeIsWin())
+                            noteLevelComplete(movesMade,
+                                "home-screen transition")
+                        transitionPending = true
+                        pendingReading = null
+                        outcome = "identity"
+                        break
                     }
                     if (after.screen != ScreenKind.BOARD || after.board == null ||
                         !after.complete) {
@@ -1190,9 +1326,8 @@ class Executor(private val context: Context) {
                             logMoveTiming(move, movesMade, attempt,
                                 tapMs, verifyMs, poll)
                             if (isTrueGoal(after)) {
-                                AgentBus.log("Level solved \uD83C\uDF89 ($movesMade moves)")
-                                RelayClient.event("level_complete", "level solved in $movesMade moves")
-                                return
+                                noteLevelComplete(movesMade, "sorted board")
+                                pendingReading = null
                             }
                             outcome = "verified"
                         }
@@ -1282,10 +1417,7 @@ class Executor(private val context: Context) {
                 }
                 // outcome verified/unlock/identity -> loop replans from fresh read
             }
-            if (!stopRequested) {
-                sendFrameForce("stuck-move-cap")
-                stop("move cap 200 reached — stuck guard; frame sent to relay")
-            }
+            // Loop exits only via stop/return paths above.
         } catch (e: Exception) {
             AgentBus.log("Executor error: ${e.message}")
             RelayClient.event("agent_stuck", "executor error: ${e.message}")
@@ -1690,7 +1822,8 @@ class Executor(private val context: Context) {
                 if (reading.screen != ScreenKind.BOARD ||
                     readQuality(reading) < 0.6) saveDebug(frame, reading, reader)
                 when (reading.screen) {
-                    ScreenKind.HOME, ScreenKind.POPUP_NO_MOVES ->
+                    ScreenKind.HOME, ScreenKind.POPUP_NO_MOVES,
+                    ScreenKind.POPUP_WIN, ScreenKind.POPUP_DISMISSABLE ->
                         return reading
                     ScreenKind.BOARD -> {
                         val board = reading.board

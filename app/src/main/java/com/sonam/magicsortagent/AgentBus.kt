@@ -20,7 +20,8 @@ object AgentBus {
         return capture
     }
     @Volatile var running: Boolean = false
-    /** Sonam explicitly armed one Level-button tap from home screen. */
+    /** Legacy arm flag (pre-v0.52); auto level transition is
+     *  always on with Start, this is no longer consulted. */
     @Volatile var armedStartFromHome: Boolean = false
     /** The live executor, for relay commands (pause/resume/tap-pair/...). */
     @Volatile var executor: Executor? = null

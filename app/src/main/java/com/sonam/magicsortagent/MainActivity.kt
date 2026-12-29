@@ -70,9 +70,10 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION") startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
         }
         root.addView(fallbackButton)
-        root.addView(button("Arm one Level tap from home screen") {
-            AgentBus.armedStartFromHome = true
-            AgentBus.log("Armed: agent may tap Level button once from home")
+        root.addView(button("Auto level transition: ON (Continue/Level/close-X only)") {
+            AgentBus.log("Auto level transition is always on with Start " +
+                "(v0.52): green Continue, Level button, close X only — " +
+                "never Get/ad/SALE/SPIN/bottom buttons")
             refreshStatus()
         })
         root.addView(button("▶ Start solving") { startAgent() })
