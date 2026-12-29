@@ -1680,3 +1680,26 @@ Improvements ranked by impact:
 6. Identity jitter tolerance — done v0.28/v0.29; remaining
    risk is new furniture shapes, mitigated by positive-ID
    obstacle default (v0.27) + fixture-per-incident habit.
+
+## v0.33: rescue spend gate, false-complete guard, popup dismissal, beige/17-bottle (relay 13964-14128, L199)
+
+- False level_complete (14088): all visible bottles complete/
+  empty with racks=1 empty=4 (unlock phase) fired "solved in
+  1 moves". isTrueGoal now also requires complete read, no
+  racks, no covered/locked bottles, >=3 completed.
+- Rescue spend gate (14127): popup misread bottles=3 racks=3
+  poisoned known total; incomplete 6/3 read then UNDO (no
+  change) escalated to ADD_BOTTLE ~900 coins tap at
+  (757,1992), result unverified (foreground lost). Tap was
+  issued; whether coins were deducted is unproven in relay —
+  assume possibly spent. Now: coin spend re-verifies on a
+  FRESH consensus read and aborts with no tap unless screen=
+  BOARD, complete=true, bottles>=6, count within 1 of known
+  total, confidence>=0.5. Gate applies to every rescue kind.
+- Popup dismissal: BACK + tap dark area above popup title
+  (fixture board-level174-nomoves has no X; Play On buttons
+  bottom, never tapped), up to 3 retries, proceed only on
+  plausible complete board with booster panel detected.
+- Level 199 (watcher): beige liquid palette (sat~0.28 read
+  gray/?) + maxBottles 16->20 (17-bottle phase board read
+  UNKNOWN_SCREEN); fixture board-level199.png, planner move.

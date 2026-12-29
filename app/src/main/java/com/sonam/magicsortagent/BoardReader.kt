@@ -127,7 +127,7 @@ object Palette {
     val names = listOf(
         "brown", "yellow", "orange", "red", "blue", "purple",
         "pink", "green", "light-blue", "teal", "lime", "magenta", "gold",
-        "gray", "white", "black", "slate", "forest"
+        "gray", "white", "black", "slate", "forest", "beige"
     )
     private val rgb = listOf(
         intArrayOf(113, 50, 43),   // 0 brown
@@ -147,9 +147,12 @@ object Palette {
         intArrayOf(245, 245, 245), // 14 white (named only)
         intArrayOf(25, 25, 30),    // 15 black (named only)
         intArrayOf(95, 100, 160),  // 16 slate (v0.4: real liquid, mid-level bottle[7])
-        intArrayOf(11, 61, 2)      // 17 forest (dark-green) (v0.16, Level 177 clay + layers;
+        intArrayOf(11, 61, 2),     // 17 forest (dark-green) (v0.16, Level 177 clay + layers;
                                    // v=61, far in chromaticity from lime-green 7,
                                    // read hue120/unknown and clay read all-?)
+        intArrayOf(177, 175, 127)  // 18 beige (v0.33, Level 199 relay 14009: desaturated
+                                   // khaki liquid rgb(176,171,131)/(178,179,123),
+                                   // sat ~0.28 — read gray/? before this entry)
     )
     // Gold (12) also named-only: it steals desaturated yellow/orange
     // cluster centroids (fixture desat variant) and gold is trim/tag
@@ -158,7 +161,8 @@ object Palette {
     // Live run: the game's light-blue (~rgb 2,153,216) scored within ~5
     // points of BOTH palette entries, so the name flipped light-blue<->
     // teal between frames and the executor stopped on a benign rename.
-    private val matchable = (0..11).filter { it != 9 } + 16 + 17
+    private val matchable = (0..11).filter { it != 9 } + 16 + 17 + 18
+    const val BEIGE = 18
     const val BROWN = 0
     const val RED = 3
     const val PURPLE = 5
@@ -233,6 +237,21 @@ object Palette {
         return hue in 15.0..42.0 && sat in 0.32..0.80 && value >= 0.58 &&
             b.toDouble() / r >= 0.25 && g.toDouble() / r in 0.42..0.74 &&
             r > g + 30 && g > b + 12
+    }
+
+    /** Beige liquid (v0.33, Level 199): sat ~0.28 falls under the
+     *  liquid-row saturation floor (0.30) and into the gray "?"
+     *  row class, so bottle0 [blue,beige,beige,yellow] read
+     *  [blue,?,?,yellow]. Hue 45..75 separates beige (hue ~53-60)
+     *  from cream tag card (hue ~40, also pixel-masked upstream)
+     *  and the gray-lavender "?" glyph (hue ~255). NOT used in tag
+     *  voting: cream card pixels match beige closely and would
+     *  make every tagged bottle read tag=beige. */
+    fun isBeigeLiquid(r: Int, g: Int, b: Int): Boolean {
+        val (hue, sat, _) = hsv(r, g, b)
+        if (hue !in 45.0..75.0 || sat !in 0.15..0.40) return false
+        if (maxOf(r, g, b) !in 120..215) return false
+        return colorScore(r, g, b, rgb[BEIGE][0], rgb[BEIGE][1], rgb[BEIGE][2]) <= 45.0
     }
 
     data class Match(val id: Int, val score: Double, val secondScore: Double)
@@ -384,7 +403,11 @@ data class Calibration(
     val areaBottomFrac: Float = 0.85f,    // bottom row + ad, above booster buttons
     val capacity: Int = 4,
     val minBottles: Int = 3,
-    val maxBottles: Int = 16,
+    // v0.33: Level 199 phase board is 17 bottles (5/6/6 + sack,
+    // relay 14009-14015) — cap 16 read it UNKNOWN_SCREEN and the
+    // agent stopped on a perfectly readable board. 20 leaves room
+    // for a +bottle purchase on top of a 17-18 bottle phase board.
+    val maxBottles: Int = 20,
     /** Palette match acceptance (colorScore units); relay-calibratable. */
     val paletteMaxScore: Double = 85.0,
     /** Shift layer-sample columns left/right (fraction of bottle width). */
@@ -711,7 +734,7 @@ object BoardMatching {
      *  no color absurdly over-represented. Dead boards are plausible;
      *  stuck handling is separate from divergence. */
     fun plausible(board: Board): Boolean {
-        if (board.bottles.size !in 3..16) return false
+        if (board.bottles.size !in 3..20) return false
         if (board.bottles.any { it.layers.size > it.capacity || it.capacity !in 1..20 })
             return false
         val counts = HashMap<Int, Int>()
@@ -2698,13 +2721,17 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             // saturated and palette-matches blue/slate, so value
             // must clear 90 — except dark-green liquid (11,61,2).
             val liquidCols = pixels.count { (pr, pg, pb) ->
-                saturation(pr, pg, pb) > 0.30f &&
-                    (maxOf(pr, pg, pb) > 90 ||
-                        (pg > 45 && pg > pr * 2 && pg > pb * 2)) &&
-                    Palette.match(pr, pg, pb, 100.0).score <= 100.0 }
+                Palette.isBeigeLiquid(pr, pg, pb) ||
+                    (saturation(pr, pg, pb) > 0.30f &&
+                        (maxOf(pr, pg, pb) > 90 ||
+                            (pg > 45 && pg > pr * 2 && pg > pb * 2)) &&
+                        Palette.match(pr, pg, pb, 100.0).score <= 100.0) }
             val rowLiquidFrac = if (pixels.isEmpty()) 0f
                 else liquidCols.toFloat() / pixels.size
             val kind = when {
+                // Beige liquid (v0.33): sat ~0.28, below the liquid
+                // floor — without this it falls into gray kind 2.
+                Palette.isBeigeLiquid(r, g, b) -> 1
                 sat > 0.30f && v > 55 &&
                     Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55 &&
                     Palette.match(r, g, b, 100.0).score <= 100.0 -> 1

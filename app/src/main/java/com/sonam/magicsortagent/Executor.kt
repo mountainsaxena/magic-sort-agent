@@ -278,6 +278,34 @@ class Executor(private val context: Context) {
         }
     }
 
+    /** v0.33 false-complete guard (relay 14088): all visible
+     *  bottles complete/empty is NOT a win while racks/covered
+     *  remain (unlock phase) — isGoal alone fired level_complete
+     *  in 1 move with racks=1 empty=4. */
+    private fun isTrueGoal(r: BoardReading): Boolean {
+        val b = r.board ?: return false
+        if (!b.isGoal() || !r.complete) return false
+        if (r.obstacles.any { it.kind == ObjectKind.RACK }) return false
+        if (r.bottles.any { it.kind == ObjectKind.COVERED_BOTTLE }) return false
+        if (b.bottles.any { it.locked }) return false
+        return b.bottles.count { it.isComplete } >= 3
+    }
+
+    /** v0.33 rescue spend gate (relay 14127): ADD_BOTTLE coin
+     *  spend only on a consensus-plausible complete board.
+     *  Fake state was bottles=3 racks=3 popup misread, then
+     *  incomplete 6/3 — never spend on that. */
+    private fun rescueSpendAllowed(r: BoardReading?): String? {
+        if (r == null || r.screen != ScreenKind.BOARD || r.board == null)
+            return "no board reading"
+        if (!r.complete) return "incomplete read ${r.bottles.size} bottles"
+        if (r.bottles.size < 6) return "implausible bottle count ${r.bottles.size}"
+        if (knownBottleTotal > 0 && r.bottles.size < knownBottleTotal - 1)
+            return "count ${r.bottles.size} vs known total $knownBottleTotal"
+        if (r.confidence < 0.5) return "low confidence ${r.confidence}"
+        return null
+    }
+
     /** v0.7/v0.31: game "No Available Moves" popup. NEVER tap
      *  Play On / 900 coins / ad. The popup replaces the booster
      *  panel, so v0.31 extreme rescue first presses BACK once
@@ -300,8 +328,30 @@ class Executor(private val context: Context) {
             return false
         }
         sleep(1600)
-        val after = captureAndReadAdaptive(forceConsensus = true)
-        if (after == null || after.screen != ScreenKind.BOARD || after.board == null) {
+        var after = captureAndReadAdaptive(forceConsensus = true)
+        // v0.33: BACK may not restore (relay 13964) and a
+        // restart race poisoned known total with a 3-bottle
+        // popup read. Retry: tap dark area above popup title
+        // (fixture board-level174-nomoves: no X; Play On buttons
+        // are bottom, never tapped), re-read consensus, and
+        // only proceed on a plausible complete board.
+        var dismissTries = 0
+        while ((after == null || after.screen != ScreenKind.BOARD ||
+                rescueSpendAllowed(after) != null) && dismissTries < 3 &&
+                !stopRequested && !paused) {
+            dismissTries++
+            AgentBus.log("Popup dismissal retry $dismissTries/3 " +
+                "(screen=${after?.screen} bottles=${after?.bottles?.size} " +
+                "gate=${rescueSpendAllowed(after)}) — BACK + outside tap")
+            svc.pressBack(); sleep(900)
+            val f = AgentBus.frameSource()?.grabFrame()
+            if (f != null) tapAndWait(f.width * 0.5f, f.height * 0.07f)
+            sleep(1400)
+            totalGuard.reset()
+            after = captureAndReadAdaptive(forceConsensus = true)
+        }
+        if (after == null || after.screen != ScreenKind.BOARD || after.board == null ||
+                rescueSpendAllowed(after) != null) {
             stop("game_no_moves popup ($where) — BACK did not restore the board " +
                 "(screen=${after?.screen}); Sonam to dismiss/restart vs buy bottle " +
                 "manually; agent will not tap Play On/ad")
@@ -350,6 +400,18 @@ class Executor(private val context: Context) {
                     "detected below board — no tap (never guess)")
                 RelayClient.event("extreme_rescue",
                     "rescue aborted: booster panel not detected ($reason)")
+                return false
+            }
+            // Coin spend re-verifies on a FRESH consensus read,
+            // not the stale before-board (undo may have changed it).
+            val gateBoard = if (kind == BoardReader.RescueKind.ADD_BOTTLE)
+                captureAndReadAdaptive(forceConsensus = true) else before
+            val gate = rescueSpendAllowed(gateBoard)
+            if (gate != null) {
+                AgentBus.log("Extreme rescue ABORTED before $kind: " +
+                    "spend gate — $gate. No tap, no spend.")
+                RelayClient.event("extreme_rescue",
+                    "aborted spend gate ($gate) before $kind; no tap")
                 return false
             }
             val btn = buttons.first { it.kind == kind }
@@ -585,7 +647,7 @@ class Executor(private val context: Context) {
                 val board = reading.board!!
                 AgentBus.log("Board: ${reading.note}\n${Palette.describeBoard(board)}")
                 sendStateEvent(reading)
-                if (board.isGoal()) {
+                if (isTrueGoal(reading)) {
                     AgentBus.log("Level solved 🎉 ($movesMade moves)")
                     RelayClient.event("level_complete", "level solved in $movesMade moves")
                     return
@@ -1127,7 +1189,7 @@ class Executor(private val context: Context) {
                             pendingReadingMs = System.currentTimeMillis()
                             logMoveTiming(move, movesMade, attempt,
                                 tapMs, verifyMs, poll)
-                            if (after.board.isGoal()) {
+                            if (isTrueGoal(after)) {
                                 AgentBus.log("Level solved \uD83C\uDF89 ($movesMade moves)")
                                 RelayClient.event("level_complete", "level solved in $movesMade moves")
                                 return

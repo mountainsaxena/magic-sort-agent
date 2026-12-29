@@ -1587,6 +1587,7 @@ fun main(args: Array<String>) {
 
 
     fixture193Rescue(::check, ::readFixture, dir)
+    fixture199(::check, ::readFixture)
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
@@ -1942,4 +1943,43 @@ run {
     }
     ColorRegistry.reset()
 }
+}
+
+fun fixture199(check: (String, Boolean, String) -> Unit,
+               readFixture: (String) -> BoardReading) {
+    // ---- v0.33: Level 199, 17-bottle phase board (relay 14009-14015) ----
+    // Phase unlock grew the board 12 -> 17 bottles (5/6/6, purple
+    // sack tag 1); cap 16 read it UNKNOWN_SCREEN and the agent
+    // stopped. Beige liquid (sat ~0.28) also read gray/?.
+    ColorRegistry.reset()
+    val r199 = readFixture("board-level199.png")
+    println("note: ${r199.note}")
+    r199.bottles.forEachIndexed { i, b ->
+        println("199 bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} locked=${b.bottle?.locked}")
+    }
+    check("199 board detected (17 bottles, was UNKNOWN_SCREEN)",
+        r199.screen == ScreenKind.BOARD && r199.bottles.size == 17, r199.note)
+    check("199 covered=1 ad=1",
+        r199.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 1 &&
+            r199.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r199.note)
+    check("199 bottle0 beige layers read as beige, not ?",
+        r199.bottles.getOrNull(0)?.bottle?.layers ==
+            listOf(4, Palette.BEIGE, Palette.BEIGE, 1),
+        "got=${r199.bottles.getOrNull(0)?.bottle?.layers}")
+    check("199 bottle6 full, beige top, tag slate kept",
+        r199.bottles.getOrNull(6)?.bottle?.layers ==
+            listOf(17, 4, 16, Palette.BEIGE) &&
+            r199.bottles.getOrNull(6)?.bottle?.onlyColor == 16,
+        "got=${r199.bottles.getOrNull(6)?.bottle}")
+    check("199 bottle9 hidden layers stay ?",
+        r199.bottles.getOrNull(9)?.bottle?.layers ==
+            listOf(UNKNOWN, 3, UNKNOWN, 3),
+        "got=${r199.bottles.getOrNull(9)?.bottle?.layers}")
+    val pp199 = Solver.planProgress(
+        BoardConsensus.planningBoard(r199), r199.targetColors.toSet())
+    check("199 planner finds a move on 17-bottle board",
+        pp199 != null, "move=${pp199?.move} alternatives=${pp199?.alternatives}")
+    ColorRegistry.reset()
 }
