@@ -308,10 +308,11 @@ object Solver {
          *  the model and a completion/key pour can reveal a
          *  different board (v0.38, L209 relay 17591-17610). */
         val allLinesDie: Boolean = false,
-        /** [allLinesDie] on a board with no racks, covered/
-         *  locked bottles, or hidden layers — only then may
-         *  the executor treat all-lines-die as proven death
-         *  and stop/rescue instead of pouring progress. */
+        /** [allLinesDie] proven: no racks/covered/hidden
+         *  (canProveDead), or hidden/locked state unreachable
+         *  in every legal line (isStructurallyDead, v0.41).
+         *  Only then may the executor stop/rescue instead of
+         *  pouring progress. */
         val provenAllLinesDie: Boolean = false
     )
 
@@ -323,6 +324,58 @@ object Solver {
     fun canProveDead(board: Board, racks: Int = 0): Boolean =
         racks == 0 && !board.hasUnknown &&
             board.bottles.none { it.locked }
+
+    /** v0.41 (relay 19045-19153, Level 211): structural death.
+     *  canProveDead is too strict when hidden layers / locked
+     *  sacks exist but NO legal line can ever reach them: after
+     *  the forced blue completion thawed the ice, every line was
+     *  brown consolidations dying in 2 pours — the "?" layers
+     *  sat under yellow/purple/red tops that never move, and no
+     *  line completed a bottle to unlock a sack. The planner
+     *  still called it "death unproven, progress pour", poured
+     *  7->1, hit the terminal-pour gate, spent UNDO, replayed
+     *  the identical 7->1, then RESHUFFLE + ADD_BOTTLE.
+     *  Exhaustively explore the reachable graph: death is
+     *  proven iff no transition completes a bottle, thaws ice,
+     *  pours a key layer, or uncovers a hidden layer (unknown
+     *  top), and no line reaches the goal. Racks/cabinets keep
+     *  death unproven (contents outside the model, v0.38); a
+     *  hidden layer already on top is a pending reveal, also
+     *  unproven. Cap-exceeded = unproven (never guess death). */
+    fun isStructurallyDead(board: Board, racks: Int = 0,
+                           maxStates: Int = 5000): Boolean {
+        if (racks > 0 || board.isGoal()) return false
+        if (board.bottles.any { !it.locked && it.top == UNKNOWN })
+            return false
+        val seen = HashSet<String>()
+        val stack = ArrayDeque<Board>()
+        seen.add(board.canonical()); stack.add(board)
+        while (stack.isNotEmpty()) {
+            if (seen.size > maxStates) return false
+            val b = stack.removeLast()
+            for (m in legalMoves(b, allowEmptySwap = true)) {
+                val after = apply(b, m)
+                // Unlock/reveal transitions: real board changes
+                // beyond the model — death unproven.
+                if (after.bottles[m.to].isComplete &&
+                    !b.bottles[m.to].isComplete) return false
+                if (thawsIce(b, m)) return false
+                val src = b.bottles[m.from]
+                if (src.hasKey &&
+                    src.keyLayer >= src.layers.size - m.amount)
+                    return false
+                if (after.bottles.any {
+                        !it.locked && it.top == UNKNOWN })
+                    return false
+                if (after.isGoal()) return false
+                if (seen.add(after.canonical())) stack.add(after)
+            }
+        }
+        // Fully explored, no escape transition, unfinished:
+        // every line dies with the unknowns/sacks unreached.
+        return board.bottles.any {
+            !it.locked && !it.isEmpty && !it.isComplete }
+    }
 
     /** Color-count accounting (v0.18, Sonam: probability arms).
      *  Each normal color totals 4 layers; a clay sink color totals
@@ -1414,6 +1467,9 @@ object Solver {
                     record(s, true)
             }
         }
+        // v0.41: structural death (unknowns/sacks unreachable in
+        // every line) proves all-lines-die like canProveDead.
+        val structuralDead by lazy { isStructurallyDead(board, racks) }
         val alternatives = viable.map { m ->
             val peak = bestPeakByFirst[m] ?: run {
                 val after = apply(board, m)
@@ -1596,7 +1652,8 @@ object Solver {
             ScoredMove(m, score,
                 moveReasons(board, m, apply(board, m), targetColors) +
                     (if (surviving == null && !completes(board, m))
-                        listOf(if (canProveDead(board, racks))
+                        listOf(if (canProveDead(board, racks) ||
+                                structuralDead)
                             "WARNING: all lines die within horizon"
                             else "visible all lines die within " +
                                 "horizon but racks/unknowns remain " +
@@ -1649,7 +1706,7 @@ object Solver {
             provenAllLinesDie = (allDie ||
                 (bestSurvivingByFirst[chosen.move] == null &&
                     !completes(board, chosen.move))) &&
-                canProveDead(board, racks)
+                (canProveDead(board, racks) || structuralDead)
         )
     }
 

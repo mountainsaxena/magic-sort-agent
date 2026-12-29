@@ -1662,6 +1662,65 @@ fun main() {
             !Solver.freshRevealEscape(resumed, Move(4, 1, 1, 3), 0))
     }
 
+    // v0.41 (relay 19045-19153, Level 211): structural death.
+    // After forced blue completion thawed the ice, every line
+    // was brown consolidations dying in 2 pours; "?" layers sat
+    // under yellow/purple/red tops that never move and no line
+    // completed a bottle to unlock a sack. Planner called it
+    // "death unproven, progress pour", poured 7->1, terminal
+    // gate spent UNDO, replayed 7->1, then RESHUFFLE/ADD_BOTTLE.
+    // Colors: brown0 pink1 slate2 forest3 purple4 green5 red6
+    // light-blue7 blue8 yellow9 orange10.
+    run {
+        val dead211 = Board(listOf(
+            Bottle(listOf(1, UNKNOWN, UNKNOWN, 9)),
+            Bottle(listOf(2, 0)),
+            Bottle(listOf(3, 0)),
+            Bottle(listOf(0, UNKNOWN, 4)),
+            Bottle(listOf(5, UNKNOWN, UNKNOWN, 6)),
+            Bottle(List(4) { UNKNOWN }, locked = true),
+            Bottle(List(4) { UNKNOWN }, locked = true),
+            Bottle(listOf(1, 7, 1, 0)),
+            Bottle(listOf(8, 8, 8, 8)),
+            Bottle(listOf(9, 1, 10, 7))))
+        check("v0.41 relay19065 board is structurally dead",
+            Solver.isStructurallyDead(dead211))
+        check("v0.41 racks keep death unproven (v0.38 control)",
+            !Solver.isStructurallyDead(dead211, racks = 1))
+        val pp = Solver.planProgress(dead211)
+        check("v0.41 planner proves all-lines-die on dead211",
+            pp?.provenAllLinesDie == true,
+            "pp allLinesDie=${pp?.allLinesDie} proven=${pp?.provenAllLinesDie}")
+        // Pre-completion board: blue line completes + thaws.
+        val ice211 = Board(listOf(
+            Bottle(listOf(1, UNKNOWN, UNKNOWN, 9)),
+            Bottle(listOf(2, UNKNOWN, 8)),
+            Bottle(listOf(3, 0, 8)),
+            Bottle(listOf(0, UNKNOWN, 4)),
+            Bottle(listOf(5, UNKNOWN, UNKNOWN, 6)),
+            Bottle(List(4) { UNKNOWN }, locked = true),
+            Bottle(List(4) { UNKNOWN }, locked = true),
+            Bottle(listOf(1, 7, 1, 0), frozen = true),
+            Bottle(listOf(8, 8), frozen = true),
+            Bottle(listOf(9, 1, 10, 7), frozen = true)))
+        check("v0.41 ice board not structurally dead (thaw line)",
+            !Solver.isStructurallyDead(ice211))
+        // Reveal control: a line uncovers a hidden layer.
+        val reveal = Board(listOf(
+            Bottle(listOf(5, UNKNOWN, 7)),
+            Bottle(listOf(7)),
+            Bottle(listOf(8, 8, 8, 8))))
+        check("v0.41 reveal line keeps death unproven",
+            !Solver.isStructurallyDead(reveal))
+        // Unknown already on top: pending reveal, unproven.
+        val pending = Board(listOf(
+            Bottle(listOf(5, UNKNOWN)),
+            Bottle(listOf(7, 7, 7)),
+            Bottle(listOf(8, 8, 8, 8))))
+        check("v0.41 unknown top keeps death unproven",
+            !Solver.isStructurallyDead(pending))
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

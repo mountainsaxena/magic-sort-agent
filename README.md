@@ -2091,3 +2091,49 @@ Retest: install `magicsortagent40.apk` over v0.39, Start,
 resume board if still open — expect the "Fresh-board reveal
 pour" log and orange 4->1 poured instead of the proven-dead
 stop.
+
+## v0.41: structural death + futile-UNDO skip (relay 19045-19153, Level 211)
+
+Fresh start on a mid-level board (10 bottles, 2 locked sacks,
+3 frozen, no empty). Forced blue pours 1->8, 2->8 completed
+the iced blue bottle and thawed the cluster — but that left a
+board where every line was brown consolidations dying in 2
+pours: the "?" layers sat under yellow/purple/red tops that
+never move, and no line completed a bottle to unlock a sack.
+`canProveDead` (no racks/covered/hidden) called death
+"unproven", so the planner poured a "progress" 7->1, the
+terminal-pour gate fired on the next move, extreme rescue
+spent UNDO — and the planner replayed the identical 7->1,
+then RESHUFFLE (bottle 9, top layer removed, still dead) and
+ADD_BOTTLE (tap produced no board change) before
+`agent_stuck` 19153.
+
+Fixes:
+- `Solver.isStructurallyDead(board, racks)`: exhaustive
+  reachable-graph search; death is proven iff no transition
+  completes a bottle, thaws ice, pours a key layer, or
+  uncovers a hidden layer, and no line reaches the goal.
+  Racks keep death unproven (v0.38); a hidden layer already
+  on top is a pending reveal; cap-exceeded = unproven.
+  `planProgress.provenAllLinesDie` now includes structural
+  death, and the executor gate honors proven all-lines-die
+  even with locked sacks present (mere presence is not an
+  escape when no line can reach them) — rescue/stop BEFORE
+  the dying progress pour.
+- Futile-UNDO skip: if the last verified pour was the only
+  legal move on its board, UNDO would replay it identically,
+  so extreme rescue marks UNDO capped and escalates straight
+  to reshuffle/+bottle. Cheapest-first order otherwise
+  unchanged; guardrails unchanged.
+
+Regression (SolverTest): exact relay-19065 board structurally
+dead + planner proves all-lines-die; controls: racks=1
+unproven, pre-thaw ice board not dead, reveal line unproven,
+unknown-top unproven. Suites: solver 174 PASS, fixture 350
+PASS. Retest: install `magicsortagent41.apk` over v0.40,
+Start, resume board if still open — on a no-empty all-die
+board expect the proven-dead gate before any progress pour,
+and no UNDO spend after a forced pour. Note: the board as
+left (post-reshuffle, ADD_BOTTLE tap no-change) likely needs
+a manual extra bottle / restart; v0.41 prevents the wasted
+progress pour + undo replay, it cannot revive that board.

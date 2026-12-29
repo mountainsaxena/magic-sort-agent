@@ -149,6 +149,11 @@ class Executor(private val context: Context) {
         HashSet<Triple<List<Int>, List<Int>, Int>>()
     private var lastPlanAllDie = false
     private var lastSolveProvenDead = false
+    // v0.41: last verified pour was the ONLY legal move on its
+    // board — UNDO would return to that board and replay the
+    // identical forced pour (relay 19099-19113: UNDO, then the
+    // same 7->1 again). Extreme rescue skips a futile UNDO.
+    private var lastVerifiedMoveForced = false
     private var pendingReading: BoardReading? = null
     private var pendingReadingMs: Long = 0
     // Per-move timing breakdown (v0.12) logged to relay.
@@ -180,6 +185,7 @@ class Executor(private val context: Context) {
         pendingReading = null
         sessionMoves = 0
         freshDeadRetries.clear()
+        lastVerifiedMoveForced = false
     }
 
     fun start() {
@@ -429,6 +435,19 @@ class Executor(private val context: Context) {
             BoardReader.RescueKind.ADD_BOTTLE)
         for (kind in order) {
             if (kind in rescueUsed) continue
+            // v0.41 futile-UNDO skip: undoing a forced pour
+            // replays it identically (relay 19099-19113). Mark
+            // capped and escalate to reshuffle/+bottle.
+            if (kind == BoardReader.RescueKind.UNDO &&
+                lastVerifiedMoveForced) {
+                rescueUsed.add(kind)
+                AgentBus.log("Extreme rescue: skipping UNDO — last " +
+                    "verified move was forced (only legal move), " +
+                    "undo would replay it identically")
+                RelayClient.event("extreme_rescue",
+                    "skipping futile UNDO (forced last move) reason=$reason")
+                continue
+            }
             if (stopRequested || paused) return false
             val frame = AgentBus.frameSource()?.grabFrame() ?: run {
                 AgentBus.log("Extreme rescue: no frame — cannot detect buttons, stopping rescue")
@@ -972,7 +991,14 @@ class Executor(private val context: Context) {
                                 rackCount > 0 || coveredNow > 0 ||
                                 // Ice thaw is an unlock transition (v0.34).
                                 Solver.thawsIce(planBoard, m0)))
-                            if (lastSolveProvenDead || !escape) {
+                            // v0.41: proven all-lines-die (incl.
+                            // structural death) is proof even
+                            // with locked sacks present — mere
+                            // presence is not an escape when no
+                            // line completes/reveals to reach
+                            // them (relay 19065-19153).
+                            if (lastSolveProvenDead || lastPlanAllDie ||
+                                !escape) {
                                 if (rescueGateStates.add(canon)) {
                                     AgentBus.log("Proven-dead/all-die board " +
                                         "(solveDead=$lastSolveProvenDead " +
@@ -1373,6 +1399,9 @@ class Executor(private val context: Context) {
                         BoardMatching.AfterPour.VERIFIED,
                         BoardMatching.AfterPour.REFINEMENT -> {
                             movesMade++; sessionMoves = movesMade
+                            lastVerifiedMoveForced =
+                                Solver.legalMoves(planBoard,
+                                    allowEmptySwap = true).size <= 1
                             recentMoves.add(Triple(move.from, move.to, move.color))
                             if (recentMoves.size > 24) recentMoves.removeAt(0)
                             // Refinement boards count toward loop
