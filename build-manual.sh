@@ -27,8 +27,8 @@ echo "== 2. aapt2 link"
   --java "$OUT/gen" \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
-  --version-code 46 \
-  --version-name "0.46" \
+  --version-code 47 \
+  --version-name "0.47" \
   "$OUT/compiled_res.zip"
 
 echo "== 2b. generate RelayConfig from hidden secret (gitignored)"
@@ -78,10 +78,10 @@ if [ ! -f "$KEYSTORE" ]; then
 fi
 "$BT/apksigner" sign --ks "$KEYSTORE" \
   --ks-pass pass:android --key-pass pass:android \
-  --out "$APP/magicsortagent46.apk" "$OUT/app-aligned.apk"
+  --out "$APP/magicsortagent47.apk" "$OUT/app-aligned.apk"
 
 echo "== 8. verify"
-"$BT/apksigner" verify --print-certs "$APP/magicsortagent46.apk" > /tmp/apksigner-verify.txt && head -2 /tmp/apksigner-verify.txt
-"$BT/aapt2" dump badging "$APP/magicsortagent46.apk" > /tmp/aapt-badging.txt && head -3 /tmp/aapt-badging.txt
-ls -la "$APP/magicsortagent46.apk"
+"$BT/apksigner" verify --print-certs "$APP/magicsortagent47.apk" > /tmp/apksigner-verify.txt && head -2 /tmp/apksigner-verify.txt
+"$BT/aapt2" dump badging "$APP/magicsortagent47.apk" > /tmp/aapt-badging.txt && head -3 /tmp/aapt-badging.txt
+ls -la "$APP/magicsortagent47.apk"
 echo BUILD_OK

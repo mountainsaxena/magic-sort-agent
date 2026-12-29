@@ -242,6 +242,28 @@ object Solver {
             (source.topGroup >= 2 && matches(source.layers.dropLast(1)))
     }
 
+    /** v0.47 (relay 27512-27517, 27596-27605, 27648-27657,
+     *  Dec 29): the raised source bottle sometimes drops out of
+     *  detection entirely in the lift-check frame. The total guard
+     *  then either burned all 7 settle attempts (~10s tap time,
+     *  12/13 bottles) before "inconclusive", or HEALED the known
+     *  total down (15->14, 9->8) and ensureSourceLifted aborted a
+     *  good pour as "board changed (manual intervention?)",
+     *  replanning on the truncated board. A frame that is exactly
+     *  the planned board minus the source bottle (every other
+     *  bottle's layers identical as a multiset) can only be the
+     *  source raised out of its slot — it is lifted, proceed to
+     *  the destination, and never let that frame move the known
+     *  total. [source] is the planned source bottle. */
+    fun isLiftSourceMissing(planned: Board, frame: Board, source: Bottle): Boolean {
+        if (frame.bottles.size != planned.bottles.size - 1) return false
+        val keys = planned.bottles.map { it.layers }.toMutableList()
+        if (!keys.remove(source.layers)) return false
+        val sort = compareBy<List<Int>>({ it.size }, { it.joinToString(",") })
+        return keys.sortedWith(sort) ==
+            frame.bottles.map { it.layers }.sortedWith(sort)
+    }
+
     /**
      * Admissible heuristic: excess color segments. Goal has one segment per
      * color; a single pour can reduce total segments by at most one.

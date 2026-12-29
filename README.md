@@ -2296,3 +2296,30 @@ confirms phase on 3rd interleaved sighting, heal-down on 4th)
 + executor source guard for popup_contradictory/home win.
 Suites: solver 183 PASS, fixture 348 PASS. Retest: install
 `magicsortagent46.apk` over v0.45, Start.
+
+## v0.47: lifted source undetected in lift frame (Dec 29)
+
+Relay 27512-27517 / 27596-27605 / 27648-27657: on empty-destination
+pours the raised source bottle sometimes drops out of detection in
+the lift-check frame. The total guard then either burned all 7
+settle attempts (12/13 bottles, tap=10972ms) before "inconclusive",
+or HEALED the known total down (15->14, 9->8) and the pour aborted
+as "board changed since plan (manual intervention?)", replanning on
+the truncated board missing the source's contents.
+
+Fix: `Solver.isLiftSourceMissing(planned, frame, source)` — frame is
+exactly planned minus the source bottle, every other bottle's layers
+identical as a multiset. The lift-check read
+(`captureAndReadSingle(liftPlanned, liftSource)`) returns such a
+frame immediately, before the total guard, so the known total is
+never healed down by a lift frame and no settle attempts burn;
+`ensureSourceLifted` treats it as source-lifted and proceeds to the
+destination (verify still requires an actual board change). A frame
+missing a different bottle, or missing the source plus any other
+change, is not accepted — manual-change detection unchanged.
+
+Regression: SolverTest v0.47 block (4 checks). Suites: solver
+186 PASS. Retest: install `magicsortagent47.apk` over v0.46, Start —
+empty-destination pours should log "source undetected while raised
+… source lifted (v0.47)" and pour without the ~10s stall or the
+manual-intervention abort.

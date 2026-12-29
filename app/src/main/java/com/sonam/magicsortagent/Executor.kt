@@ -3,6 +3,7 @@ package com.sonam.magicsortagent
 import android.content.Context
 import android.graphics.Bitmap
 import magicsort.solver.Board
+import magicsort.solver.Bottle
 import magicsort.solver.Move
 import magicsort.solver.SolveResult
 import magicsort.solver.Solver
@@ -1651,8 +1652,13 @@ class Executor(private val context: Context) {
      *  read flagged complete=false — callers settle/replan/stop
      *  unreadable, never plan/verify/stuck on a partial board.
      *  [acceptCountJump] = pour just completed a bottle/rack
-     *  target, so a capped increase is an explained phase change. */
-    private fun captureAndReadSingle(acceptCountJump: Boolean = false): BoardReading? {
+     *  target, so a capped increase is an explained phase change.
+     *  [liftPlanned]/[liftSource] (v0.47): lift-check read — a
+     *  frame that is exactly the planned board minus the raised
+     *  source returns immediately WITHOUT touching the total
+     *  guard (no heal-down, no 7-attempt settle burn). */
+    private fun captureAndReadSingle(acceptCountJump: Boolean = false,
+        liftPlanned: Board? = null, liftSource: Bottle? = null): BoardReading? {
         // Accessibility screenshots are taken only while the game is
         // foreground (never other apps). After Start, give Sonam time to
         // switch to Magic Sort instead of dying on the agent's own UI.
@@ -1690,6 +1696,19 @@ class Executor(private val context: Context) {
                         val board = reading.board
                         if (board == null) {
                             lastUnknown = reading
+                        } else if (liftPlanned != null && liftSource != null &&
+                            Solver.isLiftSourceMissing(liftPlanned, board, liftSource)) {
+                            // v0.47: raised source undetected, rest
+                            // identical — source is lifted. Return
+                            // before the total guard so the known
+                            // total is never healed down by a lift
+                            // frame, and skip noteAcceptedReading so
+                            // lastFullReading keeps the full board.
+                            AgentBus.log("Lift frame: source undetected while " +
+                                "raised (${reading.bottles.size}/" +
+                                "${liftPlanned.bottles.size} bottles, rest " +
+                                "identical) — source lifted (v0.47)")
+                            return reading.copy(complete = true)
                         } else {
                             val completed = board.bottles.count {
                                 !it.locked && it.isComplete }
@@ -1803,7 +1822,8 @@ class Executor(private val context: Context) {
     private fun ensureSourceLifted(fresh: BoardReading, srcObj: DetectedObject,
         dstObj: DetectedObject, color: Int,
         onTagReject: ((Int) -> Unit)? = null): Boolean {
-        val frame = captureAndReadSingle() ?: return true
+        val frame = captureAndReadSingle(liftPlanned = fresh.board,
+            liftSource = srcObj.bottle) ?: return true
         if (frame.board == null || !frame.complete) {
             AgentBus.log("Lift check inconclusive — proceeding to destination")
             return true
@@ -1841,6 +1861,15 @@ class Executor(private val context: Context) {
             // to the destination tap (verify still requires an
             // actual board change after the pour).
             val srcBottle = srcObj.bottle
+            // v0.47: frame = planned minus the raised source —
+            // lifted, not a manual change (belt-and-braces; the
+            // lift read normally returns this before the guard).
+            if (srcBottle != null &&
+                Solver.isLiftSourceMissing(fresh.board, frame.board, srcBottle)) {
+                AgentBus.log("Lift frame: source missing, rest identical " +
+                    "— source lifted (v0.47), proceeding to destination")
+                return true
+            }
             if (srcBottle != null &&
                 Solver.isLiftReadArtifact(fresh.board, frame.board, srcBottle)) {
                 AgentBus.log("Lift frame: source reads ±1 duplicate top " +

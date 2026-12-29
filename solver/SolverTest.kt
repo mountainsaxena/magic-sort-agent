@@ -1769,6 +1769,28 @@ fun main() {
             if (i == 0) Bottle(listOf(0, 3, 3, 2)) else b })
         check("v0.42 wrong-color extra layer is not artifact",
             !Solver.isLiftReadArtifact(planned42, wrongColor42, planned42.bottles[0]))
+        // v0.47 (relay 27512-27517, 27596-27605, 27648-27657):
+        // raised source undetected in lift frame — planned minus
+        // source exactly. Previously heal-down + "board changed"
+        // abort, or 7 settle attempts (~10s) then inconclusive.
+        val missing47 = Board(planned42.bottles.drop(1))
+        check("v0.47 source missing, rest identical, is lifted",
+            Solver.isLiftSourceMissing(planned42, missing47, planned42.bottles[0]))
+        check("v0.47 identical frame is not source-missing",
+            !Solver.isLiftSourceMissing(planned42, planned42, planned42.bottles[0]))
+        // Control: a different bottle missing is not source-missing.
+        val otherMissing47 = Board(planned42.bottles.drop(1).dropLast(1) +
+            planned42.bottles[0])
+        check("v0.47 other bottle missing is not source-missing",
+            !Solver.isLiftSourceMissing(planned42, otherMissing47,
+                planned42.bottles[0]))
+        // Control: source missing AND another bottle changed (real
+        // manual pour while source raised) is not source-missing.
+        val changed47 = Board(missing47.bottles.mapIndexed { i, b ->
+            if (i == 0) Bottle(listOf(3, 3)) else b })
+        check("v0.47 source missing plus change is not source-missing",
+            !Solver.isLiftSourceMissing(planned42, changed47,
+                planned42.bottles[0]))
     }
 
     run {
