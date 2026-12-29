@@ -704,7 +704,14 @@ object Solver {
         // far below any line keeping a known legal move, far above
         // a proven dead end (sometimes it is the only move left).
         if (unfinished && moves.isEmpty()) {
-            if (unlocked.none { it.top == UNKNOWN }) score -= 10000.0
+            // v0.45: a completed sack-target color means a covered
+            // bottle unlock is pending outside the model — the
+            // visible no-moves board is a transition, not death
+            // (relay 24783-24805). Price like reveal-pending.
+            val sackUnlockPending = sackTargets.isNotEmpty() &&
+                unlocked.any { it.isComplete && it.top in sackTargets }
+            if (sackUnlockPending) score -= 1800.0
+            else if (unlocked.none { it.top == UNKNOWN }) score -= 10000.0
             else score -= 1800.0
         }
         // Mobility: few legal moves = fragile (whole-group rule makes
@@ -1149,6 +1156,37 @@ object Solver {
         fun triggersTransition(m: Move): Boolean =
             completes(board, m) || poursKey(m) || exposesKey(m) ||
                 thawsIce(board, m) // v0.35 ice thaw = unlock transition
+        // Sack-target completion (v0.45, relay 24783-24805): covered
+        // sacks unlock when their icon color is completed, a
+        // transition outside the visible model — exactly like a key
+        // pour or ice thaw. The planner already priced completing a
+        // sack target (boardScore/transition +600 each), but a line
+        // completing one DEEPER than the first move got no surviving
+        // credit: after 10->6 magenta exposed pink and 10->11 would
+        // complete pink (sack target, pink x3 waiting), the visible
+        // board has zero legal moves, so the line was scored
+        // peak-3000 "all lines die" and lost to 13->6 green into the
+        // last empty (-2502 vs -3329), whose green completion
+        // unlocks nothing and died game_no_moves 24805. A sack
+        // target already complete at plan time earns no credit (its
+        // sack evidently did not unlock / is not this transition).
+        val sackTargets = board.bottles.filter { it.locked }
+            .mapNotNull { it.unlockColor }.toSet()
+        val sackDoneAtStart = board.bottles.filter { it.isComplete }
+            .mapNotNull { it.top }.toSet()
+        fun sackCompletedIn(b: Board): Boolean = sackTargets.isNotEmpty() &&
+            b.bottles.any { it.isComplete && it.top in sackTargets &&
+                it.top !in sackDoneAtStart }
+        // First move exposes a sack-target color whose completion is
+        // the very next pour (relay 24783: magenta out, pink on top,
+        // pink x3 waiting in bottle 11).
+        fun sackCompletionNextPly(m: Move): Boolean {
+            if (sackTargets.isEmpty()) return false
+            val after = apply(board, m)
+            return legalMoves(after, allowSwap).any {
+                it.color in sackTargets && it.color !in sackDoneAtStart &&
+                    completes(after, it) }
+        }
         fun exempt(m: Move): Boolean {
             if (!triggersTransition(m)) return false
             val after = apply(board, m)
@@ -1202,6 +1240,13 @@ object Solver {
             val after = apply(board, m)
             val legal = legalAfter(board, m)
             if (legal.isEmpty()) return false
+            // v0.45: exposing a sack target that completes next ply
+            // is an unlock transition in two pours — mobility rules
+            // (last-empty spend, thin legal count, exact-ply death
+            // in the visible model) must not filter it out in favor
+            // of a prettier consolidation that unlocks nothing
+            // (relay 24783-24805).
+            if (sackCompletionNextPly(m)) return true
             // v0.24: filling a bottle full over a buried key
             // seals the key (relay 6147 pink 9->2 over the green
             // key; cabinet never opened, game_no_moves 6288).
@@ -1407,7 +1452,13 @@ object Solver {
         // "?" matched) beat green->empty (known light-blue follow-up).
         fun survivingTerminal(b: Board): Boolean =
             b.isGoal() || (b.bottles.any { !it.locked && it.top == UNKNOWN } &&
-                legalMoves(b, allowSwap).isNotEmpty())
+                legalMoves(b, allowSwap).isNotEmpty()) ||
+                // v0.45: completing a sack-target color unlocks a
+                // covered bottle outside the model — the line
+                // survives the transition even if the visible board
+                // momentarily has no legal move (relay 24783-24805:
+                // pink completion was scored as death).
+                sackCompletedIn(b)
         val bestPeakByFirst = HashMap<Move, Double>()
         val bestSurvivingByFirst = HashMap<Move, Double>()
         fun record(state: State, surviving: Boolean) {
@@ -1532,7 +1583,11 @@ object Solver {
             val distinctNoEmpty = afterM.bottles.none {
                 it.isEmpty && !it.locked } &&
                 tops.size == tops.distinct().size && tops.isNotEmpty()
-            val mobilityPenalty = if (exempt(m)) 0.0 else
+            // v0.45: a sack-target completion next ply is an unlock
+            // transition; thin visible mobility before it is the
+            // price of the unlock, not a death spiral.
+            val mobilityPenalty = if (exempt(m) ||
+                    sackCompletionNextPly(m)) 0.0 else
                 (if (legalCnt < 2) 2500.0 else 0.0) +
                 (if (distinctNoEmpty) 1800.0 else 0.0) // v0.31: 900-coin class
             // Reveal-never-seal stays dominant over mobility
@@ -1710,6 +1765,11 @@ object Solver {
                     else emptyList()) +
                     (if (emptySpendChain)
                         listOf("empty spend starts a completion chain (unlock trigger within 5 plies)")
+                    else emptyList()) +
+                    (if (sackCompletionNextPly(m))
+                        listOf("exposes sack-target color " +
+                            "${afterM.bottles[m.from].top} — completing " +
+                            "it next pour may unlock a covered bottle (v0.45)")
                     else emptyList()) +
                     (if (sealedKey)
                         listOf("WARNING: seals buried key in full bottle ${m.to}")

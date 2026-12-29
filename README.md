@@ -2232,3 +2232,37 @@ check is timing-flaky under load), fixture 344 PASS.
 Retest: install `magicsortagent44.apk` over v0.43, Start —
 a rejected tag trial should log "Learned tag block (lift
 frame)" once and move on to the alternative pour.
+
+## v0.45: sack-target completion is a surviving line (relay 24783-24805, Dec 29)
+
+Board after hue completion: one empty (6), pink x3 in 11, last
+pink under magenta in red-tag bottle 10, covered sacks with
+unlock targets red/orange/pink. Winning pour 10->6 magenta
+exposes pink; 10->11 then completes pink and presumably unlocks
+a sack — but the visible board then has zero legal moves, so
+the beam scored that line peak-3000 "all lines die" (-3329)
+and the planner chose 13->6 green into the last empty (-2502),
+which completed green (unlocks nothing; purple/blue/hue
+completions earlier also unlocked nothing) and died
+game_no_moves 24805. Agent stopped for human choice, no
+bottom-button tap (v0.43 rule held).
+
+Fix (`Solver.planProgress`): completing a sack-target color is
+an unlock transition outside the visible model, like a key pour
+or ice thaw. A beam line that completes a sack target not
+already complete at plan time counts as surviving
+(`sackCompletedIn`); a first move exposing a sack target that
+completes next ply (`sackCompletionNextPly`) is mobility-safe
+and mobility-penalty-exempt; `boardScore` prices a
+sack-completed no-moves board as unlock-pending (-1800), not
+dead (-10000). Reason string names the exposure in the relay
+log. Exact relay board now plans 10->6 (score 3410,
+allLinesDie=false); control with no sack targets read still
+picks green 13->6 — no blanket bias.
+
+Regression: SolverTest v0.45 block (exact relay-24783 board +
+no-target control). Suites: solver 183 PASS, fixture 342 PASS.
+Retest: install `magicsortagent45.apk` over v0.44, Start — on a
+sack board, a pour exposing the sack-target color with its
+completion next should win over consolidations that unlock
+nothing, and the log should say "exposes sack-target color".

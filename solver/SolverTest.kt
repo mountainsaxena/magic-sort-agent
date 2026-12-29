@@ -1771,6 +1771,58 @@ fun main() {
             !Solver.isLiftReadArtifact(planned42, wrongColor42, planned42.bottles[0]))
     }
 
+    run {
+        // v0.45 (relay 24783-24805, Dec 29): sack-target completion
+        // deeper than the first move got no surviving credit. Board
+        // after hue completion: one empty (6), pink x3 in 11, last
+        // pink under magenta in red-tag bottle 10, covered sacks
+        // with unlock targets red/orange/pink. Winning pour is
+        // 10->6 magenta, exposing pink; 10->11 then completes pink
+        // and presumably unlocks a sack — but the visible board
+        // then has zero legal moves, so the line scored peak-3000
+        // "all lines die" (-3329) and lost to 13->6 green into the
+        // last empty (-2502), which completed green (unlocks
+        // nothing) and died game_no_moves 24805.
+        // Ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6
+        // green7 light-blue8 magenta9 slate16 forest17 hue127.
+        val sackBoard = Board(listOf(
+            Bottle(listOf(0, 0)),
+            Bottle(listOf(8, 7, 7, 7)),
+            Bottle(listOf(5, 5, 5, 5)),
+            Bottle(List(4) { UNKNOWN }, locked = true, unlockColor = 3),
+            Bottle(List(4) { UNKNOWN }, locked = true, unlockColor = 2),
+            Bottle(List(4) { UNKNOWN }, locked = true, unlockColor = 6),
+            Bottle(),
+            Bottle(listOf(16, 16, 16, 16)),
+            Bottle(listOf(17, 17, 17, 17)),
+            Bottle(listOf(127, 127, 127, 127)),
+            Bottle(listOf(3, 6, 9), onlyColor = 3),
+            Bottle(listOf(6, 6, 6)),
+            Bottle(listOf(1, 2, 2, 2)),
+            Bottle(listOf(9, 9, 1, 7), onlyColor = 9),
+            Bottle(listOf(4, 4, 4, 4))))
+        val pp45 = Solver.planProgress(sackBoard)
+        check("v0.45 relay24783 planner exposes sack-target pink 10->6",
+            pp45?.move?.from == 10 && pp45.move.to == 6,
+            "move=${pp45?.move} score=${pp45?.score}")
+        check("v0.45 sack-completion line is not all-lines-die",
+            pp45?.allLinesDie == false,
+            "allLinesDie=${pp45?.allLinesDie}")
+        check("v0.45 reason names sack-target exposure",
+            pp45?.alternatives?.firstOrNull()?.reasons
+                ?.any { it.contains("sack-target") } == true,
+            "reasons=${pp45?.alternatives?.firstOrNull()?.reasons}")
+        // Control: same board with NO sack unlock targets read —
+        // the pink completion unlocks nothing, so the old green
+        // consolidation choice stands (no blanket magenta bias).
+        val noSack = Board(sackBoard.bottles.map {
+            if (it.locked) it.copy(unlockColor = null) else it })
+        val pp45c = Solver.planProgress(noSack)
+        check("v0.45 control: no sack targets, green 13->6 still wins",
+            pp45c?.move?.from == 13 && pp45c.move.to == 6,
+            "move=${pp45c?.move} score=${pp45c?.score}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
