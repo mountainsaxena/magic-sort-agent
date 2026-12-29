@@ -1988,37 +1988,4 @@ object Solver {
         return accept(listOf(pp.move), exact = false)
     }
 
-    /** v0.32 reshuffle target (Sonam: "You have to choose a
-     *  bottle"). After the reshuffle icon
-     *  the game enters
-     *  choose-a-bottle mode. Pick the bottle whose layers most
-     *  need rearranging: full mixed bottle sealing the most
-     *  distinct visible colors under its top group, then most
-     *  segments, then orphan top (no matching destination).
-     *  Never completed, empty, locked, clay sink, or tagged. */
-    fun chooseShuffleBottle(board: Board): Int? {
-        var best: Int? = null; var bestScore = Double.NEGATIVE_INFINITY
-        for ((i, b) in board.bottles.withIndex()) {
-            if (b.isEmpty || b.isComplete || b.locked || b.sinkOnly ||
-                b.frozen || b.onlyColor != null) continue
-            // v0.34: never reshuffle an iced bottle (unknown
-            // interaction; solving it is the intended path).
-            val known = b.layers.filter { it != UNKNOWN }
-            if (known.size < 2) continue
-            val distinct = known.distinct().size
-            if (distinct < 2 && b.layers.none { it == UNKNOWN }) continue
-            val sealed = b.layers.dropLast(b.topGroup.coerceAtLeast(1))
-                .filter { it != UNKNOWN }.distinct().size
-            val orphan = if (b.top != null && b.top != UNKNOWN &&
-                board.bottles.withIndex().none { (j, o) -> j != i &&
-                    !o.locked && !o.isComplete && o.free > 0 &&
-                    (o.isEmpty || o.top == b.top) &&
-                    (o.onlyColor == null || o.onlyColor == b.top) }) 1 else 0
-            val score = (if (b.free == 0) 100.0 else 0.0) +
-                sealed * 30.0 + distinct * 20.0 + b.segments * 5.0 +
-                orphan * 15.0 + known.size
-            if (score > bestScore) { bestScore = score; best = i }
-        }
-        return best
-    }
 }

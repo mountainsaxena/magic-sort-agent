@@ -31,20 +31,6 @@ class AgentAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /** v0.31 extreme rescue: Android BACK once to dismiss the
-     *  No-Available-Moves popup (which replaces the booster
-     *  panel with Play On buttons the agent never taps), so the
-     *  undo/reshuffle/+bottle panel below the board becomes
-     *  reachable. Game-foreground checked like every tap; the
-     *  executor verifies the resulting screen and stops if the
-     *  popup persists or the level exits to home. */
-    fun pressBack(): Boolean {
-        if (!gameInForeground()) {
-            AgentBus.log("Back refused: game not in foreground")
-            return false
-        }
-        return performGlobalAction(GLOBAL_ACTION_BACK)
-    }
 
     fun gameInForeground(): Boolean {
         val pkg = rootInActiveWindow?.packageName?.toString()

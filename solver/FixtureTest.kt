@@ -1300,8 +1300,7 @@ fun main(args: Array<String>) {
         // v0.36 (relay 14516-14547): truncated establish — two
         // top-row-only 6-bottle reads must NOT establish; when
         // the full 11-bottle board appears the streak restarts
-        // and 11 establishes on its 3rd consistent read. Rescue
-        // never spends at zero verified moves.
+        // and 11 establishes on its 3rd consistent read.
         val t = BoardTotalGuard.Tracker()
         check("v036 truncated 6,6 does not establish, 11 establishes",
             t.assess(6, 0, 0, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
@@ -1311,10 +1310,6 @@ fun main(args: Array<String>) {
                 t.assess(11, 1, 0, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
                 t.assess(11, 1, 0, false) == BoardTotalGuard.Verdict.ESTABLISH &&
                 t.knownTotal == 11)
-        check("v036 rescue gate: no spend at 0 moves, allowed after",
-            !BoardTotalGuard.rescueAllowed(0) &&
-                BoardTotalGuard.rescueAllowed(1) &&
-                BoardTotalGuard.rescueAllowed(23))
         ColorRegistry.reset()
     }
 
@@ -1395,56 +1390,42 @@ fun main(args: Array<String>) {
     fixture186(::check, ::readFixture)
 
 
-    fixture193Rescue(::check, ::readFixture, dir)
+    fixture193Tags(::check, ::readFixture, dir)
     fixture199(::check, ::readFixture)
     fixture200(::check, ::readFixture)
     fixture209(::check, ::readFixture, dir)
+
+    // v0.43 (Sonam Dec 29 2026): extreme rescue REVOKED —
+    // bottom buttons never tapped. Source guard: no rescue
+    // tap machinery may exist in the executor, and the
+    // human-intervention stop must name Sonam's options.
+    run {
+        val exec = File(dir, "../app/src/main/java/com/sonam/" +
+            "magicsortagent/Executor.kt").readText()
+        check("v043 no rescue tap machinery in Executor",
+            !exec.contains("tryExtremeRescue") &&
+                !exec.contains("RescueKind") &&
+                !exec.contains("detectRescueButtons") &&
+                !exec.contains("chooseShuffleBottle"))
+        check("v043 dead board stops for human choice with options",
+            exec.contains("HUMAN INTERVENTION NEEDED") &&
+                exec.contains("manual undo / reshuffle /") &&
+                exec.contains("add bottle / restart") &&
+                exec.contains("will not tap the"))
+    }
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
 
-fun fixture193Rescue(check: (String, Boolean, String) -> Unit,
+fun fixture193Tags(check: (String, Boolean, String) -> Unit,
                      readFixture: (String) -> BoardReading,
                      dir: String) {
-// v0.31 extreme-rescue buttons (L193 screenshot, Sonam
-// Dec 28 2026): booster panel below board, undo badge3 /
-// reshuffle badge1 / +bottle badge1 left->right. Detection
-// must find exactly those three with badges, and must find
-// NONE on the No-Available-Moves popup (Play On panel) or
-// home screen — never guess a rescue tap.
+// v0.31 L193 tag reads (bottom-button rescue detection
+// removed v0.43: Sonam revoked rescue entirely).
 run {
-    fun rescueOf(file: String): List<BoardReader.RescueButton> {
-        val img = ImageIO.read(File(dir, file))
-        return BoardReader().detectRescueButtons(
-            img.width, img.height) { x, y -> img.getRGB(x, y) }
-    }
     val r193 = readFixture("board-level193.png")
     check("193 board screen", r193.screen == ScreenKind.BOARD, r193.note)
-    val btns = rescueOf("board-level193.png")
-    println("193 rescue buttons: $btns")
-    check("193 rescue: exactly undo/reshuffle/+bottle left->right",
-        btns.map { it.kind } == listOf(
-            BoardReader.RescueKind.UNDO,
-            BoardReader.RescueKind.RESHUFFLE,
-            BoardReader.RescueKind.ADD_BOTTLE),
-        "btns=$btns")
-    check("193 rescue: all badges present (inventory 3/1/1)",
-        btns.size == 3 && btns.all { it.badgePresent },
-        "badges=${btns.map { it.badgePresent }}")
-    check("193 rescue: centers below board, ordered, panel row",
-        btns.size == 3 &&
-            btns[0].centerX < btns[1].centerX &&
-            btns[1].centerX < btns[2].centerX &&
-            btns.all { it.centerY > 0.78f * 2047 &&
-                it.centerY < 0.93f * 2047 },
-        "centers=${btns.map { it.centerX to it.centerY }}")
-    check("193 rescue: ad bottle is not a rescue button",
-        btns.none { it.centerX > 0.85f * 944 },
-        "centers=${btns.map { it.centerX }}")
-    val popupBtns = rescueOf("board-level174-nomoves.png")
-    check("nomoves popup: no rescue buttons (Play On never tapped)",
-        popupBtns.isEmpty(), "btns=$popupBtns")
     // v0.31 L193 tag reads: bottle8 blue rope/contents read
     // tag=slate conf0.99 (blue excluded from voting, neck
     // glass won) blocking blue completion; bottle1 red tag
@@ -1509,9 +1490,6 @@ run {
             BoardConsensus.planningBoard(lowReading, softTags = true)
                 .bottles[0].onlyColor == null, "")
     }
-    val homeBtns = rescueOf("home-level174.png")
-    check("home screen: no rescue buttons",
-        homeBtns.isEmpty(), "btns=$homeBtns")
 }
 }
 
@@ -2003,21 +1981,6 @@ fun fixture209(check: (String, Boolean, String) -> Unit,
                 it.from == pp209.move.from && it.to == pp209.move.to } &&
             !pp209.provenAllLinesDie,
         "move=${pp209?.move} proven=${pp209?.provenAllLinesDie}")
-    // Extreme-rescue panel on this screenshot: prices 300/300/900,
-    // no inventory badges — detection must still find all three.
-    run {
-        val img = ImageIO.read(File(dir, "board-level209.png"))
-        val btns = BoardReader().detectRescueButtons(
-            img.width, img.height) { x, y -> img.getRGB(x, y) }
-        println("209 rescue buttons: $btns")
-        check("209 rescue: undo/reshuffle/+bottle detected, no badges (300/300/900)",
-            btns.map { it.kind } == listOf(
-                BoardReader.RescueKind.UNDO,
-                BoardReader.RescueKind.RESHUFFLE,
-                BoardReader.RescueKind.ADD_BOTTLE) &&
-                btns.none { it.badgePresent },
-            "btns=$btns")
-    }
     ColorRegistry.reset()
 }
 

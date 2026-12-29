@@ -2172,3 +2172,35 @@ rerun). Retest: install `magicsortagent42.apk` over v0.41,
 Start, resume board if still open — expect the "lift read
 artifact (v0.42)" log and the pour into the empty bottle to go
 through instead of the board-changed loop / rescue spend.
+
+## v0.43: extreme rescue REVOKED — bottom buttons never tapped (Dec 29)
+
+Sonam Dec 29 2026 08:32 PT: "Do not use the 3 buttons on
+the bottom. Ask for human intervention or choice" —
+superseding the Dec 28 extreme-rescue authorization
+(after the v0.42 phantom-layer loop spent 1,500 coins on a
+solvable board). Undo / reshuffle / +bottle are now NEVER
+tapped, coin or inventory, in any scenario.
+
+Removed entirely: `Executor.tryExtremeRescue` + spend gate
++ rescue caps, `BoardReader.detectRescueButtons` /
+`RescueKind`, `BitmapBoardReader.rescueButtons`,
+`Solver.chooseShuffleBottle`, `BoardTotalGuard.rescueAllowed`,
+and the popup BACK-dismissal dance (`pressBack`).
+Dead/stalled boards (game_no_moves popup, state loop, no
+progress, no legal progress move, proven-dead/all-die/
+terminal-pour gate) stop via `stopForHumanChoice`:
+relay `agent_stuck` with the reason plus "HUMAN
+INTERVENTION NEEDED. Options for Sonam: manual undo /
+reshuffle / add bottle / restart. Agent will not tap the
+bottom buttons (v0.43 revocation)", frame sent. Dying
+moves still never poured; Play On/ad/SALE/SPIN still
+never tapped; all other guardrails unchanged.
+
+Regression: FixtureTest source guard (no rescue tap
+machinery in Executor; human-choice stop names the
+options); rescue-detection/shuffle/spend-gate checks
+removed with the code. Suites: solver 175 PASS, fixture
+342 PASS. Retest: install `magicsortagent43.apk` over
+v0.42, Start — on a dead board expect an immediate stop
+asking for your choice, no bottom-button tap ever.

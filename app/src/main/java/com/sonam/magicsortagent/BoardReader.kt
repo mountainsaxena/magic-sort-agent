@@ -1405,14 +1405,6 @@ object BoardTotalGuard {
         v == Verdict.ESTABLISH || v == Verdict.FULL ||
             v == Verdict.PHASE_INCREASE || v == Verdict.HEALED_DOWN
 
-    /** v0.36 (relay 14516-14547): a proven-dead FIRST board
-     *  (zero verified moves this session) is far more likely a
-     *  truncated/misread establish (top row only, 6 of 11) than a
-     *  genuinely dead fresh level. Caller resets the total and
-     *  re-reads instead; rescue re-arms once a real pour has
-     *  verified on the established board. */
-    fun rescueAllowed(movesMadeThisSession: Int): Boolean =
-        movesMadeThisSession > 0
 
     /** Stateful known-total tracker (v0.17). Live Level 177: the
      *  wooden cabinets split into fake wood "bottles" during the
@@ -1665,146 +1657,9 @@ class BoardReader(private val cal: Calibration = Calibration()) {
     /** Level-button center as fractions, for armed start-from-home only. */
     fun levelButtonCenter(w: Int, h: Int): Pair<Float, Float> = (w * 0.50f) to (h * 0.80f)
 
-    // ---------- extreme-rescue buttons (v0.31, restored v0.38) ----------
-    //
-    // Sonam Dec 28 2026: "The agent always has an option to add a
-    // bottle or reshuffle a bottle. Those are the buttons below.
-    // In extreme scenarios, use that." The booster panel below
-    // the board holds three purple rounded-square buttons with
-    // white icons and red inventory badges, left->right:
-    // UNDO (badge 3 on the L193 fixture), RESHUFFLE (badge 1),
-    // +BOTTLE (badge 1). The ad/reward mini bottle sits at the
-    // right edge of the BOARD rows, well above this panel, and
-    // is never a rescue button. The No-Available-Moves popup
-    // REPLACES this panel with green/magenta Play On buttons —
-    // detection there must return empty (magenta Play On has
-    // r>170, excluded by the purple predicate below).
-
-    enum class RescueKind { UNDO, RESHUFFLE, ADD_BOTTLE }
-    data class RescueButton(
-        val kind: RescueKind,
-        val left: Int, val top: Int, val right: Int, val bottom: Int,
-        /** Red inventory badge at bottom-right corner: tap
-         *  spends inventory. No badge = coin price shown on the
-         *  button (undo 300 / reshuffle 300 / +bottle 900). */
-        val badgePresent: Boolean
-    ) {
-        val centerX get() = (left + right) / 2f
-        val centerY get() = (top + bottom) / 2f
-    }
-
-    /** Detect the three rescue buttons below the board. Returns
-     *  exactly [UNDO, RESHUFFLE, ADD_BOTTLE] left->right, or
-     *  EMPTY if the panel is not unambiguously present (popup,
-     *  home screen, partial occlusion) — never guess a tap. */
-    fun detectRescueButtons(w: Int, h: Int, px: (Int, Int) -> Int): List<RescueButton> {
-        // Purple button fill (L193 fixture: ~(120,42,255) center,
-        // ~(145,75,255) top gradient, ~(94,9,234) bottom).
-        // Panel blue is ~(27,34,150): b too low / r too low.
-        // Magenta Play On ~(220,40,220): r too high. Ad-bottle
-        // play icon is magenta and above the band.
-        fun purple(x: Int, y: Int): Boolean {
-            val c = px(x, y)
-            val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            return b > 190 && r in 50..175 && g < 100 && b > r + 60
-        }
-        val step = 3
-        val x0 = (w * 0.06f).toInt(); val x1 = (w * 0.94f).toInt()
-        val y0 = (h * 0.74f).toInt(); val y1 = (h * 0.97f).toInt()
-        val gw = (x1 - x0) / step + 1; val gh = (y1 - y0) / step + 1
-        val grid = BooleanArray(gw * gh)
-        for (gy in 0 until gh) for (gx in 0 until gw)
-            grid[gy * gw + gx] = purple(x0 + gx * step, y0 + gy * step)
-        data class Comp(val l: Int, val t: Int, val r: Int, val b: Int, val area: Int)
-        val seen = BooleanArray(gw * gh)
-        val comps = ArrayList<Comp>()
-        for (start in grid.indices) {
-            if (!grid[start] || seen[start]) continue
-            var l = Int.MAX_VALUE; var t = Int.MAX_VALUE
-            var r = Int.MIN_VALUE; var b = Int.MIN_VALUE; var area = 0
-            val stack = ArrayDeque<Int>(); stack.add(start); seen[start] = true
-            while (stack.isNotEmpty()) {
-                val cur = stack.removeLast()
-                val cx = cur % gw; val cy = cur / gw
-                area++; l = minOf(l, cx); r = maxOf(r, cx)
-                t = minOf(t, cy); b = maxOf(b, cy)
-                for ((dx, dy) in listOf(1 to 0, -1 to 0, 0 to 1, 0 to -1)) {
-                    val nx = cx + dx; val ny = cy + dy
-                    if (nx !in 0 until gw || ny !in 0 until gh) continue
-                    val ni = ny * gw + nx
-                    if (grid[ni] && !seen[ni]) { seen[ni] = true; stack.add(ni) }
-                }
-            }
-            comps.add(Comp(x0 + l * step, y0 + t * step,
-                x0 + r * step, y0 + b * step, area))
-        }
-        // Button shape: ~0.15w wide, ~0.065h tall on fixture,
-        // mostly filled bbox (white icon cuts a hole, badge
-        // overlaps the corner). Home Level button / nav bar are
-        // far wider; rack medallions are above the band.
-        val buttons = comps.filter { c ->
-            val cw = c.r - c.l; val ch = c.b - c.t
-            cw in (w * 0.09f).toInt()..(w * 0.23f).toInt() &&
-                ch in (h * 0.035f).toInt()..(h * 0.10f).toInt() &&
-                c.area * step * step > 0.42 * cw * ch
-        }.sortedBy { it.l }
-        if (buttons.size != 3) return emptyList()
-        // Same row, similar size, roughly even spacing.
-        val cy = buttons.map { (it.t + it.b) / 2f }
-        if (cy.max() - cy.min() > h * 0.025f) return emptyList()
-        val widths = buttons.map { it.r - it.l }
-        if (widths.max() > widths.min() * 1.45f) return emptyList()
-        val centers = buttons.map { (it.l + it.r) / 2f }
-        val gap1 = centers[1] - centers[0]; val gap2 = centers[2] - centers[1]
-        if (gap1 < w * 0.10f || gap2 < w * 0.10f ||
-            maxOf(gap1, gap2) > minOf(gap1, gap2) * 1.5f) return emptyList()
-        // White icon inside each button (undo arrow / shuffle
-        // arrows / +bottle glyph): a purple blob without a
-        // white glyph is not a booster button.
-        fun whiteFrac(c: Comp): Double {
-            var white = 0; var total = 0
-            var y = c.t + (c.b - c.t) / 5
-            while (y < c.b - (c.b - c.t) / 5) {
-                var x = c.l + (c.r - c.l) / 5
-                while (x < c.r - (c.r - c.l) / 5) {
-                    val col = px(x, y)
-                    val r = (col shr 16) and 0xFF
-                    val g = (col shr 8) and 0xFF; val b = col and 0xFF
-                    if (r > 200 && g > 200 && b > 200) white++
-                    total++; x += 3
-                }
-                y += 3
-            }
-            return if (total == 0) 0.0 else white.toDouble() / total
-        }
-        if (buttons.any { whiteFrac(it) !in 0.015..0.45 }) return emptyList()
-        // Red badge overlapping bottom-right corner.
-        fun badge(c: Comp): Boolean {
-            var red = 0; var total = 0
-            var y = c.b - (h * 0.022f).toInt()
-            while (y < c.b + (h * 0.018f).toInt()) {
-                var x = c.r - (w * 0.045f).toInt()
-                while (x < c.r + (w * 0.035f).toInt()) {
-                    if (x in 0 until w && y in 0 until h) {
-                        val col = px(x, y)
-                        val r = (col shr 16) and 0xFF
-                        val g = (col shr 8) and 0xFF; val b = col and 0xFF
-                        if (r > 140 && g < 90 && b < 110 && r > g + 70) red++
-                        total++
-                    }
-                    x += 3
-                }
-                y += 3
-            }
-            return total > 0 && red.toDouble() / total > 0.10
-        }
-        val kinds = listOf(RescueKind.UNDO, RescueKind.RESHUFFLE,
-            RescueKind.ADD_BOTTLE)
-        return buttons.mapIndexed { i, c ->
-            RescueButton(kinds[i], c.l, c.t, c.r, c.b, badge(c))
-        }
-    }
+    // Bottom buttons (undo/reshuffle/+bottle) are NEVER
+    // detected for tapping: v0.43 Sonam revoked extreme
+    // rescue entirely; dead boards stop for human choice.
 
     // ---------- object detection ----------
 
