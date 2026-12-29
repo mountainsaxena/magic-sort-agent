@@ -2204,3 +2204,31 @@ removed with the code. Suites: solver 175 PASS, fixture
 342 PASS. Retest: install `magicsortagent43.apk` over
 v0.42, Start — on a dead board expect an immediate stop
 asking for your choice, no bottom-button tap ever.
+
+## v0.44: lift-frame tag rejection learns (relay 22263-22310, Dec 29)
+
+Board after cabinet reveal (14 bottles, 1 empty): chosen move
+spent the last empty without completing, so the v0.37 relaxed
+trial poured 4->0 brown into bottle 0 [pink, blue, brown]
+tag=pink. Game rejected it (no change), but attempt 2's
+lift-frame check spotted the hard tag and replanned WITHOUT
+learning the rejection — learning only lived in the
+no-effect-x3 path, which the lift check pre-empts. Same trial
+re-proposed 3x, state-loop guard stopped the run for human
+choice (correctly, no bottom buttons).
+
+Fix: `Executor.learnTagRejection` — suspect pair excluded for
+the session and, for a trial, `Solver.learnTrialRejection`
+records it so it is never re-proposed — now called from the
+lift-frame tag branch (both call sites) as well as the
+existing no-effect path (shared `Solver.trialRejectionKey` /
+`isTrialRejected`). Next cycle after a rejected trial takes
+the planner's alternative line instead of looping.
+
+Regression: SolverTest v0.44 block on the relay-22259 board
+(learn -> excluded, exactness, forbidden pair never
+re-proposed). Suites: solver all-pass on rerun (ice L200
+check is timing-flaky under load), fixture 344 PASS.
+Retest: install `magicsortagent44.apk` over v0.43, Start —
+a rejected tag trial should log "Learned tag block (lift
+frame)" once and move on to the alternative pour.

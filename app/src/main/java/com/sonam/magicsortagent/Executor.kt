@@ -916,7 +916,10 @@ class Executor(private val context: Context) {
                         // v0.30: don't assume source still lifted —
                         // verify/repair selection first (L189).
                         AgentBus.log("Retry attempt 2: lift check before destination tap")
-                        if (!ensureSourceLifted(fresh, srcObj, dstObj, move.color)) {
+                        if (!ensureSourceLifted(fresh, srcObj, dstObj, move.color) { tag ->
+                                learnTagRejection(move, trialMove, planBoard,
+                                    tag, "lift frame")
+                            }) {
                             outcome = "identity"; break
                         }
                     } else {
@@ -936,7 +939,10 @@ class Executor(private val context: Context) {
                         // L189 no-effect; confirm lift (and detect
                         // manual board change) before dest tap.
                         if (expectedDst.layers.isEmpty() &&
-                            !ensureSourceLifted(fresh, srcObj, dstObj, move.color)) {
+                            !ensureSourceLifted(fresh, srcObj, dstObj, move.color) { tag ->
+                                learnTagRejection(move, trialMove, planBoard,
+                                    tag, "lift frame")
+                            }) {
                             outcome = "identity"; break
                         }
                     }
@@ -1173,10 +1179,8 @@ class Executor(private val context: Context) {
                                     // v0.37: game rejected the trial —
                                     // tag/capacity was real. Never
                                     // re-trial this pair this session.
-                                    relaxedTrialRejected.add(Triple(
-                                        planBoard.bottles[move.from].layers,
-                                        planBoard.bottles[move.to].layers,
-                                        move.color))
+                                    Solver.learnTrialRejection(
+                                        relaxedTrialRejected, planBoard, move)
                                     AgentBus.log("Relaxed-destination trial " +
                                         "${move.from}->${move.to} rejected by " +
                                         "game — excluded for session, " +
@@ -1282,6 +1286,33 @@ class Executor(private val context: Context) {
         return out
     }
 
+    /** v0.44 (relay 22263-22310): learn a hard-tag rejection on
+     *  EVERY path that discovers it. Before v0.44 only the
+     *  no-effect-x3 path learned; the attempt-2 lift-frame check
+     *  aborted to replan first, so the same relaxed trial
+     *  (4->0 brown into tag=pink) was re-proposed 3x until the
+     *  state-loop guard stopped the run. Suspect pair excluded
+     *  for the session; a trial is never re-proposed. */
+    private fun learnTagRejection(move: Move, trialMove: Move?,
+            planBoard: Board, tagColor: Int, via: String) {
+        addSuspectPair(SuspectPair(
+            planBoard.bottles[move.from].layers,
+            planBoard.bottles[move.to].layers, move.color, 999))
+        AgentBus.log("Learned tag block ($via): destination ${move.to} " +
+            "tag=${Palette.name(tagColor)} rejects " +
+            "${Palette.name(move.color)} — pair excluded for session")
+        if (isTrialMove(move, trialMove)) {
+            Solver.learnTrialRejection(relaxedTrialRejected, planBoard, move)
+            AgentBus.log("Relaxed-destination trial " +
+                "${move.from}->${move.to} rejected ($via) — excluded " +
+                "for session, replanning alternative")
+            RelayClient.event("relaxed_destination_trial",
+                "trial ${move.from}->${move.to} " +
+                    "${Palette.name(move.color)} rejected ($via); " +
+                    "excluded for session")
+        }
+    }
+
     /** v0.37 destination-blocked trial (relay 16356), replacing
      *  the v0.31 soft-tag fallback: replan on the relaxed-
      *  destination board (non-sink tags dropped, capacity <4
@@ -1302,9 +1333,8 @@ class Executor(private val context: Context) {
             racks = reading.obstacles.count { it.kind == ObjectKind.RACK },
             lastMove = recentMoves.lastOrNull()?.let {
                 Move(it.first, it.second, 0, it.third) }) ?: return null
-        val key = Triple(hardBoard.bottles[trial.move.from].layers,
-            hardBoard.bottles[trial.move.to].layers, trial.move.color)
-        if (key in relaxedTrialRejected) {
+        if (Solver.isTrialRejected(relaxedTrialRejected, hardBoard,
+                trial.move)) {
             AgentBus.log("Relaxed-destination trial ${trial.move} was " +
                 "already rejected by the game this session — no retry")
             return null
@@ -1707,7 +1737,8 @@ class Executor(private val context: Context) {
     /** Returns false if the board changed under us (manual
      *  intervention): caller replans fresh, selection cleared. */
     private fun ensureSourceLifted(fresh: BoardReading, srcObj: DetectedObject,
-        dstObj: DetectedObject, color: Int): Boolean {
+        dstObj: DetectedObject, color: Int,
+        onTagReject: ((Int) -> Unit)? = null): Boolean {
         val frame = captureAndReadSingle() ?: return true
         if (frame.board == null || !frame.complete) {
             AgentBus.log("Lift check inconclusive — proceeding to destination")
@@ -1725,6 +1756,9 @@ class Executor(private val context: Context) {
             AgentBus.log("Lift frame: destination tag=" +
                 "${Palette.name(dstNow.bottle.onlyColor!!)} rejects " +
                 "${Palette.name(color)} — clearing selection, replanning")
+            // v0.44: learn before replanning, or the planner
+            // re-proposes the same rejected trial forever.
+            onTagReject?.invoke(dstNow.bottle.onlyColor!!)
             liftedBottle(fresh, frame)?.let {
                 tapAndWait(it.centerX, it.centerY); sleep(350)
             }

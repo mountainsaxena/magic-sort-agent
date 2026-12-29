@@ -1516,6 +1516,47 @@ fun main() {
                 scope.bottles[4].frozen)
     }
 
+    // ---- v0.44: lift-frame tag rejection must learn (relay
+    // 22263-22310). Trial 4->0 brown into tag=pink bottle was
+    // rejected, attempt-2 lift check replanned WITHOUT learning,
+    // same trial re-proposed 3x, state-loop stop. Learning is
+    // shared (Solver.learnTrialRejection) across both paths. ----
+    run {
+        // Board at relay 22259 (brown=0, pink=6, purple=5, red=3;
+        // other ids arbitrary distinct, -1 = hidden).
+        val board = Board(listOf(
+            Bottle(listOf(6, 20, 0), onlyColor = 6),
+            Bottle(listOf(-1, 3, 3, 3)),
+            Bottle(listOf(21, 21)),
+            Bottle(),
+            Bottle(listOf(-1, -1, -1, 0)),
+            Bottle(listOf(22, 22, 11, 23), onlyColor = 24),
+            Bottle(listOf(25, 25, 11, 10)),
+            Bottle(listOf(26, 26, 26, 26)),
+            Bottle(listOf(-1, 24, 24)),
+            Bottle(listOf(5, 11, 5, 5)),
+            Bottle(listOf(10, 10, 25, 25)),
+            Bottle(listOf(22, 23, 24, 6)),
+            Bottle(listOf(0, 6, 24, 11), onlyColor = 0),
+            Bottle(listOf(3, 22, 10, 6))))
+        val trial = Move(4, 0, 1, 0)
+        val rejected = HashSet<Triple<List<Int>, List<Int>, Int>>()
+        check("v0.44 trial not rejected before learning",
+            !Solver.isTrialRejected(rejected, board, trial))
+        Solver.learnTrialRejection(rejected, board, trial)
+        check("v0.44 lift-frame rejection learned: same trial excluded",
+            Solver.isTrialRejected(rejected, board, trial))
+        check("v0.44 learning is exact: other color/pair not excluded",
+            !Solver.isTrialRejected(rejected, board, Move(4, 0, 1, 6)) &&
+                !Solver.isTrialRejected(rejected, board, Move(12, 3, 1, 0)))
+        // Executor fallback contract: a re-proposed rejected trial
+        // is refused, and with the pair forbidden the solver does
+        // not re-propose it either (v0.37 board).
+        check("v0.44 forbidden pair: solver never re-proposes trial",
+            Solver.relaxedDestinationTrial(board,
+                forbidden = setOf(4 to 0))?.move != trial)
+    }
+
     // ---- v0.38: L209 cabinets — visible death is unproven ----
     // Relay 17591 board: 11 bottles, racks=2 (purple/blue
     // cabinets), no empty, exact visible NoSolution. Planner

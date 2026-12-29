@@ -1932,6 +1932,29 @@ object Solver {
         return after.bottles[move.from].top == UNKNOWN
     }
 
+    /** v0.44 (relay 22263-22310): identity of a rejected
+     *  relaxed-destination trial — exact src/dst layers + color.
+     *  The executor learns this on EVERY rejection path (no-effect
+     *  x3 AND lift-frame tag rejection); before v0.44 the lift
+     *  path replanned without learning, so the same rejected
+     *  trial was re-proposed until the state-loop guard stopped
+     *  the run. */
+    fun trialRejectionKey(board: Board, move: Move):
+            Triple<List<Int>, List<Int>, Int> = Triple(
+        board.bottles[move.from].layers,
+        board.bottles[move.to].layers, move.color)
+
+    fun learnTrialRejection(
+            rejected: MutableSet<Triple<List<Int>, List<Int>, Int>>,
+            board: Board, move: Move) {
+        rejected.add(trialRejectionKey(board, move))
+    }
+
+    fun isTrialRejected(
+            rejected: Set<Triple<List<Int>, List<Int>, Int>>,
+            board: Board, move: Move): Boolean =
+        trialRejectionKey(board, move) in rejected
+
     /** Replan on the relaxed-destination board and apply the
      *  acceptance gate above. Null = no trial (nothing was
      *  relaxed, relaxed line dies/proven dead, first move does
