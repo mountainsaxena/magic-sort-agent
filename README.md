@@ -1378,3 +1378,53 @@ suites PASS (286 fixture checks).
 Retest: install `magicsortagent26.apk` over v0.25, resume
 Level 185 board as-is, Start. Expect pours into the tall
 sinks. Untested on-device.
+
+### v0.27: universal obstacle identification (Level 186) + sink capacity reconciliation
+
+Sonam: "Another freak out. Implement a universal fix."
+Pattern: cabinet read as orange/pink bottle (L184),
+super-tall sinks excluded (L185), now L186 two red/gold
+rack frames with medallions + two wood cabinets (pink/blue
+padlocks) + super-tall orange sink + six normal bottles;
+live relay read bottles=14 empty=3 with fake completions —
+furniture planned as bottles. Per-obstacle special cases
+don't scale, so classification inverted to POSITIVE bottle
+identification:
+
+1. Silhouette gate: a component is a bottle only with a
+   narrow centered neck/cap run in its top rows (fixtures:
+   bottle/sack/sink/ad neck run <=0.57 of bbox width;
+   cabinet/rack frames are full-width rectangles >=0.84
+   from the top row, evidence 0.00). Cream tag = second
+   run, centered neck still counts. Covered sacks (wide
+   fabric knot) are claimed by positive sack evidence
+   first — locked, never tappable. Everything else
+   without a neck is an OBSTACLE by default: never
+   tappable, never source/destination; medallion/padlock
+   targets still extracted for unlock sequencing.
+2. Grid/invariant guards after color resolution: normal
+   color total <=8, sink color <= capacity+4 jitter,
+   empties <=4, bottle width within grid cluster.
+   Violations reclassify the weakest-silhouette suspect
+   contributor as an obstacle — never plan on fake
+   bottles/empties/completions.
+3. Sink capacity reconciliation in planningBoard (L185
+   endgame relay 7299): tall-sink capacity jitters
+   (13/cap16, then 12/cap15) while visible light-blue
+   total was 16, so whole-group x4 was blocked by
+   space=3 and the agent stuck. Capacity is raised to
+   the visible total of the sink color; sink space then
+   covers the largest matching top group.
+
+Fixture board-level186.png (Sonam screenshot): bottles=7
+(6 normal + orange sink cap15), racks=4 (2 medallion
+frames + 2 cabinets, targets blue/pink/forest incl.
+padlocks), ad=1, no fake empties/completions, planner
+picks orange 6->1 into the sink. Relay-7294 regression:
+sink 12/cap15 + visible total 16 -> cap16, planner
+picks light-blue 12->5 x4. Solver suite PASS, fixture
+suite PASS (295 checks, incl. L184/L185 no regression).
+Retest: install `magicsortagent27.apk` over v0.26, resume
+Level 186 board as-is, Start. Expect racks/cabinets
+counted as obstacles with targets, pours only between
+real bottles and into the orange sink. Untested on-device.

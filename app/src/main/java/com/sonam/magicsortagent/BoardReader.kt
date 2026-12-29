@@ -70,7 +70,11 @@ data class DetectedObject(
     /** Ad-bottle evidence 0..1 (v0.12; -1 = n/a): play-icon magenta +
      *  short/dark shape. Used to keep exactly one ad candidate when
      *  several short objects are detected. */
-    val adEvidence: Double = -1.0
+    val adEvidence: Double = -1.0,
+    /** Positive bottle-silhouette evidence 0..1 (v0.27): fraction of
+     *  top rows with a narrow centered neck run. -1 = n/a. Objects
+     *  without it are obstacles by default, never tappable. */
+    val bottleEvidence: Double = -1.0
 ) {
     val centerX get() = (left + right) / 2f
     val centerY get() = (top + bottom) / 2f
@@ -1096,6 +1100,19 @@ object BoardConsensus {
      *  boards keep the consensus colors. */
     fun planningBoard(reading: BoardReading): Board {
         val board = reading.board ?: return Board(emptyList())
+        // Sink capacity reconciliation (v0.27, L185 endgame relay
+        // 7299): tall-sink capacity is estimated from fill height
+        // and jitters frame to frame (13/cap16, then 12/cap15);
+        // visible light-blue total was 16 > cap15, so whole-group
+        // x4 was blocked by space=3 and the agent stuck with the
+        // winning pour on screen. The visible total of the sink
+        // color is ground truth the capacity estimate must fit:
+        // raise capacity to the visible total, which also makes
+        // sink space >= the largest matching top group outside.
+        val visibleTotals = HashMap<Int, Int>()
+        for (b in board.bottles) for (c in b.layers)
+            if (c != UNKNOWN) visibleTotals[c] =
+                (visibleTotals[c] ?: 0) + 1
         return Board(board.bottles.mapIndexed { i, b ->
             val confs = reading.layerConfidence.getOrNull(i)
             // NOTE: no LayerSanitizer here — a low-confidence TOP
@@ -1121,14 +1138,17 @@ object BoardConsensus {
             val sinkColor = if (b.sinkOnly)
                 layers.lastOrNull { it != UNKNOWN } else null
             val lockConf = reading.bottles.getOrNull(i)?.lockConfidence ?: -1.0
+            val reconciledCap = if (b.sinkOnly && sinkColor != null)
+                max(b.capacity, visibleTotals[sinkColor] ?: b.capacity)
+            else b.capacity
             if (b.locked && lockConf in 0.0..0.67) {
                 val sampled = if (layers.isEmpty() || layers.all { it == UNKNOWN } &&
                     reading.bottles.getOrNull(i)?.samples?.isNotEmpty() == true)
                     reading.bottles[i].samples.map {
                         if (it.gray) UNKNOWN else it.colorId }
                 else layers
-                b.copy(layers = sampled, locked = false, onlyColor = sinkColor ?: b.onlyColor)
-            } else b.copy(layers = layers, onlyColor = sinkColor ?: b.onlyColor)
+                b.copy(layers = sampled, locked = false, capacity = reconciledCap, onlyColor = sinkColor ?: b.onlyColor)
+            } else b.copy(layers = layers, capacity = reconciledCap, onlyColor = sinkColor ?: b.onlyColor)
         })
     }
 }
@@ -1577,6 +1597,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             .filter { it.kind != ObjectKind.OTHER || it.height > medianH * 0.5 }
 
         resolveColors(objects)
+        objects = validateInvariants(objects, narrowW)
         return BoardMatching.orderRowMajor(objects, medianH)
     }
 
@@ -1743,6 +1764,114 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         return targets.distinct()
     }
 
+    /** Positive bottle silhouette (v0.27 universal obstacle fix).
+     *  Freak-out pattern: cabinet read as orange/pink bottle (L184),
+     *  super-tall sinks excluded (L185), rack frames/medallions +
+     *  cabinets read as bottles/empties/completions (L186). Special
+     *  cases per obstacle type don't scale; instead a component is
+     *  a bottle ONLY with positive silhouette evidence: a narrow
+     *  centered neck/cap run in the top rows (measured fixtures:
+     *  bottle/sack/sink/ad neck run <=0.57 of bbox width; cabinet
+     *  and rack frames are full-width rectangles >=0.84 from the
+     *  very top row). A cream tag adds a second run at the right —
+     *  the centered neck run still counts. Anything without a
+     *  neck is an OBSTACLE by default: never tappable, never
+     *  source/destination, targets extracted from medallion /
+     *  padlock / sack icon where present. Fail-safe direction:
+     *  an unknown component is furniture until proven bottle. */
+    private data class Silhouette(val neckEvidence: Double, val neckRunFrac: Double)
+
+    private fun silhouette(c: Comp, px: (Int, Int) -> Int, bg: IntArray,
+                           medianH: Int): Silhouette {
+        val cw = c.right - c.left
+        val neckZone = min(c.bottom - c.top, medianH)
+        var rows = 0; var neckRows = 0; var runFracSum = 0.0
+        for (frac in listOf(0.01, 0.03, 0.05, 0.08, 0.11)) {
+            val y = c.top + (neckZone * frac).toInt()
+            if (y >= c.bottom) continue
+            // Foreground runs in this row (gap >6px breaks a run).
+            val runs = ArrayList<Pair<Int, Int>>()
+            var runStart = -1; var lastFg = -1
+            var x = c.left
+            while (x < c.right) {
+                if (isForeground(px(x, y), bg)) {
+                    if (runStart < 0) runStart = x
+                    else if (x - lastFg > 6) { runs.add(runStart to lastFg); runStart = x }
+                    lastFg = x
+                }
+                x += 2
+            }
+            if (runStart >= 0) runs.add(runStart to lastFg)
+            rows++
+            val neck = runs.firstOrNull { (l, r) ->
+                val runW = (r - l).toDouble() / cw
+                val center = ((l + r) / 2.0 - c.left) / cw
+                runW in 0.08..0.64 && center in 0.30..0.70
+            }
+            if (neck != null) {
+                neckRows++
+                runFracSum += (neck.second - neck.first).toDouble() / cw
+            }
+        }
+        return Silhouette(
+            if (rows == 0) 0.0 else neckRows.toDouble() / rows,
+            if (neckRows == 0) 1.0 else runFracSum / neckRows)
+    }
+
+    /** Invariant guards (v0.27): after color resolution, a read
+     *  that violates game invariants means some "bottle" is really
+     *  furniture. Normal color total <=8 (two completions; usually
+     *  4), sink color total <= sink capacity, empties <=4, bottle
+     *  width within grid cluster. On violation, reclassify the
+     *  weakest-silhouette suspect contributor as an obstacle and
+     *  re-check — never plan on fake bottles. */
+    private fun validateInvariants(objects: List<DetectedObject>,
+                                   narrowW: Int): List<DetectedObject> {
+        var objs = objects
+        repeat(8) {
+            val bottles = objs.filter {
+                it.kind == ObjectKind.LIQUID_BOTTLE ||
+                    it.kind == ObjectKind.EMPTY_BOTTLE }
+            val sinkCap = HashMap<Int, Int>()
+            for (o in bottles) {
+                val b = o.bottle ?: continue
+                if (b.sinkOnly) b.layers.firstOrNull { it != UNKNOWN }
+                    ?.let { sinkCap[it] = max(sinkCap[it] ?: 0, b.capacity) }
+            }
+            val counts = HashMap<Int, Int>()
+            for (o in bottles) o.bottle?.layers?.forEach {
+                if (it != UNKNOWN) counts[it] = (counts[it] ?: 0) + 1 }
+            // Sink capacity read jitter (v0.27, L185 relay 7299 +
+            // L186): cap read 15 vs visible total 16. Allow +4
+            // jitter before calling a sink color excess; planning
+            // reconciles the exact capacity (planningBoard).
+            val excess = counts.entries.firstOrNull { (color, n) ->
+                n > (sinkCap[color]?.plus(4) ?: 8) }
+            val empties = bottles.filter { it.kind == ObjectKind.EMPTY_BOTTLE }
+            val wide = bottles.firstOrNull {
+                it.width > narrowW * 1.6 && it.bottle?.sinkOnly != true }
+            val suspect: DetectedObject? = when {
+                excess != null -> bottles
+                    .filter { excess.key in (it.bottle?.layers ?: emptyList()) &&
+                        it.bottle?.sinkOnly != true }
+                    .minByOrNull { it.bottleEvidence }
+                empties.size > 4 -> empties.minByOrNull { it.bottleEvidence }
+                wide != null -> wide
+                else -> null
+            } ?: return objs
+            objs = objs.map { o ->
+                if (o === suspect) o.copy(
+                    kind = ObjectKind.OTHER, bottle = null,
+                    note = "invariant-guard obstacle (was ${o.kind}, " +
+                        "excess=${excess?.let { Palette.name(it.key) + "x" + it.value }} " +
+                        "empties=${empties.size} wide=${wide != null} " +
+                        "evidence=${"%.2f".format(o.bottleEvidence)}): never tap")
+                else o
+            }
+        }
+        return objs
+    }
+
     private fun classify(c: Comp, w: Int, h: Int, px: (Int, Int) -> Int,
                          medianH: Int, narrowW: Int, bg: IntArray,
                          forceLiquid: Boolean = false): DetectedObject {
@@ -1754,6 +1883,11 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 note = "rack/medallions targets=${targets.joinToString(",") { Palette.name(it) }}: never tap",
                 targetColors = targets)
         }
+        // Universal positive-ID gate (v0.27): no neck silhouette =
+        // obstacle (cabinet/rack frame/unknown furniture), whatever
+        // its colors look like. Targets still extracted so unlock
+        // sequencing knows what the obstacle wants.
+        val sil = silhouette(c, px, bg, medianH)
         // Ad/reward mini bottle (v0.12 positive evidence): much
         // shorter than a real bottle AND squat (aspect ~1.4 vs real
         // ~2.9) with a magenta video-play icon on a dark body,
@@ -1795,7 +1929,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                     note = "small ad/reward bottle: NEVER tap " +
                         "[adEvidence=${"%.2f".format(evidence)} play=${"%.3f".format(playFrac)} " +
                         "aspect=${"%.2f".format(aspect)} h=$ch medianH=$medianH]",
-                    adEvidence = evidence)
+                    adEvidence = evidence, bottleEvidence = sil.neckEvidence)
             }
             // Short but bottle-shaped with no play icon: fall through
             // to liquid classification (clipped real bottle).
@@ -1977,7 +2111,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                     locked = true, unlockColor = unlock),
                 note = "pale covered sack unlock=${Palette.name(unlock ?: UNKNOWN)}: " +
                     "locked, never source/destination [$ev]",
-                lockConfidence = 0.95, sackEvidence = ev)
+                lockConfidence = 0.95, sackEvidence = ev, bottleEvidence = sil.neckEvidence)
         }
         // Covered sack (v0.10 positive evidence): purple+dark+gold is
         // NOT enough — live v0.9 bottle [?,yellow,?,purple] passed the
@@ -2014,7 +2148,21 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             return DetectedObject(ObjectKind.COVERED_BOTTLE, c.left, c.top, c.right, c.bottom,
                 bottle = Bottle(List(cal.capacity) { UNKNOWN }, cal.capacity, locked = true),
                 note = "covered sack (tag 1): locked until uncovered [$sackEvidence]",
-                lockConfidence = 0.95, sackEvidence = sackEvidence)
+                lockConfidence = 0.95, sackEvidence = sackEvidence, bottleEvidence = sil.neckEvidence)
+        }
+        // Deferred silhouette gate (v0.27): covered sacks have a
+        // wide fabric knot instead of a neck, so positive sack
+        // evidence above may claim the component first (locked,
+        // never tappable). Everything else without a neck is
+        // furniture/unknown -> obstacle, whatever its colors.
+        if (!forceLiquid && sil.neckEvidence < 0.34) {
+            val targets = readRackTargets(c, px)
+            return DetectedObject(ObjectKind.RACK, c.left, c.top, c.right, c.bottom,
+                note = "obstacle: no bottle neck silhouette " +
+                    "(evidence=${"%.2f".format(sil.neckEvidence)} " +
+                    "neckRun=${"%.2f".format(sil.neckRunFrac)}) " +
+                    "targets=${targets.joinToString(",") { Palette.name(it) }}: never tap",
+                targetColors = targets, bottleEvidence = sil.neckEvidence)
         }
         // Cream count scales with capture resolution (1080 live vs 944
         // fixture gave a false tag on a corked pink bottle): normalize.
@@ -2177,7 +2325,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 note = "tall bottle cap=$capacity clay=$clay " +
                     "clayFrac=${"%.2f".format(clayFrac)} " +
                     if (clay) "(pour-in only, matching color)" else "",
-                samples = tallSamples)
+                samples = tallSamples, bottleEvidence = sil.neckEvidence)
         }
         // Empty dark bottle — but a rope/tag bottle emptied of wrong
         // colors keeps its tag (it still only accepts the tag color).
@@ -2187,7 +2335,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 note = if (tagged) "empty tagged bottle onlyColor=" +
                     "${Palette.name(onlyColor ?: UNKNOWN)} tagConf=${"%.2f".format(tagConfidence)}" +
                     " votes=[$tagVotes]" else "empty",
-                tagConfidence = tagConfidence, tagVotes = tagVotes)
+                tagConfidence = tagConfidence, tagVotes = tagVotes, bottleEvidence = sil.neckEvidence)
         }
         val samples = sampleLayers(c, px, bg, tagged, medianH = medianH)
         // Layers list is mutable and filled by resolveColors after adaptive
@@ -2204,7 +2352,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 note = "ambiguous sack (low lock confidence, plans as revealed) [$sackEvidence]",
                 samples = samples,
                 tagConfidence = tagConfidence, tagVotes = tagVotes,
-                lockConfidence = 0.45, sackEvidence = sackEvidence)
+                lockConfidence = 0.45, sackEvidence = sackEvidence, bottleEvidence = sil.neckEvidence)
         }
         return DetectedObject(ObjectKind.LIQUID_BOTTLE, c.left, c.top, c.right, c.bottom,
             bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor,
@@ -2217,7 +2365,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             tagConfidence = tagConfidence,
             tagVotes = tagVotes,
             lockConfidence = if (sackCandidate) 0.05 else -1.0,
-            sackEvidence = if (sackCandidate) sackEvidence else "")
+            sackEvidence = if (sackCandidate) sackEvidence else "", bottleEvidence = sil.neckEvidence)
     }
 
     /** Sample layer colors bottom-to-top. Multiple columns avoiding the

@@ -1583,6 +1583,7 @@ fun main(args: Array<String>) {
     }
 
     fixture185(::check, ::readFixture)
+    fixture186(::check, ::readFixture)
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
@@ -1714,6 +1715,90 @@ run {
         pp185 != null, "move=${pp185?.move}")
     check("185 sinks never sources",
         pp185 == null || !plan185.bottles[pp185.move.from].sinkOnly, "")
+    ColorRegistry.reset()
+}
+}
+
+fun fixture186(check: (String, Boolean, String) -> Unit,
+               readFixture: (String) -> BoardReading) {
+// ---- v0.27 Level 186: universal obstacle identification ----
+// Two red/gold rack frames with medallions, two wood cabinets
+// (pink/blue padlocks), one super-tall orange clay sink, six
+// normal bottles. Live relay read bottles=14 empty=3 with fake
+// completions — furniture planned as bottles. Positive neck
+// silhouette is now required: cabinets/racks are obstacles with
+// targets, only real bottles + sink are tappable/model bottles.
+run {
+    ColorRegistry.reset()
+    val r186 = readFixture("board-level186.png")
+    println("186 note: ${r186.note}")
+    r186.bottles.forEachIndexed { i, b ->
+        println("186 bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
+            "layers=${b.bottle?.layers?.map { Palette.name(it) }} cap=${b.bottle?.capacity} " +
+            "sink=${b.bottle?.sinkOnly} evidence=${b.bottleEvidence} ${b.note}")
+    }
+    r186.obstacles.forEach { o ->
+        println("186 obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} " +
+            "targets=${o.targetColors.map { Palette.name(it) }} ${o.note}")
+    }
+    check("186 board, 7 bottles (6 normal + orange sink), 4 racks, 1 ad",
+        r186.screen == ScreenKind.BOARD && r186.bottles.size == 7 &&
+            r186.obstacles.count { it.kind == ObjectKind.RACK } == 4 &&
+            r186.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r186.note)
+    check("186 no fake empties/completions from furniture",
+        r186.bottles.none { it.kind == ObjectKind.EMPTY_BOTTLE } &&
+            r186.bottles.count { it.bottle?.isComplete == true } == 0,
+        r186.note)
+    check("186 every model bottle has neck silhouette evidence",
+        r186.bottles.all { it.bottleEvidence >= 0.5 },
+        "evidence=${r186.bottles.map { it.bottleEvidence }}")
+    check("186 obstacles never tappable",
+        r186.obstacles.none { it.tappable }, "")
+    check("186 targets include medallion blue/pink + padlock pink/blue",
+        Palette.PINK in r186.targetColors && 4 in r186.targetColors,
+        "targets=${r186.targetColors.map { Palette.name(it) }}")
+    val sinks186 = r186.bottles.filter { it.bottle?.sinkOnly == true }
+    check("186 one orange clay sink",
+        sinks186.size == 1 &&
+            sinks186[0].bottle?.layers?.all { it == Palette.name(2).let { _ -> 2 } } == true,
+        "sinks=${sinks186.size}")
+    val plan186 = BoardConsensus.planningBoard(r186)
+    val pp186 = Solver.planProgress(plan186, r186.targetColors.toSet())
+    println("186 planner move=${pp186?.move}")
+    check("186 planner finds legal progress move, never into obstacle",
+        pp186 != null && pp186.move.to in plan186.bottles.indices &&
+            !plan186.bottles[pp186.move.from].sinkOnly,
+        "move=${pp186?.move}")
+    // Sink capacity reconciliation (L185 endgame relay 7299):
+    // sink read 12/cap15, visible light-blue total 16, whole
+    // group x4 blocked by space=3. planningBoard raises cap to
+    // visible total; planner picks 12->5.
+    run {
+        val bottles7294 = MutableList(13) { i ->
+            when (i) {
+                5 -> Bottle(List(12) { 8 }, capacity = 15, sinkOnly = true)
+                12 -> Bottle(listOf(3, 8, 8, 8, 8), capacity = 5)
+                else -> Bottle(listOf(0, 1, 2, 3))
+            }
+        }
+        val objs7294 = bottles7294.mapIndexed { i, b ->
+            DetectedObject(ObjectKind.LIQUID_BOTTLE, i * 10, 0, i * 10 + 8, 30,
+                bottle = b, bottleEvidence = 1.0)
+        }
+        val reading7294 = BoardReading(ScreenKind.BOARD,
+            Board(bottles7294), objs7294, emptyList(), "relay7294")
+        val plan7294 = BoardConsensus.planningBoard(reading7294)
+        check("7294 sink capacity reconciled to visible total 16",
+            plan7294.bottles[5].capacity == 16 &&
+                plan7294.bottles[5].free >= 4,
+            "cap=${plan7294.bottles[5].capacity} free=${plan7294.bottles[5].free}")
+        val pp7294 = Solver.planProgress(plan7294, setOf(8))
+        check("7294 planner picks light-blue 12->5",
+            pp7294?.move?.from == 12 && pp7294.move.to == 5 &&
+                pp7294.move.amount == 4,
+            "move=${pp7294?.move} alternatives=${pp7294?.alternatives}")
+    }
     ColorRegistry.reset()
 }
 }
