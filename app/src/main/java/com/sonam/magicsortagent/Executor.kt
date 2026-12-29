@@ -122,6 +122,13 @@ class Executor(private val context: Context) {
     // (overlay RESTART does NOT re-arm — same level attempt).
     private val rescueUsed = HashSet<BoardReader.RescueKind>()
     private val rescueGateStates = HashSet<String>()
+    // v0.36: verified moves this Start session (mirrors runLoop
+    // movesMade, reset with it) — rescue gate, see
+    // BoardTotalGuard.rescueAllowed. freshDeadRetries: canonical
+    // boards already given one total-reset + settle re-read at
+    // zero moves instead of a rescue spend.
+    private var sessionMoves = 0
+    private val freshDeadRetries = HashSet<String>()
     private var lastPlanAllDie = false
     private var lastSolveProvenDead = false
     private var pendingReading: BoardReading? = null
@@ -153,6 +160,8 @@ class Executor(private val context: Context) {
         totalGuard.reset()
         lastFullReading = null
         pendingReading = null
+        sessionMoves = 0
+        freshDeadRetries.clear()
     }
 
     fun start() {
@@ -381,6 +390,18 @@ class Executor(private val context: Context) {
      *  the board changed and replanning should continue. */
     private fun tryExtremeRescue(reason: String, before: BoardReading?): Boolean {
         if (stopRequested || paused) return false
+        // v0.36 fresh-board gate: zero verified moves this session
+        // = suspect truncated establish, never a rescue spend
+        // (relay 14531-14545 tapped UNDO + ~900-coin ADD_BOTTLE
+        // on a 6-of-11-bottle read). No tap, no spend.
+        if (!BoardTotalGuard.rescueAllowed(sessionMoves)) {
+            AgentBus.log("Extreme rescue ABORTED ($reason): zero verified " +
+                "moves this session — suspect truncated/misread board, " +
+                "not spending undo/reshuffle/coins on it")
+            RelayClient.event("extreme_rescue",
+                "aborted fresh-board gate (0 moves) reason=$reason; no tap")
+            return false
+        }
         val beforeCanon = before?.board?.canonical()
         val beforeCount = before?.bottles?.size ?: -1
         val order = listOf(BoardReader.RescueKind.UNDO,
@@ -813,6 +834,13 @@ class Executor(private val context: Context) {
                     val soft = softTagFallback(reading, planBoard)
                     if (soft != null) {
                         planBoard = soft.first; plan = soft.second
+                    } else if (movesMade == 0 && freshDeadRetries.add(canon)) {
+                        AgentBus.log("No legal move at zero moves — suspect " +
+                            "truncated establish; resetting known total, " +
+                            "settling, re-reading (no rescue spend)")
+                        totalGuard.reset()
+                        sleep(1500)
+                        continue
                     } else {
                         // v0.31 extreme rescue: no legal progress
                         // move and alternatives exhausted — undo ->
@@ -855,6 +883,18 @@ class Executor(private val context: Context) {
                                 "(solveDead=$lastSolveProvenDead allDie=$lastPlanAllDie) " +
                                 "— fresh re-read once before extreme rescue")
                             sleep(700)
+                            continue
+                        }
+                        else if (movesMade == 0 && freshDeadRetries.add(canon)) {
+                            // v0.36: proven-dead first board — reset
+                            // the established total and settle
+                            // re-read once (truncated establish,
+                            // relay 14516-14547) instead of rescue.
+                            AgentBus.log("Proven-dead board at zero moves — " +
+                                "suspect truncated establish; resetting " +
+                                "known total, settling, re-reading (no rescue spend)")
+                            totalGuard.reset()
+                            sleep(1500)
                             continue
                         }
                         else {
@@ -1216,7 +1256,7 @@ class Executor(private val context: Context) {
                     when (decision ?: BoardMatching.AfterPour.STOP_UNREADABLE) {
                         BoardMatching.AfterPour.VERIFIED,
                         BoardMatching.AfterPour.REFINEMENT -> {
-                            movesMade++
+                            movesMade++; sessionMoves = movesMade
                             recentMoves.add(Triple(move.from, move.to, move.color))
                             if (recentMoves.size > 24) recentMoves.removeAt(0)
                             // Refinement boards count toward loop

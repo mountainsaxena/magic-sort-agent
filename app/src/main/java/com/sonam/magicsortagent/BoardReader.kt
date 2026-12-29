@@ -1405,6 +1405,17 @@ object BoardTotalGuard {
         v == Verdict.ESTABLISH || v == Verdict.FULL ||
             v == Verdict.PHASE_INCREASE || v == Verdict.HEALED_DOWN
 
+    /** v0.36 (relay 14516-14547): extreme rescue may never spend
+     *  on a board where this session has made zero verified
+     *  moves. A proven-dead FIRST board is far more likely a
+     *  truncated/misread establish (top row only, 6 of 11) than a
+     *  genuinely dead fresh level, and undo/+bottle cannot fix a
+     *  misread — they only burn inventory/coins. Caller resets
+     *  the total and re-reads instead; rescue re-arms once a
+     *  real pour has verified on the established board. */
+    fun rescueAllowed(movesMadeThisSession: Int): Boolean =
+        movesMadeThisSession > 0
+
     /** Stateful known-total tracker (v0.17). Live Level 177: the
      *  wooden cabinets split into fake wood "bottles" during the
      *  pour animation, one read showed bottles=10 racks=1 (was
@@ -1457,11 +1468,18 @@ object BoardTotalGuard {
         fun assess(count: Int, completed: Int, racksRead: Int,
                    explainedIncrease: Boolean): Verdict {
             if (knownTotal <= 0) {
-                // Establish also needs 2 consistent reads: a first
-                // mid-animation frame must not set the session total.
+                // Establish needs 3 consistent reads (v0.36, relay
+                // 14516-14547): after overlay Restart two reads
+                // ~700ms apart both saw only the top row (6 of 11
+                // bottles), established 6, solver proved that
+                // truncated board dead and extreme rescue tapped
+                // UNDO + the ~900-coin ADD_BOTTLE before stopping.
+                // A third settled read gives a still-animating /
+                // partially occluded row time to appear; a count
+                // change mid-establish restarts the streak.
                 if (count == pendingCount) pendingReads++
                 else { pendingCount = count; pendingReads = 1 }
-                if (pendingReads < 2) return Verdict.PENDING_INCREASE
+                if (pendingReads < 3) return Verdict.PENDING_INCREASE
                 knownTotal = count; knownCompleted = completed
                 knownRacks = racksRead
                 pendingCount = -1; pendingReads = 0

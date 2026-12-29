@@ -1241,11 +1241,12 @@ fun main(args: Array<String>) {
             r177b.bottles.any { it.bottle?.keyLayer == 1 &&
                 it.bottle?.layers?.getOrNull(1) == 16 },
             "bottles=${r177b.bottles.map { it.bottle?.layers?.map { c -> Palette.name(c) } to it.bottle?.keyLayer }}")
-        // Guard sequence: establish 8 (2 reads), animation split
-        // 10/racks1 pending only, real 8/racks2 full, total stays 8.
+        // Guard sequence: establish 8 (3 reads, v0.36), animation
+        // split 10/racks1 pending only, real 8/racks2 full.
         val g = BoardTotalGuard.Tracker()
-        check("guard establish needs 2 reads",
+        check("guard establish needs 3 reads",
             g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
                 g.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.ESTABLISH &&
                 g.knownTotal == 8)
         check("guard cabinet-split 10/racks1 pending, total stays 8",
@@ -1273,6 +1274,7 @@ fun main(args: Array<String>) {
         val h = BoardTotalGuard.Tracker()
         check("guard heal-up setup: establish 8/racks2, racks drop on FULL",
             h.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                h.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
                 h.assess(8, 0, 2, false) == BoardTotalGuard.Verdict.ESTABLISH &&
                 h.assess(8, 0, 0, false) == BoardTotalGuard.Verdict.FULL &&
                 h.knownTotal == 8)
@@ -1287,7 +1289,7 @@ fun main(args: Array<String>) {
         // A FULL read in between resets the streak (phantom frames
         // interleaved with real reads never accumulate to heal-up).
         val h2 = BoardTotalGuard.Tracker()
-        h2.assess(8, 0, 0, false); h2.assess(8, 0, 0, false)
+        h2.assess(8, 0, 0, false); h2.assess(8, 0, 0, false); h2.assess(8, 0, 0, false)
         check("guard heal-up streak resets on FULL",
             h2.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
                 h2.assess(8, 0, 0, false) == BoardTotalGuard.Verdict.FULL &&
@@ -1295,6 +1297,24 @@ fun main(args: Array<String>) {
                 h2.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
                 h2.assess(11, 0, 0, false) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
                 h2.knownTotal == 8)
+        // v0.36 (relay 14516-14547): truncated establish — two
+        // top-row-only 6-bottle reads must NOT establish; when
+        // the full 11-bottle board appears the streak restarts
+        // and 11 establishes on its 3rd consistent read. Rescue
+        // never spends at zero verified moves.
+        val t = BoardTotalGuard.Tracker()
+        check("v036 truncated 6,6 does not establish, 11 establishes",
+            t.assess(6, 0, 0, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                t.assess(6, 0, 0, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                t.knownTotal == -1 &&
+                t.assess(11, 1, 0, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                t.assess(11, 1, 0, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                t.assess(11, 1, 0, false) == BoardTotalGuard.Verdict.ESTABLISH &&
+                t.knownTotal == 11)
+        check("v036 rescue gate: no spend at 0 moves, allowed after",
+            !BoardTotalGuard.rescueAllowed(0) &&
+                BoardTotalGuard.rescueAllowed(1) &&
+                BoardTotalGuard.rescueAllowed(23))
         ColorRegistry.reset()
     }
 

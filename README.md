@@ -1824,3 +1824,36 @@ bottle4's slate via the empties). Solver + fixture suites
 PASS. Retest: install `magicsortagent35.apk` over v0.34,
 resume Level 200, Start; expect slate pours into iced
 slate, then ice breaks on completion.
+
+## v0.36: truncated-establish / fresh-board rescue gate (relay 14516-14813)
+
+After overlay Restart the first two reads (~700ms apart) both
+saw only the top row — 6 of 11 bottles, all 3-high, no empty —
+and the guard established total=6. Exact solver proved that
+truncated board dead, extreme rescue tapped UNDO (inventory,
+no board change) then the ~900-coin ADD_BOTTLE (no board
+change — no spend confirmed), then stopped agent_stuck
+(14547). Sonam pause/resumed ~30s later; the full 11-bottle
+board read cleanly and the level was solved in 23 moves
+(level_complete 14813).
+
+Fix, two layers: (1) ESTABLISH now needs 3 consistent reads,
+not 2 — a still-animating/occluded row gets another settled
+frame to appear, and a count change mid-establish restarts
+the streak (6,6,11,11,11 establishes 11, never 6).
+(2) Extreme rescue never spends at zero verified moves this
+session (`BoardTotalGuard.rescueAllowed`): a proven-dead or
+no-legal-move FIRST board instead resets the known total,
+settles 1.5s and re-reads once; if the same board persists it
+stops with no booster tap. Tradeoff: overlay Restart also
+zeroes the counter, so a genuinely dead board right after a
+restart stops for manual undo instead of auto-rescue — cheaper
+than burning inventory/coins on a misread. Rescue re-arms
+after the first verified pour.
+
+Regression: FixtureTest truncated-establish sequence (6,6
+pending, 11 establishes on 3rd read) + rescue-gate checks;
+existing guard sequences updated to 3-read establish. Solver
++ fixture suites PASS. Retest: install `magicsortagent36.apk`
+over v0.35, Start on the next level; expect the first board
+read to take one extra settle frame, then normal play.
