@@ -1409,8 +1409,8 @@ object BoardTotalGuard {
      *  (zero verified moves this session) is far more likely a
      *  truncated/misread establish (top row only, 6 of 11) than a
      *  genuinely dead fresh level. Caller resets the total and
-     *  re-reads instead of stopping. (v0.37: no booster spend
-     *  exists to gate; predicate retained for fixture tests.) */
+     *  re-reads instead; rescue re-arms once a real pour has
+     *  verified on the established board. */
     fun rescueAllowed(movesMadeThisSession: Int): Boolean =
         movesMadeThisSession > 0
 
@@ -1665,12 +1665,11 @@ class BoardReader(private val cal: Calibration = Calibration()) {
     /** Level-button center as fractions, for armed start-from-home only. */
     fun levelButtonCenter(w: Int, h: Int): Pair<Float, Float> = (w * 0.50f) to (h * 0.80f)
 
-    // ---------- booster-panel buttons (detection only) ----------
+    // ---------- extreme-rescue buttons (v0.31, restored v0.38) ----------
     //
-    // v0.37: NEVER tapped (standing guardrail; extreme-rescue
-    // taps removed after relay 16347/16375). Detection retained
-    // for fixture tests / screen understanding. The booster
-    // panel below
+    // Sonam Dec 28 2026: "The agent always has an option to add a
+    // bottle or reshuffle a bottle. Those are the buttons below.
+    // In extreme scenarios, use that." The booster panel below
     // the board holds three purple rounded-square buttons with
     // white icons and red inventory badges, left->right:
     // UNDO (badge 3 on the L193 fixture), RESHUFFLE (badge 1),
@@ -1685,10 +1684,9 @@ class BoardReader(private val cal: Calibration = Calibration()) {
     data class RescueButton(
         val kind: RescueKind,
         val left: Int, val top: Int, val right: Int, val bottom: Int,
-        /** Red inventory badge at bottom-right corner: free use
-         *  in inventory. Absent badge on undo/reshuffle may mean
-         *  a coin/ad prompt — executor skips those; +bottle
-         *  without badge is the authorized ~900-coin last resort. */
+        /** Red inventory badge at bottom-right corner: tap
+         *  spends inventory. No badge = coin price shown on the
+         *  button (undo 300 / reshuffle 300 / +bottle 900). */
         val badgePresent: Boolean
     ) {
         val centerX get() = (left + right) / 2f

@@ -11,8 +11,8 @@ class BitmapBoardReader(private val reader: BoardReader = BoardReader()) {
     fun read(frame: Bitmap): BoardReading =
         reader.read(frame.width, frame.height) { x, y -> frame.getPixel(x, y) }
 
-    /** Booster-panel detection (undo/reshuffle/+bottle).
-     *  v0.37: detection only — never tapped (guardrail). */
+    /** Extreme-rescue buttons (undo/reshuffle/+bottle),
+     *  tapped only by Executor.tryExtremeRescue (v0.38). */
     fun rescueButtons(frame: Bitmap): List<BoardReader.RescueButton> =
         reader.detectRescueButtons(frame.width, frame.height) { x, y ->
             frame.getPixel(x, y) }

@@ -44,12 +44,19 @@ import java.util.concurrent.TimeUnit
  *  - Racks, covered sacks, ad/reward bottle, SALE/SPIN/shop UI: never
  *    tapped. Detection failure or content divergence stops execution
  *    instead of tapping blind.
- *  - NEVER tap coins/boosters/ad/Play On (standing guardrail;
- *    v0.37 removed the v0.31 extreme-rescue booster taps after
- *    relay 16347/16375 tapped ADD_BOTTLE ~900 coins — that
- *    exception conflicted with the guardrail and must not win).
- *    On a dead board the agent stops and recommends undo/restart
- *    vs buy extra bottle (~900 coins) MANUALLY, tapping nothing.
+ *  - EXTREME RESCUE (v0.31, Sonam Dec 28 2026: "In extreme
+ *    scenarios, use that"; restored v0.38 after v0.37 removed
+ *    it against that instruction): ONLY on a dead/stalled
+ *    board (game_no_moves, no legal progress move, proven
+ *    all-lines-die, state loop, no progress) may the agent tap
+ *    the three bottom buttons, cheapest first — undo (300
+ *    coins or inventory badge) -> reshuffle (300 or badge) ->
+ *    +bottle (900 or badge) — ONCE EACH per Start session,
+ *    spend-gated (fresh consensus plausible complete board,
+ *    zero-verified-move fresh boards never spend), each tap
+ *    relay-logged with cost and verified by board change.
+ *    Play On / ad / SALE / SPIN are NEVER tapped; on the popup
+ *    BACK/outside-tap dismissal reveals the panel first.
  *  - Destination-blocked trial (v0.37, relay 16356): before
  *    pouring a dying move (spends last empty non-completing,
  *    all-lines-die, proven-dead, no-legal-move), a relaxed-
@@ -122,12 +129,17 @@ class Executor(private val context: Context) {
     // suspect overwrote the previous exclusion, so two bad
     // pairs alternated forever). Cap 6, oldest dropped.
     private val suspectPairs = ArrayList<SuspectPair>()
-    // v0.37: canonical dead boards already given one fresh
-    // re-read before stopping (a misread can fake death).
-    // freshDeadRetries: canonical boards already given one
-    // total-reset + settle re-read at zero moves (v0.36
-    // truncated-establish guard) instead of stopping.
-    private val deadBoardRereadStates = HashSet<String>()
+    // v0.31 extreme rescue caps: once each per Start session
+    // (overlay RESTART does NOT re-arm — same level attempt).
+    // Restored v0.38 per Sonam's explicit authorization.
+    private val rescueUsed = HashSet<BoardReader.RescueKind>()
+    private val rescueGateStates = HashSet<String>()
+    // v0.36: verified moves this Start session (mirrors runLoop
+    // movesMade, reset with it) — rescue gate, see
+    // BoardTotalGuard.rescueAllowed. freshDeadRetries: canonical
+    // boards already given one total-reset + settle re-read at
+    // zero moves instead of a rescue spend.
+    private var sessionMoves = 0
     private val freshDeadRetries = HashSet<String>()
     // v0.37: relaxed-destination trials the game rejected this
     // Start session (srcLayers, dstLayers, color) — never
@@ -166,6 +178,7 @@ class Executor(private val context: Context) {
         totalGuard.reset()
         lastFullReading = null
         pendingReading = null
+        sessionMoves = 0
         freshDeadRetries.clear()
     }
 
@@ -176,7 +189,8 @@ class Executor(private val context: Context) {
         restartRequested = false
         AgentBus.pausedListener?.invoke(false)
         ColorRegistry.reset() // stable color ids for this session
-        deadBoardRereadStates.clear()
+        rescueUsed.clear() // fresh Start = new attempt, rescue caps re-arm
+        rescueGateStates.clear()
         relaxedTrialRejected.clear() // fresh Start = new attempt
         resetRunState()
         RelayClient.localStopLatch = false
@@ -305,22 +319,278 @@ class Executor(private val context: Context) {
         return b.bottles.count { it.isComplete } >= 3
     }
 
-    /** Game "No Available Moves" popup (v0.37): NEVER tap
-     *  Play On / coins / ad / boosters, and no BACK/outside-tap
-     *  dismissal dance (that existed only to reveal the booster
-     *  panel for extreme rescue, removed in v0.37). Stop with
-     *  the manual recommendation, tapping nothing. Returns
-     *  false (caller returns) always. */
+    /** v0.33 rescue spend gate (relay 14127): ADD_BOTTLE coin
+     *  spend only on a consensus-plausible complete board.
+     *  Fake state was bottles=3 racks=3 popup misread, then
+     *  incomplete 6/3 — never spend on that. */
+    private fun rescueSpendAllowed(r: BoardReading?): String? {
+        if (r == null || r.screen != ScreenKind.BOARD || r.board == null)
+            return "no board reading"
+        if (!r.complete) return "incomplete read ${r.bottles.size} bottles"
+        if (r.bottles.size < 6) return "implausible bottle count ${r.bottles.size}"
+        if (knownBottleTotal > 0 && r.bottles.size < knownBottleTotal - 1)
+            return "count ${r.bottles.size} vs known total $knownBottleTotal"
+        if (r.confidence < 0.5) return "low confidence ${r.confidence}"
+        return null
+    }
+
+    /** v0.7/v0.31: game "No Available Moves" popup. NEVER tap
+     *  Play On / 900 coins / ad. The popup replaces the booster
+     *  panel, so v0.31 extreme rescue first presses BACK once
+     *  to try to reveal undo/reshuffle/+bottle below the board;
+     *  if the board returns, rescue runs in strict order. If
+     *  the popup persists or BACK exits the level, stop as
+     *  before. Returns true iff rescue changed the board and
+     *  the main loop should replan. */
     private fun handleNoMoves(where: String): Boolean {
-        AgentBus.log("game_no_moves popup detected ($where) — dead board; " +
-            "stopping, tapping nothing (never coins/boosters/ad/Play On).")
+        AgentBus.log("game_no_moves popup detected ($where) — extreme rescue: " +
+            "BACK once to reveal booster panel; never tapping Play On/coins/ad.")
         RelayClient.event("game_no_moves",
-            "No Available Moves popup ($where); dead board, agent stops — " +
-                "recommend undo/restart vs buy extra bottle (~900 coins) manually")
+            "No Available Moves popup ($where); extreme rescue via BACK + booster panel, no Play On tap")
         sendFrameForce("game-no-moves")
-        stop("game_no_moves dead board ($where) — recommend undo/restart vs " +
-            "buy extra bottle (~900 coins) manually; agent never taps " +
-            "coins/boosters/ad/Play On")
+        if (stopRequested || paused) return false
+        val svc = AgentBus.accessibility
+        if (svc == null || !svc.pressBack()) {
+            stop("game_no_moves popup ($where) — BACK unavailable/refused; " +
+                "Sonam to dismiss/restart; agent will not tap Play On")
+            return false
+        }
+        sleep(1600)
+        var after = captureAndReadAdaptive(forceConsensus = true)
+        // v0.33: BACK may not restore (relay 13964) and a
+        // restart race poisoned known total with a 3-bottle
+        // popup read. Retry: tap dark area above popup title
+        // (fixture board-level174-nomoves: no X; Play On buttons
+        // are bottom, never tapped), re-read consensus, and
+        // only proceed on a plausible complete board.
+        var dismissTries = 0
+        while ((after == null || after.screen != ScreenKind.BOARD ||
+                rescueSpendAllowed(after) != null) && dismissTries < 3 &&
+                !stopRequested && !paused) {
+            dismissTries++
+            AgentBus.log("Popup dismissal retry $dismissTries/3 " +
+                "(screen=${after?.screen} bottles=${after?.bottles?.size} " +
+                "gate=${rescueSpendAllowed(after)}) — BACK + outside tap")
+            svc.pressBack(); sleep(900)
+            val f = AgentBus.frameSource()?.grabFrame()
+            if (f != null) tapAndWait(f.width * 0.5f, f.height * 0.07f)
+            sleep(1400)
+            totalGuard.reset()
+            after = captureAndReadAdaptive(forceConsensus = true)
+        }
+        if (after == null || after.screen != ScreenKind.BOARD || after.board == null ||
+                rescueSpendAllowed(after) != null) {
+            stop("game_no_moves popup ($where) — BACK did not restore the board " +
+                "(screen=${after?.screen}); Sonam to dismiss/restart vs buy bottle " +
+                "manually; agent will not tap Play On/ad")
+            return false
+        }
+        AgentBus.log("BACK dismissed popup — board restored, running extreme rescue")
+        if (tryExtremeRescue("game_no_moves popup ($where)", after)) return true
+        stop("game_no_moves dead board ($where) — extreme rescue exhausted/" +
+            "unavailable (used=$rescueUsed); recommend undo/restart vs buy " +
+            "extra bottle (~900 coins) manually; agent never taps Play On/ad")
+        return false
+    }
+
+    /** v0.31 extreme rescue (Sonam Dec 28 2026 authorization,
+     *  restored v0.38): dead/stalled board only, alternatives
+     *  exhausted. Strict cheapest-first order undo -> reshuffle
+     *  -> +bottle, ONCE EACH per Start session. On-screen
+     *  prices (L209 screenshot): undo 300, reshuffle 300,
+     *  +bottle 900 coins; a red inventory badge means the tap
+     *  spends inventory instead. Buttons detected fresh below
+     *  the board on the tap frame; every coin spend (no badge)
+     *  re-verifies the spend gate on a fresh consensus read.
+     *  Every tap is relay-logged with cost and verified by an
+     *  actual board change; an unknown/popup screen after a
+     *  tap (possible confirmation/purchase sheet) stops the
+     *  episode — nothing further is tapped. Play On/ad never.
+     *  Returns true iff the board changed and replanning
+     *  should continue. */
+    private fun tryExtremeRescue(reason: String, before: BoardReading?): Boolean {
+        if (stopRequested || paused) return false
+        // v0.36 fresh-board gate: zero verified moves this session
+        // = suspect truncated establish, never a rescue spend
+        // (relay 14531-14545 tapped UNDO + ~900-coin ADD_BOTTLE
+        // on a 6-of-11-bottle read). No tap, no spend.
+        if (!BoardTotalGuard.rescueAllowed(sessionMoves)) {
+            AgentBus.log("Extreme rescue ABORTED ($reason): zero verified " +
+                "moves this session — suspect truncated/misread board, " +
+                "not spending undo/reshuffle/coins on it")
+            RelayClient.event("extreme_rescue",
+                "aborted fresh-board gate (0 moves) reason=$reason; no tap")
+            return false
+        }
+        val beforeCanon = before?.board?.canonical()
+        val beforeCount = before?.bottles?.size ?: -1
+        val order = listOf(BoardReader.RescueKind.UNDO,
+            BoardReader.RescueKind.RESHUFFLE,
+            BoardReader.RescueKind.ADD_BOTTLE)
+        for (kind in order) {
+            if (kind in rescueUsed) continue
+            if (stopRequested || paused) return false
+            val frame = AgentBus.frameSource()?.grabFrame() ?: run {
+                AgentBus.log("Extreme rescue: no frame — cannot detect buttons, stopping rescue")
+                return false
+            }
+            val buttons = BitmapBoardReader(BoardReader(LiveCalibration.snapshot()))
+                .rescueButtons(frame)
+            if (buttons.isEmpty()) {
+                AgentBus.log("Extreme rescue: booster panel not unambiguously " +
+                    "detected below board — no tap (never guess)")
+                RelayClient.event("extreme_rescue",
+                    "rescue aborted: booster panel not detected ($reason)")
+                return false
+            }
+            val btn = buttons.first { it.kind == kind }
+            // Coin spend (no inventory badge) re-verifies on a
+            // FRESH consensus read, not the stale before-board
+            // (a prior rescue tap may have changed it).
+            val gateBoard = if (!btn.badgePresent)
+                captureAndReadAdaptive(forceConsensus = true) else before
+            val gate = rescueSpendAllowed(gateBoard)
+            if (gate != null) {
+                AgentBus.log("Extreme rescue ABORTED before $kind: " +
+                    "spend gate — $gate. No tap, no spend.")
+                RelayClient.event("extreme_rescue",
+                    "aborted spend gate ($gate) before $kind; no tap")
+                return false
+            }
+            // Cap BEFORE the tap: a tap whose verify read fails
+            // may still have consumed inventory/coins.
+            rescueUsed.add(kind)
+            val cost = if (btn.badgePresent)
+                "inventory (badge present)"
+            else when (kind) {
+                BoardReader.RescueKind.UNDO -> "300 coins"
+                BoardReader.RescueKind.RESHUFFLE -> "300 coins"
+                BoardReader.RescueKind.ADD_BOTTLE -> "900 coins"
+            }
+            AgentBus.log("EXTREME RESCUE: tapping $kind at " +
+                "(${btn.centerX.toInt()},${btn.centerY.toInt()}) cost=$cost " +
+                "reason=$reason used=$rescueUsed")
+            RelayClient.event("extreme_rescue",
+                "tapping $kind cost=$cost reason=$reason",
+                JSONObject().put("kind", kind.name)
+                    .put("badgePresent", btn.badgePresent)
+                    .put("cost", cost).put("reason", reason)
+                    .put("used", rescueUsed.map { it.name }.toString()))
+            RelayClient.sendFrame(frame, "extreme-rescue-$kind-before", force = true)
+            if (!tapAndWait(btn.centerX, btn.centerY)) {
+                AgentBus.log("Extreme rescue: $kind tap refused — episode stopped")
+                return false
+            }
+            sleep(1600)
+            // Undo can un-complete a bottle and +bottle raises
+            // the total: reset the known-total guard so the
+            // post-rescue board re-establishes from consensus
+            // instead of reading as regression/incomplete.
+            totalGuard.reset()
+            var after = captureAndReadAdaptive(forceConsensus = true)
+            // v0.32 (Sonam: "The select to shuffle did not work.
+            // You have to choose a bottle", relay 13293-13301):
+            // RESHUFFLE icon enters choose-a-bottle mode; the
+            // prompt dims/occludes completed bottles so the read
+            // shrank 13 -> 7 and v0.31 accepted that prompt frame
+            // as a successful rescue, then crashed on stale
+            // indices. Now: pick the best bottle from the
+            // BEFORE board (full mixed, most sealed colors;
+            // never completed/tag/sink/empty), tap it in the
+            // prompt (nearest detected object to its old spot,
+            // else its old coordinates), then verify.
+            if (kind == BoardReader.RescueKind.RESHUFFLE &&
+                    before?.board != null) {
+                val targetIdx = Solver.chooseShuffleBottle(before.board)
+                val targetObj = targetIdx?.let { before.bottles.getOrNull(it) }
+                if (targetIdx != null && targetObj != null) {
+                    val prompt = after
+                    val near = prompt?.bottles?.minByOrNull {
+                        val dx = it.centerX - targetObj.centerX
+                        val dy = it.centerY - targetObj.centerY
+                        dx * dx + dy * dy }
+                    val tapX = near?.centerX ?: targetObj.centerX
+                    val tapY = near?.centerY ?: targetObj.centerY
+                    AgentBus.log("Extreme rescue: RESHUFFLE choose-a-bottle " +
+                        "— tapping bottle $targetIdx " +
+                        "${before.board.bottles[targetIdx].layers.map { Palette.name(it) }} " +
+                        "at (${tapX.toInt()},${tapY.toInt()}) " +
+                        "(prompt read bottles=${prompt?.bottles?.size})")
+                    RelayClient.event("extreme_rescue",
+                        "RESHUFFLE choosing bottle $targetIdx to shuffle")
+                    if (!tapAndWait(tapX, tapY)) {
+                        AgentBus.log("Extreme rescue: shuffle bottle tap refused")
+                        return false
+                    }
+                    sleep(1600)
+                    totalGuard.reset()
+                    after = captureAndReadAdaptive(forceConsensus = true)
+                } else {
+                    AgentBus.log("Extreme rescue: RESHUFFLE no eligible " +
+                        "bottle to shuffle — prompt may still be open")
+                }
+            }
+            // Verify, all kinds (v0.32): a prompt/occluded frame
+            // (bottle count shrunk vs before) is NEVER success.
+            // Undo keeps the count, reshuffle keeps it, +bottle
+            // raises it by one. Re-read a few times for the
+            // prompt/animation to clear before judging.
+            var verifyTries = 0
+            while (beforeCount > 0 && after?.board != null &&
+                    after.bottles.size < beforeCount && verifyTries < 3) {
+                verifyTries++
+                AgentBus.log("Extreme rescue: $kind read shrunk " +
+                    "${after.bottles.size}/$beforeCount (prompt/occlusion?) " +
+                    "— re-reading $verifyTries/3, not accepting as success")
+                sleep(1200)
+                totalGuard.reset()
+                after = captureAndReadAdaptive(forceConsensus = true)
+            }
+            if (after == null || after.screen != ScreenKind.BOARD ||
+                    after.board == null ||
+                    (beforeCount > 0 && after.bottles.size < beforeCount)) {
+                AgentBus.log("Extreme rescue: $kind left screen=${after?.screen} " +
+                    "bottles=${after?.bottles?.size}/$beforeCount (${after?.note}) — " +
+                    "possible prompt/confirmation sheet; tapping nothing " +
+                    "further, stopping episode")
+                RelayClient.event("extreme_rescue",
+                    "$kind result unverified screen=${after?.screen} " +
+                    "bottles=${after?.bottles?.size}/$beforeCount; no further tap")
+                sendFrameForce("extreme-rescue-$kind-unverified")
+                return false
+            }
+            val changed = after.board.canonical() != beforeCanon ||
+                after.bottles.size != beforeCount
+            AgentBus.log("Extreme rescue: $kind boardChanged=$changed " +
+                "bottles $beforeCount -> ${after.bottles.size} (${after.note})")
+            RelayClient.event("extreme_rescue",
+                "$kind boardChanged=$changed bottles $beforeCount->${after.bottles.size}")
+            sendFrameForce("extreme-rescue-$kind-after")
+            if (changed) {
+                // Fresh board: history/loop/progress state from
+                // the dead line must not forbid the rescued one
+                // (undo literally returns to a visited state).
+                // v0.32: also clear recentMoves/override — stale
+                // indices from the pre-rescue board crashed the
+                // planner when the count shrank (relay 13300).
+                history.clear(); stateVisits.clear()
+                recentMoves.clear(); overrideMove = null
+                movesSinceBest = 0; bestScore = Double.NEGATIVE_INFINITY
+                prevCovered = -1; prevCompleted = -1
+                suspectSource = null; suspectPairs.clear()
+                pendingReading = null
+                return true
+            }
+            // No change: tap missed or button inert. Kind stays
+            // capped; escalate to the next in order (alternatives
+            // are exhausted — that is the authorization).
+            AgentBus.log("Extreme rescue: $kind produced no board change — " +
+                "escalating to next rescue option")
+        }
+        AgentBus.log("Extreme rescue exhausted (used=$rescueUsed) — recommend " +
+            "undo/restart vs buy extra bottle (~900 coins) manually")
+        RelayClient.event("extreme_rescue",
+            "rescue exhausted used=$rescueUsed reason=$reason")
         return false
     }
 
@@ -444,10 +714,13 @@ class Executor(private val context: Context) {
                 val visits = (stateVisits[canon] ?: 0) + 1
                 stateVisits[canon] = visits
                 if (visits >= 4) {
+                    // Stall-out extreme rescue (v0.38 restored).
+                    if (tryExtremeRescue("state loop x$visits", reading))
+                        continue
                     sendFrameForce("stuck-state-loop")
-                    stop("stuck: same board state seen $visits times — loop; " +
-                        "recommend undo/restart manually, agent never taps " +
-                        "coins/boosters/ad; frame sent to relay")
+                    stop("stuck: same board state seen $visits times — loop, " +
+                        "extreme rescue exhausted/unavailable " +
+                        "(used=$rescueUsed); frame sent to relay")
                     return
                 }
                 // Confidence-aware planning (v0.9): low-confidence
@@ -466,10 +739,13 @@ class Executor(private val context: Context) {
                 if (scoreNow > bestScore + 1.0) { bestScore = scoreNow; movesSinceBest = 0 }
                 else if (movesMade > 0) movesSinceBest++
                 if (movesSinceBest > 30) {
+                    if (tryExtremeRescue(
+                            "no progress in $movesSinceBest moves", reading))
+                        continue
                     sendFrameForce("stuck-no-progress")
                     stop("stuck: no progress in $movesSinceBest moves (best score " +
-                        "${"%.0f".format(bestScore)}) — recommend undo/restart " +
-                        "manually, agent never taps coins/boosters/ad; " +
+                        "${"%.0f".format(bestScore)}), extreme rescue " +
+                        "exhausted/unavailable (used=$rescueUsed) — " +
                         "frame sent to relay")
                     return
                 }
@@ -488,6 +764,8 @@ class Executor(private val context: Context) {
                 var trialMove: Move? = null
                 val override = overrideMove
                 lastPlanAllDie = false; lastSolveProvenDead = false
+                val rackCount = reading.obstacles.count {
+                    it.kind == ObjectKind.RACK }
                 val planT0 = System.currentTimeMillis()
                 var plan: List<Move>? = if (override != null) {
                     overrideMove = null
@@ -525,8 +803,13 @@ class Executor(private val context: Context) {
                     AgentBus.log("Ice cluster: ${planBoard.bottles.count { it.frozen }} frozen bottle(s) destination-only — " +
                         "partial planner prioritizing completing an iced bottle/thaw")
                     partialPlan(planBoard, reading)
-                } else if (!planBoard.hasUnknown && planBoard.bottles.none { it.locked }) {
-                    // Fully known board: exact solver first. If it cannot
+                } else if (rackCount == 0 && coveredNow == 0 &&
+                        Solver.canProveDead(planBoard, rackCount)) {
+                    // Fully known board (v0.38: no racks/cabinets,
+                    // covered, or hidden layers — L209 had 2
+                    // cabinets whose contents are unknown, so a
+                    // visible-model NoSolution proved nothing):
+                    // exact solver first. If it cannot
                     // prove a solution (misread / cap), fall back to the
                     // partial planner instead of doing nothing — acting
                     // and re-reading resolves uncertainty.
@@ -554,7 +837,8 @@ class Executor(private val context: Context) {
                             // Proven NoSolution (not cap) on a
                             // fully-known board = dead board; the
                             // destination-blocked gate below fires
-                            // before any dying pour.
+                            // before any dying pour. canProveDead
+                            // was checked before exact routing.
                             if (r is SolveResult.NoSolution)
                                 lastSolveProvenDead = true
                             AgentBus.log("Full solve unavailable ($r) — partial planner instead")
@@ -562,9 +846,15 @@ class Executor(private val context: Context) {
                         }
                     }
                 } else {
-                    // Uncertainty (covered sacks / hidden layers): v0.3
-                    // partial planner. One progress move, re-read, replan.
-                    // Never demands proof of full solvability.
+                    // Uncertainty (racks/cabinets, covered sacks,
+                    // hidden layers): partial planner. One
+                    // progress move, re-read, replan. Never
+                    // demands proof of full solvability, and
+                    // visible-model death is never proven death.
+                    if (rackCount > 0)
+                        AgentBus.log("Racks/cabinets=$rackCount with " +
+                            "unknown contents — progress planner " +
+                            "(key/target/mobility), no proven-dead stop")
                     partialPlan(planBoard, reading)
                 }
                 cyclePlanMs = System.currentTimeMillis() - planT0
@@ -589,10 +879,16 @@ class Executor(private val context: Context) {
                         sleep(1500)
                         continue
                     } else {
+                        // Extreme rescue: no legal progress move
+                        // and alternatives exhausted — undo ->
+                        // reshuffle -> +bottle, once each, gated.
+                        if (tryExtremeRescue("no legal progress move", reading))
+                            continue
                         sendFrameForce("stuck-no-progress-move")
-                        stop("stuck: no legal progress move — recommend " +
-                            "undo/restart vs buy extra bottle (~900 coins) " +
-                            "manually; agent never taps coins/boosters/ad; " +
+                        stop("stuck: no legal progress move, extreme " +
+                            "rescue exhausted/unavailable " +
+                            "(used=$rescueUsed) — recommend undo/" +
+                            "restart vs buy extra bottle manually; " +
                             "frame sent to relay")
                         return
                     }
@@ -607,8 +903,8 @@ class Executor(private val context: Context) {
                 // or exact solver proved NoSolution. Trial first;
                 // if no trial and the board is proven/all-lines
                 // dead with no unlock escape, one fresh re-read,
-                // then stop WITHOUT pouring the dying move and
-                // without tapping any booster (v0.37). A last-
+                // then extreme rescue WITHOUT pouring the dying
+                // move (v0.38 restored). A last-
                 // empty spend with no trial still pours (best hard
                 // line); all-lines-die with an escape (completion/
                 // reveal/locked/thaw) still pours. Explicit
@@ -637,10 +933,13 @@ class Executor(private val context: Context) {
                                 after0.bottles.any { !it.locked &&
                                     it.top == magicsort.solver.UNKNOWN } ||
                                 planBoard.bottles.any { it.locked } ||
+                                // Racks/cabinets: contents unknown,
+                                // death unproven (v0.38 L209).
+                                rackCount > 0 || coveredNow > 0 ||
                                 // Ice thaw is an unlock transition (v0.34).
                                 Solver.thawsIce(planBoard, m0)
                             if (lastSolveProvenDead || !escape) {
-                                if (deadBoardRereadStates.add(canon)) {
+                                if (rescueGateStates.add(canon)) {
                                     AgentBus.log("Proven-dead/all-die board " +
                                         "(solveDead=$lastSolveProvenDead " +
                                         "allDie=$lastPlanAllDie) — fresh " +
@@ -660,13 +959,21 @@ class Executor(private val context: Context) {
                                     sleep(1500)
                                     continue
                                 } else {
+                                    // Proven dead, alternatives
+                                    // exhausted: extreme rescue
+                                    // before stopping (dying move
+                                    // NOT poured).
+                                    if (tryExtremeRescue(
+                                            "proven dead board", reading))
+                                        continue
                                     sendFrameForce("stuck-proven-dead")
-                                    stop("stuck: proven dead board — " +
-                                        "recommend undo/restart vs buy " +
-                                        "extra bottle (~900 coins) " +
-                                        "manually; dying move NOT poured, " +
-                                        "agent never taps coins/boosters/" +
-                                        "ad; frame sent to relay")
+                                    stop("stuck: proven dead board, " +
+                                        "extreme rescue exhausted/" +
+                                        "unavailable (used=$rescueUsed) " +
+                                        "— recommend undo/restart vs " +
+                                        "buy extra bottle manually; " +
+                                        "dying move NOT poured; frame " +
+                                        "sent to relay")
                                     return
                                 }
                             }
@@ -1030,7 +1337,7 @@ class Executor(private val context: Context) {
                     when (decision ?: BoardMatching.AfterPour.STOP_UNREADABLE) {
                         BoardMatching.AfterPour.VERIFIED,
                         BoardMatching.AfterPour.REFINEMENT -> {
-                            movesMade++
+                            movesMade++; sessionMoves = movesMade
                             recentMoves.add(Triple(move.from, move.to, move.color))
                             if (recentMoves.size > 24) recentMoves.removeAt(0)
                             // Refinement boards count toward loop
@@ -1286,7 +1593,10 @@ class Executor(private val context: Context) {
         }
         suspectPairs.forEach { it.cyclesLeft-- }
         suspectPairs.removeAll { it.cyclesLeft <= 0 }
-        lastPlanAllDie = pp?.allLinesDie == true // all-die or no surviving line in horizon
+        // v0.38: only PROVEN all-lines-die (no racks/covered/
+        // unknowns) gates/stops; visible lines dying under
+        // cabinets is uncertainty — pour the progress move.
+        lastPlanAllDie = pp?.provenAllLinesDie == true
         if (pp == null) return null
         val alt = pp.alternatives.take(3).joinToString(" | ") { sm ->
             "${sm.move.from}->${sm.move.to} ${Palette.name(sm.move.color)}x${sm.move.amount} " +

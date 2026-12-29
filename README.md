@@ -19,15 +19,20 @@ cost no lives. **The agent still never spends coins.**
   source/destination identity **by contents**, not position.
 - **Never tap**: racks/medallions, covered sacks, the small ad/reward
   bottle, SALE/SPIN/shop, the No-Available-Moves popup's Play On
-  (coins/ad) buttons, the booster panel below the board
-  (undo/reshuffle/+bottle), or anything outside freshly detected
-  tappable bottles. **No exceptions** (v0.37 removed the v0.31
-  extreme-rescue booster taps after relay 16347/16375 tapped
-  ADD_BOTTLE ~900 coins; the exception conflicted with this
-  guardrail). On a dead board (game_no_moves, no legal progress
-  move, proven all-lines-die) the agent stops and recommends
-  undo/restart vs buy extra bottle (~900 coins) **manually**,
-  tapping nothing — no BACK/outside-tap popup dismissal either.
+  (coins/ad) buttons, or anything outside freshly detected
+  tappable bottles — **except extreme rescue (v0.31, Sonam
+  Dec 28 2026: "In extreme scenarios, use that"; restored
+  v0.38 after v0.37 removed it against that instruction)**:
+  only on a dead/stalled board (game_no_moves, no legal
+  progress move, proven all-lines-die, state loop, no
+  progress) may the agent tap the three bottom buttons,
+  cheapest first — **undo (300 coins or inventory badge) ->
+  reshuffle (300 or badge) -> +bottle (900 or badge), once
+  each per Start session**, spend-gated (fresh consensus
+  plausible complete board; zero-verified-move fresh boards
+  never spend), each tap relay-logged with cost and verified
+  by board change. Play On/ad never; popup BACK/outside-tap
+  dismissal reveals the panel first.
   One trial exception inside the bottle grid (v0.37, relay
   16356): before pouring a dying move (spends the last empty
   without completing, all-lines-die, proven-dead, no-legal-move),
@@ -40,6 +45,13 @@ cost no lives. **The agent still never spends coins.**
   no-change pour, suspect-pair learning excludes the pair, and
   the trial is never retried that session
   (`relaxed_destination_trial` relay event).
+- **Proven death needs a fully-known board (v0.38, L209)**:
+  exact NoSolution / all-lines-die is only proof when no
+  racks/cabinets, covered bottles, or hidden layers remain
+  (`Solver.canProveDead`). With cabinets outstanding the
+  progress planner pours the best legal move
+  (key/key-color/target/mobility) and replans — never a
+  proven-dead stop.
 - **Home screen**: recognized (Level button + bottom nav) and not tapped,
   unless Sonam explicitly arms one Level-button tap in the agent app.
 - **Lives / uncertainty (v0.3)**: exact solver on fully-known boards;
@@ -1933,3 +1945,57 @@ over v0.36, Start, resume board if still open; on a dying
 board expect a `relaxed_destination_trial` log/event instead
 of a last-empty spend, and a dead board stops with the
 manual recommendation — no booster tap ever.
+
+## v0.38: L209 cabinets are not proven death; extreme rescue restored (relay 17591-17610)
+
+Sonam: "Just stuck" on Level 209 Super Hard. Relay: first read
+7 bottles racks=2, then 11 bottles racks=2 targets purple,blue
+empty=0; exact solver NoSolution on the visible board, partial
+planner all-lines-die, proven-dead stop repeated at zero moves.
+Screenshot: 5 top + 6 bottom = 11 bottles, 2 cabinets
+(purple/blue padlocks), orange-tagged partial [orange,blue],
+completed magenta corked, blue key glyph in the green layer of
+bottom bottle 6, ad bottle, no empty. Costs on screen:
+undo 300 / reshuffle 300 / +bottle 900, no inventory badges.
+
+Root cause: cabinet contents are unknown state, but the
+executor exact-routed any board without hidden layers/locked
+bottles and treated visible-model NoSolution + all-lines-die
+as proven death. Legal progress existed (green 0->10 exposes
+orange for the orange-tagged bottle); red 7->4 strands purple
+(mobility 1) and red 4->7 seals purple, a cabinet target.
+
+Fix 1, uncertainty semantics: `Solver.canProveDead(board,
+racks)` — proof requires racks=0, no hidden layers, no
+locked/covered bottles. Executor exact-routes only then;
+with racks it logs cabinets-unknown and progress-plans.
+`PartialPlan.provenAllLinesDie` gates/stops; visible
+`allLinesDie` under cabinets is uncertainty. Rack scoring:
+never seal a cabinet target in a full mixed bottle (-9000),
+mobility/exposed-usable/key/target bonuses, stranded exposed
+target penalized; when no visible line survives, ranking is
+by those criteria (peak tiebreak only) and any surviving
+line outranks all-die lines. Relaxed-destination trial
+likewise only rejects on proven death.
+
+Fix 2, extreme rescue restored per Sonam's explicit
+authorization (v0.37 deletion reversed): dead/stalled only
+(game_no_moves popup via BACK/outside-tap dismissal, no
+legal progress, proven-dead gate, state loop, no progress),
+cheapest first undo -> reshuffle -> +bottle, once each per
+Start session, costs 300/300/900 coins or inventory badge,
+spend gate on fresh consensus plausible complete board for
+every coin tap, zero-verified-move fresh boards never spend,
+reshuffle choose-a-bottle, board-change verification, relay
+logging with cost. Play On/ad/SALE/SPIN never tapped.
+
+Regression: `fixtures/board-level209.png` parses exact
+(11 bottles, racks=2, targets purple+blue, orange tag, blue
+key layer 1, magenta complete, rescue panel detected no
+badges); visible exact NoSolution but canProveDead=false;
+planner picks green 0->10, provenAllLinesDie=false. SolverTest
+synthetic L209 board + canProveDead controls. Suites: solver
+157 PASS, fixture 349 PASS. Retest: install
+`magicsortagent38.apk` over v0.37, resume Level 209, Start —
+expect green 0->10 progress pour, no proven-dead stop; rescue
+only if the board later truly dies/stalls.

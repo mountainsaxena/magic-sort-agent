@@ -301,13 +301,28 @@ object Solver {
          *  Executor destination-blocked gate reads this. */
         val allDie: Boolean = false,
         /** Chosen move has NO surviving line within the beam
-         *  horizon (all lines die), even if first moves were
-         *  not immediate dead ends. The executor's v0.37
-         *  destination-blocked gate fires on this BEFORE the
-         *  dying pours (relaxed trial, else re-read/stop),
-         *  subject to reveal/completion/locked escape checks. */
-        val allLinesDie: Boolean = false
+         *  horizon in the VISIBLE model, even if first moves
+         *  were not immediate dead ends. This is not proof of
+         *  death when racks/cabinets, covered bottles, or
+         *  hidden layers remain: their contents are outside
+         *  the model and a completion/key pour can reveal a
+         *  different board (v0.38, L209 relay 17591-17610). */
+        val allLinesDie: Boolean = false,
+        /** [allLinesDie] on a board with no racks, covered/
+         *  locked bottles, or hidden layers — only then may
+         *  the executor treat all-lines-die as proven death
+         *  and stop/rescue instead of pouring progress. */
+        val provenAllLinesDie: Boolean = false
     )
+
+    /** v0.38 (L209): exact/all-lines-die death can only be
+     *  proven when every bottle's contents are in the model.
+     *  Rack/cabinet contents, covered/locked bottles, and
+     *  hidden "?" layers are unknown state; a visible-model
+     *  NoSolution there proves nothing about the real board. */
+    fun canProveDead(board: Board, racks: Int = 0): Boolean =
+        racks == 0 && !board.hasUnknown &&
+            board.bottles.none { it.locked }
 
     /** Color-count accounting (v0.18, Sonam: probability arms).
      *  Each normal color totals 4 layers; a clay sink color totals
@@ -1505,18 +1520,96 @@ object Solver {
                 triggersTransition(m) &&
                 afterM.bottles.none { it.isEmpty && !it.locked } &&
                 legalCnt < 3) 2500.0 else 0.0
+            // v0.38 rack/cabinet uncertainty (L209 relay
+            // 17591-17610): visible lines all die, but cabinet
+            // contents are unknown, so rank by keeping the
+            // unlock path alive — never seal a cabinet TARGET
+            // color inside a full mixed bottle (red 7->4 and
+            // 4->7 both sealed purple, the purple cabinet's
+            // color, on a no-empty board), keep legal mobility,
+            // and prefer exposing a color that can actually
+            // pour next (lime 0->10 exposes orange, which the
+            // orange-tagged bottle accepts). Key pour/expose
+            // and target consolidation also count.
+            val sealedTargets = if (racks > 0 &&
+                    afterM.bottles[m.to].free == 0 &&
+                    !completes(board, m) &&
+                    afterM.bottles[m.to].topGroup in
+                        1 until afterM.bottles[m.to].layers.size)
+                afterM.bottles[m.to].layers
+                    .dropLast(afterM.bottles[m.to].topGroup)
+                    .distinct().filter { it in targetColors }
+                else emptyList()
+            val exposedTop = afterM.bottles[m.from].top
+                ?.takeIf { it != UNKNOWN &&
+                    board.bottles[m.from].layers.size > m.amount }
+            val exposedUsable = exposedTop != null &&
+                afterM.bottles.indices.any { i ->
+                    val o = afterM.bottles[i]
+                    i != m.from && !o.locked && !o.isComplete &&
+                        o.free > 0 &&
+                        (o.isEmpty || o.top == exposedTop) &&
+                        (o.onlyColor == null ||
+                            o.onlyColor == exposedTop) &&
+                        afterM.bottles[m.from].topGroup <= o.free
+                }
+            val rackUncertaintyAdj = if (racks == 0) 0.0 else
+                -9000.0 * sealedTargets.size +
+                700.0 * legalCnt +
+                // Exposing a cabinet target only helps if it
+                // can pour somewhere; stranded on top with no
+                // destination it is a distinct-top liability
+                // (L209 red 7->4 exposes purple, nowhere to go).
+                (if (exposedTop != null && exposedTop in targetColors)
+                    if (exposedUsable) 2500.0 else -1500.0 else 0.0) +
+                (if (exposedUsable) 1800.0 else 0.0) +
+                (if (m.color in targetColors) 1200.0 else 0.0) +
+                (if (poursKey(m) || exposesKey(m)) 1800.0 else 0.0)
             // v0.31: all lines die within horizon = dead board
             // = ~900 coins; penalty doubled so any surviving
-            // alternative wins by a wide margin.
-            val score = (surviving ?:
+            // alternative wins by a wide margin. With racks/
+            // unknowns that death is unproven (v0.38), but the
+            // relative ranking still applies.
+            // v0.38: with racks remaining and NO surviving
+            // visible line, peak intermediate score is a
+            // mirage (every line dies in the visible model;
+            // cabinets decide the real board) — rank primarily
+            // by rack-uncertainty criteria (mobility, target/
+            // key accessibility, usable exposure), peak only
+            // as a tiebreak. L209: lime 0->10 (mobility 3,
+            // exposes usable orange) beats red 7->4 (mobility
+            // 1, strands purple) despite the prettier peak.
+            val score = if (racks > 0 && surviving == null &&
+                    !completes(board, m))
+                // Class offset: any surviving visible line
+                // outranks every all-die line, whatever the
+                // peak scales (L209 lime line survives).
+                -100000.0 + rackUncertaintyAdj + peak * 0.05 -
+                    mobilityPenalty - sealPenalty - racksPenalty -
+                    swapPenalty + keySeqBonus - transitionPenalty
+            else (surviving ?:
                 if (completes(board, m)) peak else (peak - 3000.0)) +
                 (if (allDie) transitionAdjustment(board, m, apply(board, m)) * 2.0
                 else 0.0) - mobilityPenalty - sealPenalty - racksPenalty -
-                swapPenalty + keySeqBonus - transitionPenalty
+                swapPenalty + keySeqBonus - transitionPenalty +
+                rackUncertaintyAdj
             ScoredMove(m, score,
                 moveReasons(board, m, apply(board, m), targetColors) +
                     (if (surviving == null && !completes(board, m))
-                        listOf("WARNING: all lines die within horizon")
+                        listOf(if (canProveDead(board, racks))
+                            "WARNING: all lines die within horizon"
+                            else "visible all lines die within " +
+                                "horizon but racks/unknowns remain " +
+                                "— death unproven, progress pour")
+                    else emptyList()) +
+                    (if (sealedTargets.isNotEmpty())
+                        listOf("WARNING: seals cabinet target " +
+                            "color(s) $sealedTargets in full mixed " +
+                            "bottle ${m.to}")
+                    else emptyList()) +
+                    (if (racks > 0 && exposedUsable)
+                        listOf("exposes usable color $exposedTop " +
+                            "with a matching/tag destination")
                     else emptyList()) +
                     (if (racksPenalty > 0)
                         listOf("WARNING: consumes last empty" +
@@ -1552,7 +1645,11 @@ object Solver {
             allDie = allDie,
             allLinesDie = allDie ||
                 (bestSurvivingByFirst[chosen.move] == null &&
-                    !completes(board, chosen.move))
+                    !completes(board, chosen.move)),
+            provenAllLinesDie = (allDie ||
+                (bestSurvivingByFirst[chosen.move] == null &&
+                    !completes(board, chosen.move))) &&
+                canProveDead(board, racks)
         )
     }
 
@@ -1729,7 +1826,11 @@ object Solver {
                     accept(r.moves, exact = true)?.let { return it }
                 // Proven dead even relaxed: the tag/capacity was
                 // real (or death is real) — never trial-pour.
-                is SolveResult.NoSolution -> return null
+                // v0.38: with racks/cabinets remaining the
+                // visible-model NoSolution proves nothing;
+                // fall through to the progress planner.
+                is SolveResult.NoSolution ->
+                    if (canProveDead(relaxed, racks)) return null
                 else -> { /* cap: fall through to partial planner */ }
             }
         }
@@ -1737,13 +1838,15 @@ object Solver {
             maxDepth = 12, beamWidth = 300, maxMillis = planMaxMillis,
             forbidden = forbidden, excludedSources = excludedSources,
             racks = racks, lastMove = lastMove) ?: return null
-        if (pp.allLinesDie) return null
+        // v0.38: only PROVEN all-lines-die rejects; visible
+        // lines dying with cabinets/unknowns outstanding is
+        // uncertainty, and the trial pour is progress.
+        if (pp.provenAllLinesDie) return null
         return accept(listOf(pp.move), exact = false)
     }
 
     /** v0.32 reshuffle target (Sonam: "You have to choose a
-     *  bottle") — v0.37: unused by the executor (boosters never
-     *  tapped); retained pure logic. After the reshuffle icon
+     *  bottle"). After the reshuffle icon
      *  the game enters
      *  choose-a-bottle mode. Pick the bottle whose layers most
      *  need rearranging: full mixed bottle sealing the most

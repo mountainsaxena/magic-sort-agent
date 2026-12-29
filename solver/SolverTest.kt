@@ -1543,6 +1543,42 @@ fun main() {
                 scope.bottles[4].frozen)
     }
 
+    // ---- v0.38: L209 cabinets — visible death is unproven ----
+    // Relay 17591 board: 11 bottles, racks=2 (purple/blue
+    // cabinets), no empty, exact visible NoSolution. Planner
+    // must pour progress (green 0->10 exposes orange for the
+    // orange tag), never seal purple target (red 7->4/4->7),
+    // and all-lines-die must not be "proven" with racks.
+    run {
+        val b209 = Board(listOf(
+            Bottle(listOf(6, 17, 2, 7)), Bottle(listOf(5, 5, 17, 8)),
+            Bottle(listOf(2, 4), onlyColor = 2),
+            Bottle(listOf(16, 17, 4, 0)), Bottle(listOf(3, 7, 3)),
+            Bottle(listOf(0, 16)),
+            Bottle(listOf(127, 7, 0), keyLayer = 1, keyColor = 4),
+            Bottle(listOf(3, 5, 3)), Bottle(listOf(11, 11, 11, 11)),
+            Bottle(listOf(1, 4, 16, 17)), Bottle(listOf(127, 6, 7))))
+        check("v0.38 L209 visible board exact NoSolution",
+            Solver.solve(b209) is SolveResult.NoSolution)
+        check("v0.38 canProveDead: racks/unknown/locked block proof",
+            !Solver.canProveDead(b209, racks = 2) &&
+                Solver.canProveDead(b209, racks = 0) &&
+                !Solver.canProveDead(Board(listOf(
+                    Bottle(listOf(UNKNOWN, 1))))) &&
+                !Solver.canProveDead(Board(listOf(
+                    Bottle(listOf(1), locked = true)))))
+        val pp = Solver.planProgress(b209, setOf(5, 4), racks = 2)
+        check("v0.38 L209 planner progress green 0->10, death unproven",
+            pp != null && pp.move == Move(0, 10, 1, 7) &&
+                !pp.provenAllLinesDie,
+            "move=${pp?.move} all=${pp?.allLinesDie} " +
+                "proven=${pp?.provenAllLinesDie} alts=${pp?.alternatives}")
+        val pp0 = Solver.planProgress(b209, setOf(5, 4), racks = 0)
+        check("v0.38 L209 racks=0 control: all-lines-die is proven",
+            pp0 != null && pp0.provenAllLinesDie,
+            "move=${pp0?.move} proven=${pp0?.provenAllLinesDie}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

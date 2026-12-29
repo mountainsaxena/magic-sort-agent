@@ -1398,6 +1398,7 @@ fun main(args: Array<String>) {
     fixture193Rescue(::check, ::readFixture, dir)
     fixture199(::check, ::readFixture)
     fixture200(::check, ::readFixture)
+    fixture209(::check, ::readFixture, dir)
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
@@ -1934,6 +1935,91 @@ fun fixture200(check: (String, Boolean, String) -> Unit,
     ColorRegistry.reset()
 }
 
+
+fun fixture209(check: (String, Boolean, String) -> Unit,
+               readFixture: (String) -> BoardReading,
+               dir: String) {
+    // ---- v0.38: Level 209 Super Hard stuck (relay 17591-17610) ----
+    // 11 bottles, 2 cabinets (purple/blue padlocks), no empty.
+    // v0.37 exact-solved the VISIBLE board, got NoSolution, and
+    // stopped "proven dead" at zero moves — but cabinet contents
+    // are unknown, so death was unproven. Legal progress exists:
+    // green 0->10 (exposes orange for the orange-tagged bottle);
+    // red 7->4 / 4->7 seal purple, a cabinet target.
+    ColorRegistry.reset()
+    val r209 = readFixture("board-level209.png")
+    println("note: ${r209.note}")
+    r209.bottles.forEachIndexed { i, b ->
+        println("209 bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} " +
+            "keyLayer=${b.bottle?.keyLayer} keyColor=${b.bottle?.keyColor} ${b.note}")
+    }
+    r209.obstacles.forEach { o ->
+        println("209 obstacle ${o.kind} targets=${o.targetColors.map { Palette.name(it) }} ${o.note}")
+    }
+    check("209 board detected (11 bottles, 2 cabinets, no empty)",
+        r209.screen == ScreenKind.BOARD && r209.bottles.size == 11 &&
+            r209.obstacles.count { it.kind == ObjectKind.RACK } == 2 &&
+            r209.bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE } == 0 &&
+            r209.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+            r209.obstacles.none { it.tappable },
+        r209.note)
+    check("209 cabinet targets purple+blue",
+        r209.targetColors.toSet() == setOf(Palette.PURPLE, 4),
+        "targets=${r209.targetColors.map { Palette.name(it) }}")
+    // Exact layers bottom->top (hue162 = dynamic teal id 127).
+    val expected209 = listOf(
+        listOf(6, 17, 2, 7), listOf(5, 5, 17, 8), listOf(2, 4),
+        listOf(16, 17, 4, 0), listOf(3, 7, 3), listOf(0, 16),
+        listOf(127, 7, 0), listOf(3, 5, 3), listOf(11, 11, 11, 11),
+        listOf(1, 4, 16, 17), listOf(127, 6, 7))
+    check("209 exact layers all 11",
+        r209.bottles.map { it.bottle?.layers } == expected209,
+        "got=${r209.bottles.map { it.bottle?.layers }}")
+    check("209 orange tag + blue key in green layer + magenta complete",
+        r209.bottles.getOrNull(2)?.bottle?.onlyColor == 2 &&
+            r209.bottles.getOrNull(6)?.bottle?.keyLayer == 1 &&
+            r209.bottles.getOrNull(6)?.bottle?.keyColor == 4 &&
+            r209.bottles.getOrNull(8)?.bottle?.isComplete == true,
+        "tag=${r209.bottles.getOrNull(2)?.bottle?.onlyColor} " +
+            "key=${r209.bottles.getOrNull(6)?.bottle?.keyLayer}/" +
+            "${r209.bottles.getOrNull(6)?.bottle?.keyColor}")
+    val plan209 = BoardConsensus.planningBoard(r209)
+    check("209 death unprovable with cabinets (canProveDead=false)",
+        !Solver.canProveDead(plan209, racks = 2) &&
+            Solver.canProveDead(plan209, racks = 0),
+        "racks=2 must block proven-dead")
+    check("209 visible board exact NoSolution (the v0.37 trap)",
+        Solver.solve(plan209, maxExpansions = 120_000,
+            maxMillis = 5_000) is SolveResult.NoSolution,
+        "visible-only model is dead; cabinets are not in it")
+    val pp209 = Solver.planProgress(plan209,
+        r209.targetColors.toSet(), racks = 2)
+    println("209 planner move=${pp209?.move} allLinesDie=${pp209?.allLinesDie} " +
+        "proven=${pp209?.provenAllLinesDie} alternatives=${pp209?.alternatives}")
+    check("209 planner picks legal progress green 0->10, never proven-dead",
+        pp209 != null && pp209.move.from == 0 && pp209.move.to == 10 &&
+            Solver.legalMoves(plan209, allowEmptySwap = true).any {
+                it.from == pp209.move.from && it.to == pp209.move.to } &&
+            !pp209.provenAllLinesDie,
+        "move=${pp209?.move} proven=${pp209?.provenAllLinesDie}")
+    // Extreme-rescue panel on this screenshot: prices 300/300/900,
+    // no inventory badges — detection must still find all three.
+    run {
+        val img = ImageIO.read(File(dir, "board-level209.png"))
+        val btns = BoardReader().detectRescueButtons(
+            img.width, img.height) { x, y -> img.getRGB(x, y) }
+        println("209 rescue buttons: $btns")
+        check("209 rescue: undo/reshuffle/+bottle detected, no badges (300/300/900)",
+            btns.map { it.kind } == listOf(
+                BoardReader.RescueKind.UNDO,
+                BoardReader.RescueKind.RESHUFFLE,
+                BoardReader.RescueKind.ADD_BOTTLE) &&
+                btns.none { it.badgePresent },
+            "btns=$btns")
+    }
+    ColorRegistry.reset()
+}
 
 // Extracted from main (v0.34): main hit the JVM 64KB method
 // limit when the L200 fixture call was added.
