@@ -551,6 +551,22 @@ class Executor(private val context: Context) {
                         identityFailStreak++
                         AgentBus.log("Identity check failed for $move (attempt $attempt, " +
                             "streak $identityFailStreak) — replanning from fresh read")
+                        // v0.28 escape hatch (L186 relay 7401-7423):
+                        // identity failure replanned the SAME move
+                        // forever until the loop guard stopped the
+                        // run. After 2 failures, suspect the pair so
+                        // the planner takes an alternative line.
+                        if (identityFailStreak >= 2) {
+                            suspectPair = SuspectPair(
+                                planBoard.bottles[move.from].layers,
+                                planBoard.bottles[move.to].layers,
+                                move.color, 6)
+                            identityFailStreak = 0
+                            AgentBus.log("Identity failed x2: pair ${move.from}->${move.to} " +
+                                "marked suspect, excluded 6 cycles, replanning alternative")
+                            RelayClient.event("suspect_pair",
+                                "pair ${move.from}->${move.to} ${Palette.name(move.color)} identity-fail x2, excluded 6 cycles")
+                        }
                         outcome = "identity"
                         break
                     }

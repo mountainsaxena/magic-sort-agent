@@ -1428,3 +1428,28 @@ Retest: install `magicsortagent27.apk` over v0.26, resume
 Level 186 board as-is, Start. Expect racks/cabinets
 counted as obstacles with targets, pours only between
 real bottles and into the orange sink. Untested on-device.
+
+### v0.28: identity check vs planning transforms (Level 186 relay 7401-7423)
+
+Board read correctly (bottles=7 racks=4, planner orange 6->1
+into sink) but zero taps: "Identity check failed" looped until
+the same-state guard stopped the run, resume repeated it. Root
+cause: identity matching compared the PLANNING board against
+the raw read with exact-capacity bottleCompatible, but
+planningBoard reconciles sink capacity to the visible color
+total (orange sink cap15 read -> cap16 planned, visible orange
+16) — the destination sink never matched its own fresh read.
+
+Fix: identityCompatible for pre-tap matching tolerates planning
+transforms + jitter (sink capacity/layer-count jitter, same
+single color; normal bottles stay exact; pour verification
+keeps strict bottleCompatible). findByContents falls back to
+position+top-color at the planned spot. Executor escape hatch:
+identity failure x2 marks the pair suspect (excluded 6 cycles)
+so an alternative line is tried instead of looping.
+
+Regression: L186 fixture planned move src/dst identity-match
+the raw read (planDstCap=16 readDstCap=15), sink cap/layer
+jitter tolerated, wrong-color sink rejected. Solver suite
+PASS, fixture suite PASS. Retest: install
+`magicsortagent28.apk` over v0.27, resume Level 186, Start.

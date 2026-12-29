@@ -1770,6 +1770,33 @@ run {
         pp186 != null && pp186.move.to in plan186.bottles.indices &&
             !plan186.bottles[pp186.move.from].sinkOnly,
         "move=${pp186?.move}")
+    // v0.28 identity regression (relay 7401-7423): planningBoard
+    // reconciles orange sink cap15 -> cap16 (visible orange 16),
+    // exact-capacity identity then failed forever, zero taps.
+    // Pre-tap findByContents must match planned src/dst against
+    // the raw reading, incl. sink cap/layer jitter.
+    run {
+        val mv = pp186!!.move
+        val srcObj = BoardMatching.findByContents(
+            r186, plan186.bottles[mv.from], r186.bottles[mv.from])
+        val dstObj = BoardMatching.findByContents(
+            r186, plan186.bottles[mv.to], r186.bottles[mv.to])
+        check("186 identity: planned move src/dst match raw read",
+            srcObj != null && dstObj != null && srcObj !== dstObj,
+            "move=$mv src=$srcObj dst=$dstObj planDstCap=${plan186.bottles[mv.to].capacity} readDstCap=${r186.bottles[mv.to].bottle?.capacity}")
+        val sinkIdx = r186.bottles.indexOfFirst { it.bottle?.sinkOnly == true }
+        val jittered = plan186.bottles[sinkIdx].copy(
+            layers = plan186.bottles[sinkIdx].layers + 2,
+            capacity = plan186.bottles[sinkIdx].capacity + 1)
+        check("186 identity: sink cap/layer jitter tolerated",
+            BoardMatching.findByContents(r186, jittered, r186.bottles[sinkIdx]) != null,
+            "jittered cap=${jittered.capacity} layers=${jittered.layers.size}")
+        val wrongColor = jittered.copy(layers = List(jittered.layers.size) { 4 },
+            onlyColor = 4)
+        check("186 identity: wrong-color sink rejected",
+            BoardMatching.findByContents(r186, wrongColor, r186.bottles[sinkIdx]) == null,
+            "")
+    }
     // Sink capacity reconciliation (L185 endgame relay 7299):
     // sink read 12/cap15, visible light-blue total 16, whole
     // group x4 blocked by space=3. planningBoard raises cap to

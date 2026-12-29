@@ -902,21 +902,73 @@ object BoardMatching {
         return out
     }
 
-    /** Find [expected] in a fresh reading: content-compatible candidates,
-     *  nearest to [near] first. Null if none (caller replans, never guesses). */
+    /** Identity compatibility for pre-tap matching (v0.28, L186
+     *  relay 7401-7423): the PLANNING board is not the raw read —
+     *  planningBoard reconciles sink capacity to the visible color
+     *  total (orange sink cap15 read -> cap16 planned, visible
+     *  orange = 16), pins sink onlyColor, and unknowns low-conf
+     *  layers. bottleCompatible demands exact capacity, so the
+     *  destination sink NEVER matched its own fresh read: identity
+     *  check failed, replan picked the same move, loop guard
+     *  stopped the run with zero taps. Identity must tolerate
+     *  planning transforms + read jitter: sink capacity/layer-count
+     *  jitter (same single color), while normal bottles keep exact
+     *  capacity/layers. This is identity only — pour verification
+     *  keeps strict bottleCompatible. */
+    fun identityCompatible(fresh: Bottle, expected: Bottle): Boolean {
+        if (fresh.locked != expected.locked) return false
+        if (fresh.sinkOnly != expected.sinkOnly) return false
+        if (fresh.onlyColor != null && expected.onlyColor != null &&
+            fresh.onlyColor != expected.onlyColor) return false
+        if (fresh.sinkOnly) {
+            // Sink = single committed color; capacity is a
+            // fill-height estimate and planning may reconcile it
+            // upward. Match on color, tolerate cap/layer jitter.
+            val fc = fresh.layers.lastOrNull { it != UNKNOWN }
+            val ec = expected.layers.lastOrNull { it != UNKNOWN }
+            if (fc != null && ec != null && fc != ec &&
+                !Palette.idsClose(fc, ec)) return false
+            if (kotlin.math.abs(fresh.capacity - expected.capacity) > 4)
+                return false
+            if (kotlin.math.abs(fresh.layers.size - expected.layers.size) > 2)
+                return false
+            return true
+        }
+        return bottleCompatible(fresh, expected)
+    }
+
+    /** Find [expected] in a fresh reading: identity-compatible
+     *  candidates, nearest to [near] first. Fallback (v0.28): the
+     *  nearest tappable object at [near]'s position with matching
+     *  top color / sink flag — position is identity when contents
+     *  jitter; layout does not move between plan and tap. Null if
+     *  none (caller replans, never guesses across the board). */
     fun findByContents(
         reading: BoardReading,
         expected: Bottle,
         near: DetectedObject
     ): DetectedObject? {
+        fun dist2(o: DetectedObject): Float {
+            val dx = o.centerX - near.centerX; val dy = o.centerY - near.centerY
+            return dx * dx + dy * dy
+        }
         val candidates = reading.bottles.filter { obj ->
             val b = obj.bottle ?: return@filter false
-            bottleCompatible(b, expected) && obj.tappable
+            identityCompatible(b, expected) && obj.tappable
         }
-        return candidates.minByOrNull {
-            val dx = it.centerX - near.centerX; val dy = it.centerY - near.centerY
-            dx * dx + dy * dy
-        }
+        candidates.minByOrNull { dist2(it) }?.let { return it }
+        // Position fallback: same spot (within ~half bottle width),
+        // same top color (or both empty), same sink flag.
+        val tol = maxOf(near.width, 60) * 0.75f
+        return reading.bottles.filter { obj ->
+            val b = obj.bottle ?: return@filter false
+            obj.tappable && b.sinkOnly == expected.sinkOnly &&
+                b.locked == expected.locked &&
+                (b.top == expected.top ||
+                    (b.top != null && expected.top != null &&
+                        Palette.idsClose(b.top!!, expected.top!!))) &&
+                dist2(obj) <= tol * tol
+        }.minByOrNull { dist2(it) }
     }
 
     /** Row-major ordering by centerY clustering (anchor tolerance), then x.
