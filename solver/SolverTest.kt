@@ -1791,6 +1791,52 @@ fun main() {
         check("v0.47 source missing plus change is not source-missing",
             !Solver.isLiftSourceMissing(planned42, changed47,
                 planned42.bottles[0]))
+        // v0.51 (relay 30853-30917, Dec 29): lifted source bottle6
+        // [yellow,red,red,red] read merged with the rack-cabinet
+        // bottle above it as 9 layers [yellow,red,red,red,?,
+        // red,red,red,red], rest identical. "Board changed" abort
+        // + pendingReading=phantom oscillated real<->phantom into
+        // state-loop x4 and stopped a progressing board.
+        // Board = relay 30866; phantom frame = relay 30874.
+        val planned51 = Board(listOf(
+            Bottle(listOf(11, 11, 11, 11)), Bottle(),
+            Bottle(listOf(16, 16, 16, 16)),
+            Bottle(listOf(2, UNKNOWN, UNKNOWN, 4)),
+            Bottle(listOf(7, 7, 7, 7)), Bottle(listOf(3, 17)),
+            Bottle(listOf(1, 3, 3, 3)), Bottle(listOf(8, 1)),
+            Bottle(listOf(162, 2, 5, 4))))
+        val phantom51 = Board(planned51.bottles.mapIndexed { i, b ->
+            if (i == 6) Bottle(listOf(1, 3, 3, 3, UNKNOWN, 3, 3, 3, 3),
+                capacity = 9) else b })
+        check("v0.51 merged-cabinet lift frame is artifact",
+            Solver.isLiftReadArtifact(planned51, phantom51,
+                planned51.bottles[6]))
+        // Symmetric: phantom became the planned board, next tap
+        // (source bottle3, not the phantom bottle) reads real.
+        check("v0.51 phantom planned vs real frame is artifact",
+            Solver.isLiftReadArtifact(phantom51, planned51,
+                phantom51.bottles[3]))
+        // Control: real manual pour 6->1 redx3 changes two bottles.
+        val poured51 = Board(planned51.bottles.mapIndexed { i, b ->
+            when (i) { 6 -> Bottle(listOf(1))
+                1 -> Bottle(listOf(3, 3, 3)); else -> b } })
+        check("v0.51 real pour is not artifact",
+            !Solver.isLiftReadArtifact(planned51, poured51,
+                planned51.bottles[6]))
+        // Control: merged read PLUS another bottle changed is not
+        // artifact (manual move during lift must still abort).
+        val mergedPlus51 = Board(phantom51.bottles.mapIndexed { i, b ->
+            if (i == 7) Bottle(listOf(8)) else b })
+        check("v0.51 merged plus other change is not artifact",
+            !Solver.isLiftReadArtifact(planned51, mergedPlus51,
+                planned51.bottles[6]))
+        // Control: non-prefix rewrite of one bottle is not artifact.
+        val rewritten51 = Board(planned51.bottles.mapIndexed { i, b ->
+            if (i == 6) Bottle(listOf(1, 3, 4, 4, 4, 4),
+                capacity = 9) else b })
+        check("v0.51 non-prefix rewrite is not artifact",
+            !Solver.isLiftReadArtifact(planned51, rewritten51,
+                planned51.bottles[6]))
         // v0.48 (relay 26846): sealing a mixed bottle while
         // freeing the source must price far below consolidating
         // onto a non-full same-top bottle, racks still locked.

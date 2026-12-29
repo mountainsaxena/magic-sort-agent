@@ -1872,9 +1872,10 @@ class Executor(private val context: Context) {
             }
             if (srcBottle != null &&
                 Solver.isLiftReadArtifact(fresh.board, frame.board, srcBottle)) {
-                AgentBus.log("Lift frame: source reads ±1 duplicate top " +
-                    "layer, rest identical — lift read artifact (v0.42), " +
-                    "source lifted, proceeding to destination")
+                AgentBus.log("Lift frame: one bottle reads as a lift " +
+                    "artifact (duplicate top layer / merged cabinet " +
+                    "column), rest identical — source lifted " +
+                    "(v0.42/v0.51), proceeding to destination")
                 return true
             }
             AgentBus.log("Board changed since plan (manual intervention?) — " +

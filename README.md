@@ -2403,3 +2403,30 @@ Regression: SolverTest v0.49 block (5 checks: mobility dedupe,
 exposed usable vs stranded + planner pick, reveal EV, gathered
 vs spread). No bottom buttons; dead boards still stop for Sonam.
 Retest: install `magicsortagent50.apk` over v0.49, Start.
+
+## v0.51 merged-cabinet lift frame oscillation (Dec 29)
+
+Relay 30853-30917: on a progressing board (magenta + green just
+completed, racks=2), tapping source bottle6 [yellow,red,red,red]
+(bottom row under a rack cabinet) made the lift-check frame read
+that bottle merged with the cabinet bottle above it — 9 layers
+[yellow,red,red,red,?,red,red,red,red], racks 2->3, targets
+flipped. ensureSourceLifted aborted as "board changed since plan",
+set pendingReading to the phantom board, and replanned on it; the
+next source tap read the real board and aborted again. Real <->
+phantom oscillation hit state-loop x4 and stopped the agent;
+Sonam restarted it manually (relay 30918) and play resumed.
+
+Fix: Solver.isLiftReadArtifact generalized — a single bottle
+gaining/losing >=2 layers as a pure prefix extension/truncation
+while every other bottle is identical (multiset) is a merged-
+column read artifact, whichever bottle it lands on (the symmetric
+phantom-planned case had the phantom on a non-source bottle). No
+pour can do that (layers conserve; the other side changes too)
+and no rack reveal can (bottle count would change). The >=2 floor
+keeps the v0.42 wrong-color single-layer control strict; a merged
+read plus any other change still aborts as manual intervention.
+
+Regression: SolverTest v0.51 block (5 checks, exact relay
+30866/30874 boards + pour/merged-plus-change/non-prefix controls).
+Retest: install `magicsortagent51.apk` over v0.50, Start.

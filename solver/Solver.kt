@@ -225,21 +225,47 @@ object Solver {
      *  [source] is the planned source bottle. */
     fun isLiftReadArtifact(planned: Board, frame: Board, source: Bottle): Boolean {
         if (planned.bottles.size != frame.bottles.size) return false
-        val top = source.top ?: return false
-        if (top == UNKNOWN) return false
         val frameLayers = frame.bottles.map { it.layers }
             .sortedWith(compareBy({ it.size }, { it.joinToString(",") }))
-        fun matches(replacement: List<Int>): Boolean {
+        fun matches(plannedBottle: List<Int>, replacement: List<Int>): Boolean {
             val keys = planned.bottles.map { it.layers }.toMutableList()
-            if (!keys.remove(source.layers)) return false
+            if (!keys.remove(plannedBottle)) return false
             keys.add(replacement)
             return keys.sortedWith(compareBy({ it.size }, { it.joinToString(",") })) ==
                 frameLayers
         }
+        // v0.51 (relay 30853-30917, Dec 29): the lifted source
+        // (bottle6 [yellow,red,red,red], bottom row under a rack
+        // cabinet) read merged with the cabinet bottle above it:
+        // [yellow,red,red,red,?,red,red,red,red], racks 2->3,
+        // targets flipped. ensureSourceLifted aborted as "board
+        // changed", set pendingReading to the phantom board, and
+        // replanned on it; the next source tap read the real board
+        // and aborted again — oscillation into state-loop x4 and a
+        // stop on a progressing board (Sonam restarted manually).
+        // A single bottle gaining/losing >=2 layers as a pure
+        // prefix extension/truncation while every other bottle is
+        // identical cannot be a pour (layers are conserved; the
+        // other side of a pour would change too) or a rack reveal
+        // (bottle count would change) — it is a merged-column read
+        // artifact, whichever bottle it lands on. The >=2 floor
+        // keeps the v0.42 wrong-color single-layer control strict.
+        for (p in planned.bottles.map { it.layers }.distinct()) {
+            for (f in frame.bottles.map { it.layers }.distinct()) {
+                if (kotlin.math.abs(f.size - p.size) < 2) continue
+                val prefix = if (f.size > p.size)
+                    f.subList(0, p.size) == p
+                else p.subList(0, f.size) == f
+                if (prefix && matches(p, f)) return true
+            }
+        }
+        val top = source.top ?: return false
+        if (top == UNKNOWN) return false
         // Phantom extra layer on the lifted bottle, or the planned
         // board itself carried the phantom and the frame reads real.
-        return matches(source.layers + top) ||
-            (source.topGroup >= 2 && matches(source.layers.dropLast(1)))
+        return matches(source.layers, source.layers + top) ||
+            (source.topGroup >= 2 &&
+                matches(source.layers, source.layers.dropLast(1)))
     }
 
     /** v0.47 (relay 27512-27517, 27596-27605, 27648-27657,
