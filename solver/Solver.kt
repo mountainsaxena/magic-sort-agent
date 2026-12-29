@@ -66,7 +66,19 @@ data class Board(val bottles: List<Bottle>) {
     fun isGoal(): Boolean = bottles.all { it.isEmpty || it.isComplete }
     /** Canonical form for visited-set: bottle order (and empty-bottle identity) ignored. */
     fun canonical(): String = bottles.map {
-        "${it.layers.joinToString(",")}|${it.capacity}|${it.onlyColor ?: -9}|${if (it.locked) 1 else 0}|${if (it.sinkOnly) 1 else 0}|${it.keyLayer}|${it.keyColor ?: -9}|${it.unlockColor ?: -9}"
+        // v0.29 (relay 7612-7672): normalize read jitter that made
+        // the SAME board hash differently across reads, defeating
+        // history anti-loop: clay sink capacity jittered 15<->16
+        // and its tag flip-flopped pink<->none (relay 7630), and
+        // completed-bottle tag flips (v0.11) likewise. Sink
+        // capacity/tag and completed tag carry no state identity.
+        val cap = if (it.sinkOnly) 0 else it.capacity
+        val only = when {
+            it.sinkOnly -> it.layers.distinct().singleOrNull() ?: -9
+            it.isComplete -> -9
+            else -> it.onlyColor ?: -9
+        }
+        "${it.layers.joinToString(",")}|$cap|$only|${if (it.locked) 1 else 0}|${if (it.sinkOnly) 1 else 0}|${it.keyLayer}|${it.keyColor ?: -9}|${it.unlockColor ?: -9}"
     }.sorted().joinToString(";")
     override fun toString(): String = bottles.mapIndexed { i, b ->
         val tag = b.onlyColor?.let { " tag=$it" } ?: ""
@@ -881,6 +893,45 @@ object Solver {
         val safeNonSwap = viable.filter { !isEmptySwap(it) && mobilitySafe(it) }
         if (safeNonSwap.isNotEmpty())
             viable = viable.filter { !isEmptySwap(it) }
+        // v0.29 (relay 7612-7672, L186): light-blue x3 ping-pong
+        // 0->2, 2->0, 0->2. Every progress move (yellow/green/
+        // purple into the empty) was mobility/history-filtered,
+        // leaving ONLY the empty-swap viable; the reverse ban and
+        // anti-loop filters above all "yield when no alternative",
+        // resurrecting the swap-back forever. Hard bans now:
+        // reverse of last move, second consecutive swap, swap
+        // landing on a visited state, and any move landing on a
+        // visited state when it is a swap/reverse — never chosen.
+        // If that empties viable, all-die fresh progress is tried
+        // below; if none, return null (stuck) rather than shuffle.
+        // An empty-swap also must enable a NEW canonical move
+        // (e.g. freeing a normal empty from behind a tagged one);
+        // a swap whose reachable canonical results were already
+        // reachable pre-swap is zero progress and banned outright
+        // once the current state is in history (already swapped).
+        fun swapEnablesNew(m: Move): Boolean {
+            val beforeResults = legalMoves(board, allowSwap)
+                .map { apply(board, it).canonical() }.toSet()
+            val after = apply(board, m)
+            return legalMoves(after, allowSwap)
+                .any { apply(after, it).canonical() !in beforeResults &&
+                    apply(after, it).canonical() != board.canonical() }
+        }
+        fun hardBanned(m: Move): Boolean {
+            if (lastMove != null && m.from == lastMove.to &&
+                m.to == lastMove.from) return true
+            if (isEmptySwap(m)) {
+                val lastWasSwap = lastMove != null &&
+                    board.bottles[lastMove.to].isSingleColor &&
+                    board.bottles[lastMove.from].isEmpty
+                if (lastWasSwap) return true
+                if (board.canonical() in effHistory) return true
+                if (!swapEnablesNew(m) &&
+                    apply(board, m).canonical() in effHistory) return true
+            }
+            return false
+        }
+        viable = viable.filter { !hardBanned(it) }
         // All-lines-die fallback (v0.19, Level 179 fresh): every
         // first move is an immediate dead end in the model (blue
         // consolidation reveals pink, but no pink destination
@@ -894,18 +945,15 @@ object Solver {
             allDie = true
             val fresh = firstMoves.filter {
                 (it.from to it.to) !in forbidden &&
-                    apply(board, it).canonical() !in effHistory &&
-                    !(lastMove != null && it.from == lastMove.to &&
-                        it.to == lastMove.from) }
-            // v0.22: all-die ranking prefers reveal/key/consolida-
-            // tion over an empty shuffle (swapPenalty below); a
-            // swap remains only if it is the sole fresh option.
-            viable = fresh.ifEmpty {
-                val noReverse = firstMoves.filter {
-                    !(lastMove != null && it.from == lastMove.to &&
-                        it.to == lastMove.from) }
-                noReverse.ifEmpty { firstMoves }
-            }
+                    !hardBanned(it) && !isEmptySwap(it) &&
+                    apply(board, it).canonical() !in effHistory }
+            // v0.29: never resurrect a banned swap/reverse/history
+            // move as a last resort — that was the ping-pong.
+            // No fresh progress move = genuinely stuck; return
+            // null so the executor stops with the board intact
+            // (undo/manual) instead of shuffling until loop guard.
+            if (fresh.isEmpty()) return null
+            viable = fresh
         }
 
         data class State(val board: Board, val first: Move, val depth: Int,

@@ -1161,6 +1161,45 @@ fun main() {
             "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
     }
 
+    // v0.29 relay 7612-7672 L186 light-blue x3 ping-pong
+    // 0->2, 2->0, 0->2: every progress move mobility/history
+    // filtered, only empty-swap viable, reverse ban yielded.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(8, 8, 8)),                    // light-blue x3
+            Bottle(List(14) { 6 }, capacity = 15,
+                onlyColor = 6, sinkOnly = true),        // pink sink
+            Bottle(emptyList()),
+            Bottle(listOf(5, 3, 6, 1)),                 // purple red pink yellow
+            Bottle(listOf(6, 7, 7)),                    // pink green green
+            Bottle(listOf(17, 1, 5, 5), keyLayer = 1, keyColor = 6),
+            Bottle(listOf(4, 4, 4, 4))))                // blue done
+        // Canonical jitter: sink cap16 + tag flip = same state.
+        val jitter = Board(board.bottles.mapIndexed { i, b ->
+            if (i == 1) b.copy(capacity = 16, onlyColor = null) else b })
+        check("7672 canonical: sink cap/tag jitter same state",
+            jitter.canonical() == board.canonical())
+        // Simulate executor: history pre+post, lastMove passed.
+        var cur = board; val hist = HashSet<String>()
+        var last: Move? = null; val seq = ArrayList<Move>()
+        repeat(3) {
+            val pp = Solver.planProgress(cur, setOf(8, 5, 6, 4),
+                history = hist, racks = 4, lastMove = last,
+                maxDepth = 12, beamWidth = 300, maxMillis = 600)
+            if (pp == null) return@repeat
+            hist.add(cur.canonical()); seq.add(pp.move)
+            cur = Solver.apply(cur, pp.move)
+            hist.add(cur.canonical()); last = pp.move
+        }
+        check("7672 ping-pong: no reverse move in sequence",
+            seq.zipWithNext().none { (a, b) ->
+                b.from == a.to && b.to == a.from },
+            "seq=$seq")
+        check("7672 ping-pong: at most one empty-swap",
+            seq.count { it.color == 8 && it.amount == 3 } <= 1,
+            "seq=$seq")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

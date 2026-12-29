@@ -1453,3 +1453,26 @@ the raw read (planDstCap=16 readDstCap=15), sink cap/layer
 jitter tolerated, wrong-color sink rejected. Solver suite
 PASS, fixture suite PASS. Retest: install
 `magicsortagent28.apk` over v0.27, resume Level 186, Start.
+
+### v0.29: empty-swap ping-pong hard bans (Level 186 relay 7612-7672)
+
+Light-blue x3 ping-ponged 0->2, 2->0, 0->2 (moves 11-13),
+same board 4x loop-stuck. Every progress move (yellow/green/
+purple into the empty) was mobility/history-filtered, leaving
+ONLY the empty-swap viable; the reverse ban and anti-loop
+filters all "yield when no alternative", resurrecting the
+swap-back forever. Compounding: canonical() included clay
+sink capacity (jittered 15<->16) and sink tag (pink<->none,
+relay 7630), so the same board hashed differently across
+reads and history never matched.
+
+Fix: canonical() normalizes sink capacity/tag and completed
+tag. Hard bans in planProgress: reverse of last move, second
+consecutive swap, and swap from an already-visited state are
+never chosen; all-die fallback takes fresh non-swap progress
+only, else returns null (stuck, board intact) instead of
+shuffling. Regression: exact relay-7633 board simulated 3
+decisions — swap once, then purple 5->0, yellow 3->5, no
+reverse. Solver suite PASS, fixture suite PASS. Retest:
+install `magicsortagent29.apk` over v0.28, resume Level 186,
+Start.
