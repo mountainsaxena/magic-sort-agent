@@ -146,6 +146,7 @@ class Executor(private val context: Context) {
     private var cycleStartMs: Long = 0
     private var cycleReadMs: Long = 0
     private var cyclePlanMs: Long = 0
+    private var lastMovesMade = 0
 
     val isRunning get() = thread?.isAlive == true && !stopRequested
 
@@ -327,7 +328,52 @@ class Executor(private val context: Context) {
      *  dismissal dance — stop and ask Sonam to choose
      *  (manual undo / reshuffle / add bottle / restart).
      *  Always returns false (execution stops). */
+    /** v0.46: a No-Moves popup is contradictory when the last
+     *  full board had legal moves/empties or was fully sorted
+     *  (relay 20985: 2 empties + 3-move solution; 23980: all
+     *  sorted) — likely a completion/transition popup misread.
+     *  Behavior unchanged (stop, ask Sonam, tap nothing); only
+     *  the label/diagnosis is honest. */
+    private fun popupContradictsBoard(): String? {
+        val r = lastFullReading ?: return null
+        val b = r.board ?: return null
+        if (isTrueGoal(r)) return "last board was fully sorted"
+        val empties = b.bottles.count { it.isEmpty }
+        val legal = Solver.legalMoves(b).size
+        return if (empties > 0 && legal > 0)
+            "last board had $empties empty bottle(s) and " +
+                "$legal legal move(s)" else null
+    }
+
+    /** v0.46 home-screen win: HOME after moves with the last
+     *  full board sorted (or goal) is a win the game already
+     *  transitioned past (relay 24454 logged agent_stopped
+     *  "on home screen" instead of level_complete). */
+    private fun homeIsWin(): Boolean {
+        if (lastMovesMade <= 0) return false
+        val r = lastFullReading ?: return false
+        val b = r.board ?: return false
+        return isTrueGoal(r) || (b.bottles.all {
+            it.isEmpty || it.isComplete } &&
+            b.bottles.count { it.isComplete } >= 3 &&
+            r.obstacles.none { it.kind == ObjectKind.RACK })
+    }
+
     private fun handleNoMoves(where: String): Boolean {
+        popupContradictsBoard()?.let { why ->
+            AgentBus.log("Contradictory popup ($where): $why — " +
+                "likely completion/transition popup, not a dead " +
+                "board; stopping for human choice, tapping nothing")
+            RelayClient.event("popup_contradictory",
+                "No-moves popup contradicts board ($where): $why; " +
+                    "stopping for human intervention — options: " +
+                    "manual undo / reshuffle / add bottle / restart; " +
+                    "no bottom-button tap")
+            stopForHumanChoice(
+                "contradictory popup, not proven dead ($why)",
+                "popup-contradictory")
+            return false
+        }
         AgentBus.log("game_no_moves popup detected ($where) — stopping " +
             "for human intervention; never tapping Play On/coins/ad/" +
             "bottom buttons (v0.43).")
@@ -344,7 +390,7 @@ class Executor(private val context: Context) {
 
     private fun runLoop() {
         try {
-            var movesMade = 0
+            var movesMade = 0; lastMovesMade = 0
             while (!stopRequested && movesMade < 200) {
                 waitIfPaused()
                 if (stopRequested) break
@@ -409,6 +455,12 @@ class Executor(private val context: Context) {
                 }
                 when (reading.screen) {
                     ScreenKind.HOME -> {
+                        if (homeIsWin()) {
+                            AgentBus.log("Level solved 🎉 ($lastMovesMade moves, home-screen transition)")
+                            RelayClient.event("level_complete",
+                                "level solved in $lastMovesMade moves (home-screen transition)")
+                            return
+                        }
                         if (!AgentBus.armedStartFromHome) {
                             stop("on home screen, not in a level — not tapping (arm start-from-home to allow Level tap)")
                             return
@@ -1083,7 +1135,19 @@ class Executor(private val context: Context) {
                         } else return
                     }
                     if (after.screen == ScreenKind.HOME) {
-                        AgentBus.log("Back on home screen after $move (level complete or exit) — stopping")
+                        // v0.46: expected board sorted/goal, or
+                        // last full board sorted => win, not exit.
+                        val sorted = expectedAfter.bottles.all {
+                            it.isEmpty || it.isComplete } &&
+                            expectedAfter.bottles.count {
+                                it.isComplete } >= 3
+                        if (sorted || homeIsWin()) {
+                            val n = movesMade + 1
+                            AgentBus.log("Level solved 🎉 ($n moves, home-screen transition)")
+                            RelayClient.event("level_complete",
+                                "level solved in $n moves (home-screen transition)")
+                        } else AgentBus.log(
+                            "Back on home screen after $move (exit, board not sorted) — stopping")
                         return
                     }
                     if (after.screen != ScreenKind.BOARD || after.board == null ||
@@ -1106,7 +1170,7 @@ class Executor(private val context: Context) {
                     when (decision ?: BoardMatching.AfterPour.STOP_UNREADABLE) {
                         BoardMatching.AfterPour.VERIFIED,
                         BoardMatching.AfterPour.REFINEMENT -> {
-                            movesMade++
+                            movesMade++; lastMovesMade = movesMade
                             recentMoves.add(Triple(move.from, move.to, move.color))
                             if (recentMoves.size > 24) recentMoves.removeAt(0)
                             // Refinement boards count toward loop

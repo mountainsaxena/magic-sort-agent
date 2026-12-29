@@ -1443,6 +1443,17 @@ object BoardTotalGuard {
         private var racksBeforeIncrease = -1
         private var unexplainedCount = -1
         private var unexplainedReads = 0
+        // v0.46 oscillation damping (relay 25323): reads toggled
+        // 14 bottles/racks=1 <-> 15/racks=0; each FULL read reset
+        // the pending streak and each higher read reset the
+        // heal-down streak, so neither side ever confirmed and
+        // every plan aborted "board changed" into the loop guard.
+        // Sightings now accumulate across interleaved reads of
+        // the other count, but interleaving raises the bar
+        // (pending 2->3, heal-down 3->4) so a single phantom
+        // frame still cannot flip the total.
+        private var pendingInterleaved = false
+        private var lowerInterleaved = false
 
         fun reset() {
             knownTotal = -1; knownCompleted = 0; knownRacks = -1
@@ -1450,6 +1461,7 @@ object BoardTotalGuard {
             lowerCount = -1; lowerReads = 0
             racksBeforeIncrease = -1
             unexplainedCount = -1; unexplainedReads = 0
+            pendingInterleaved = false; lowerInterleaved = false
         }
 
         /** Feed one BOARD read; returns verdict. Acceptable
@@ -1476,7 +1488,10 @@ object BoardTotalGuard {
                 return Verdict.ESTABLISH
             }
             if (count < knownTotal) {
-                pendingCount = -1; pendingReads = 0
+                if (pendingCount <= knownTotal) {
+                    pendingCount = -1; pendingReads = 0
+                    pendingInterleaved = false
+                }
                 unexplainedCount = -1; unexplainedReads = 0
                 // Heal-down: consistent lower count, racks unchanged
                 // from the accepted state => the raise was phantom
@@ -1484,23 +1499,28 @@ object BoardTotalGuard {
                 if (racksRead == knownRacks ||
                     racksRead == racksBeforeIncrease) {
                     if (count == lowerCount) lowerReads++
-                    else { lowerCount = count; lowerReads = 1 }
-                    if (lowerReads >= 3) {
+                    else { lowerCount = count; lowerReads = 1
+                        lowerInterleaved = false }
+                    if (lowerReads >= if (lowerInterleaved) 4 else 3) {
                         knownTotal = count
                         knownRacks = racksRead
                         racksBeforeIncrease = -1
                         knownCompleted = minOf(knownCompleted, completed)
                         lowerCount = -1; lowerReads = 0
+                        lowerInterleaved = false
                         return Verdict.HEALED_DOWN
                     }
                 } else { lowerCount = -1; lowerReads = 0 }
                 return Verdict.INCOMPLETE_DROP
             }
-            lowerCount = -1; lowerReads = 0
             if (completed < knownCompleted)
                 return Verdict.COMPLETED_REGRESSION
             if (count == knownTotal) {
-                pendingCount = -1; pendingReads = 0
+                if (pendingCount > knownTotal) pendingInterleaved = true
+                else { pendingCount = -1; pendingReads = 0 }
+                if (lowerCount in 0 until knownTotal)
+                    lowerInterleaved = true
+                else { lowerCount = -1; lowerReads = 0 }
                 unexplainedCount = -1; unexplainedReads = 0
                 knownCompleted = maxOf(knownCompleted, completed)
                 knownRacks = racksRead
@@ -1530,13 +1550,16 @@ object BoardTotalGuard {
             }
             unexplainedCount = -1; unexplainedReads = 0
             if (count == pendingCount) pendingReads++
-            else { pendingCount = count; pendingReads = 1 }
-            if (pendingReads < 2) return Verdict.PENDING_INCREASE
+            else { pendingCount = count; pendingReads = 1
+                pendingInterleaved = false }
+            if (pendingReads < if (pendingInterleaved) 3 else 2)
+                return Verdict.PENDING_INCREASE
             racksBeforeIncrease = knownRacks
             knownTotal = count
             knownCompleted = maxOf(knownCompleted, completed)
             knownRacks = racksRead
             pendingCount = -1; pendingReads = 0
+            pendingInterleaved = false
             return Verdict.PHASE_INCREASE
         }
     }

@@ -1310,6 +1310,32 @@ fun main(args: Array<String>) {
                 t.assess(11, 1, 0, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
                 t.assess(11, 1, 0, false) == BoardTotalGuard.Verdict.ESTABLISH &&
                 t.knownTotal == 11)
+        // v0.46 oscillation (relay 25323): 14/racks1 <-> 15/racks0
+        // alternating must eventually confirm one side instead of
+        // resetting both streaks forever. Higher side needs 3
+        // interleaved sightings; heal-down needs 4.
+        val o = BoardTotalGuard.Tracker()
+        o.assess(14, 0, 1, false); o.assess(14, 0, 1, false)
+        check("v046 oscillation establish 14/racks1",
+            o.assess(14, 0, 1, false) == BoardTotalGuard.Verdict.ESTABLISH)
+        check("v046 oscillation 15,14,15,14 still pending/full",
+            o.assess(15, 0, 0, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                o.assess(14, 0, 1, false) == BoardTotalGuard.Verdict.FULL &&
+                o.assess(15, 0, 0, false) == BoardTotalGuard.Verdict.PENDING_INCREASE &&
+                o.assess(14, 0, 1, false) == BoardTotalGuard.Verdict.FULL &&
+                o.knownTotal == 14)
+        check("v046 oscillation 3rd interleaved 15 confirms phase",
+            o.assess(15, 0, 0, false) == BoardTotalGuard.Verdict.PHASE_INCREASE &&
+                o.knownTotal == 15)
+        check("v046 oscillation heal-down needs 4 interleaved 14s",
+            o.assess(14, 0, 1, false) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                o.assess(15, 0, 0, false) == BoardTotalGuard.Verdict.FULL &&
+                o.assess(14, 0, 1, false) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                o.assess(15, 0, 0, false) == BoardTotalGuard.Verdict.FULL &&
+                o.assess(14, 0, 1, false) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                o.knownTotal == 15 &&
+                o.assess(14, 0, 1, false) == BoardTotalGuard.Verdict.HEALED_DOWN &&
+                o.knownTotal == 14)
         ColorRegistry.reset()
     }
 
@@ -1407,6 +1433,9 @@ fun main(args: Array<String>) {
                 !exec.contains("RescueKind") &&
                 !exec.contains("detectRescueButtons") &&
                 !exec.contains("chooseShuffleBottle"))
+        check("v046 contradictory popup + home win in executor",
+            exec.contains("popup_contradictory") &&
+                exec.contains("home-screen transition"))
         check("v043 dead board stops for human choice with options",
             exec.contains("HUMAN INTERVENTION NEEDED") &&
                 exec.contains("manual undo / reshuffle /") &&

@@ -2266,3 +2266,33 @@ Retest: install `magicsortagent45.apk` over v0.44, Start — on a
 sack board, a pour exposing the sack-target color with its
 completion next should win over consolidations that unlock
 nothing, and the log should say "exposes sack-target color".
+
+## v0.46: last-games review — oscillation, popup label, home win (Dec 29)
+
+Review of v0.43–45 games (relay 20429–25930). Ranked findings:
+1. Phantom rack/total oscillation 14/racks=1 <-> 15/racks=0
+   (relay 25323) loop-stopped a playable board. FIXED:
+   BoardTotalGuard sightings accumulate across interleaved reads
+   of the other count, with a raised bar (pending 2->3,
+   heal-down 3->4) so one phantom frame cannot flip the total.
+2. False "game_no_moves" label on completion/transition popups
+   (relay 20985 board had 2 empties + solution; 23980 fully
+   sorted). FIXED label only: popup_contradictory event +
+   honest stop reason; behavior unchanged (stop, ask Sonam,
+   tap nothing — bottom buttons still never tapped).
+3. Home-screen win logged agent_stopped (relay 24454). FIXED:
+   HOME after moves with sorted/goal board emits level_complete
+   (main loop and after-pour paths).
+4. Reveal-gamble terminal stops (08:45/08:47): Sonam has not
+   chosen pour-vs-ask — kept stop/ask, dying move not poured.
+5. Speed: verify polls/consensus sleeps are bounded by the
+   650ms screenshot cache; shortening risks animation misreads
+   (v0.12 lesson) — deferred, no safe change.
+6. Tag-trial loop (v0.44) and sack-unlock line (v0.45) already
+   fixed; no recurrence in reviewed window.
+
+Regression: FixtureTest v0.46 oscillation sequence (14<->15
+confirms phase on 3rd interleaved sighting, heal-down on 4th)
++ executor source guard for popup_contradictory/home win.
+Suites: solver 183 PASS, fixture 348 PASS. Retest: install
+`magicsortagent46.apk` over v0.45, Start.
