@@ -1721,6 +1721,42 @@ fun main() {
             !Solver.isStructurallyDead(pending))
     }
 
+    run {
+        // v0.42 (relay 20083-20128, Dec 29): lift-check frame read
+        // the lifted source bottle0 [brown,red,red] as
+        // [brown,red,red,red] — phantom duplicate top layer, rest
+        // identical. Aborting as "board changed" oscillated into
+        // state-loop x4 + 1500-coin extreme rescue.
+        // Ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6
+        // green7 light-blue8 slate16 forest17.
+        val planned42 = Board(listOf(
+            Bottle(listOf(0, 3, 3)), Bottle(),
+            Bottle(listOf(8, 2, 8, 2)), Bottle(listOf(17, 17, 17, 17)),
+            Bottle(listOf(3, 3, 8, 8)), Bottle(listOf(UNKNOWN, 7, 7, 7)),
+            Bottle(listOf(5, 5, 5)), Bottle(listOf(7, 5, 2, 2)),
+            Bottle(listOf(0, 0)), Bottle(listOf(16, 16, 16, 16)),
+            Bottle(listOf(1, 1, 1, 1)), Bottle(listOf(4, 4, 4, 4)),
+            Bottle(listOf(6, 6, 6, 6))))
+        val phantom42 = Board(planned42.bottles.mapIndexed { i, b ->
+            if (i == 0) Bottle(listOf(0, 3, 3, 3)) else b })
+        check("v0.42 phantom extra top layer is lift artifact",
+            Solver.isLiftReadArtifact(planned42, phantom42, planned42.bottles[0]))
+        check("v0.42 planned-phantom vs real frame is lift artifact",
+            Solver.isLiftReadArtifact(phantom42, planned42, phantom42.bottles[0]))
+        check("v0.42 identical frame is not artifact",
+            !Solver.isLiftReadArtifact(planned42, planned42, planned42.bottles[0]))
+        // Control: a real manual pour 0->1 redx2 changes two bottles.
+        val poured42 = Board(planned42.bottles.mapIndexed { i, b ->
+            when (i) { 0 -> Bottle(listOf(0)); 1 -> Bottle(listOf(3, 3)); else -> b } })
+        check("v0.42 real pour is not artifact",
+            !Solver.isLiftReadArtifact(planned42, poured42, planned42.bottles[0]))
+        // Control: extra layer of a different color is not artifact.
+        val wrongColor42 = Board(planned42.bottles.mapIndexed { i, b ->
+            if (i == 0) Bottle(listOf(0, 3, 3, 2)) else b })
+        check("v0.42 wrong-color extra layer is not artifact",
+            !Solver.isLiftReadArtifact(planned42, wrongColor42, planned42.bottles[0]))
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

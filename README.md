@@ -2137,3 +2137,38 @@ and no UNDO spend after a forced pour. Note: the board as
 left (post-reshuffle, ADD_BOTTLE tap no-change) likely needs
 a manual extra bottle / restart; v0.41 prevents the wasted
 progress pour + undo replay, it cannot revive that board.
+
+## v0.42: lift-frame phantom layer (relay 20089-20233, Dec 29)
+
+Mid-level board (13 bottles, 5 completed, 1 empty, 1 hidden
+layer) was progressing — move 13 verified — then the planned
+pour 0->1 redx2 into the empty bottle looped: the lift-check
+frame read the lifted source as [brown,red,red,red] (phantom
+extra top layer duplicating the top color), `ensureSourceLifted`
+called it "board changed since plan", cleared selection, and
+replanned on the phantom board (redx3); the next tap read the
+real bottle (redx2) and aborted again. Oscillation hit
+state-loop x4 and extreme rescue spent UNDO 300 + RESHUFFLE 300
++ ADD_BOTTLE 900 on a solvable, progressing board. Same phantom
+seen on bottle2 (+light-blue top, relay 20210). Agent later
+stopped 20233 on an unknown screen (bottle count 0) after the
+2->1 pour — screen not identified from relay alone.
+
+Fix: `Solver.isLiftReadArtifact(planned, frame, source)` — a
+real pour conserves layers, so if the only difference from the
+planned board is the source bottle gaining/losing exactly one
+duplicate top layer (every other bottle's layers identical as a
+multiset), it is a lift read artifact: the source is lifted and
+the executor proceeds straight to the destination tap instead of
+aborting/replanning on the phantom board. Pour verification
+still requires an actual board change; guardrails unchanged.
+
+Regression (SolverTest): exact relay-20083 board — phantom frame
+and planned-phantom/real-frame both artifacts; controls:
+identical frame, real pour 0->1, wrong-color extra layer are
+not. Suites: solver 178 PASS, fixture 350 PASS (one
+timing-sensitive fixture failure on the first run, passed on
+rerun). Retest: install `magicsortagent42.apk` over v0.41,
+Start, resume board if still open — expect the "lift read
+artifact (v0.42)" log and the pour into the empty bottle to go
+through instead of the board-changed loop / rescue spend.

@@ -2035,6 +2035,22 @@ class Executor(private val context: Context) {
         }
         if (fresh.board != null &&
             frame.board.canonical() != fresh.board.canonical()) {
+            // v0.42 (relay 20089-20128): lifted source reading
+            // ±1 duplicate top layer with every other bottle
+            // identical is a lift read artifact, not a manual
+            // board change — aborting/replanning on the phantom
+            // board oscillated into state-loop x4 and a 1500-coin
+            // extreme rescue. Source is lifted; proceed straight
+            // to the destination tap (verify still requires an
+            // actual board change after the pour).
+            val srcBottle = srcObj.bottle
+            if (srcBottle != null &&
+                Solver.isLiftReadArtifact(fresh.board, frame.board, srcBottle)) {
+                AgentBus.log("Lift frame: source reads ±1 duplicate top " +
+                    "layer, rest identical — lift read artifact (v0.42), " +
+                    "source lifted, proceeding to destination")
+                return true
+            }
             AgentBus.log("Board changed since plan (manual intervention?) — " +
                 "clearing selection, replanning fresh")
             liftedBottle(fresh, frame)?.let {

@@ -207,6 +207,41 @@ object Solver {
 
     fun replay(board: Board, moves: List<Move>): Board = moves.fold(board) { b, m -> apply(b, m) }
 
+    /** v0.42 (relay 20089-20128, Dec 29): the lift-check frame
+     *  after tapping the source sometimes reads the LIFTED bottle
+     *  with one phantom extra top layer duplicating its top color
+     *  (bottle0 [brown,red,red] -> [brown,red,red,red]; bottle2
+     *  [light-blue,orange,light-blue] -> +light-blue on top).
+     *  ensureSourceLifted called that "board changed since plan",
+     *  cleared selection, and replanned on the phantom board —
+     *  next tap lowered/read the real bottle, aborting again.
+     *  The oscillation hit state-loop x4 and extreme rescue spent
+     *  UNDO 300 + RESHUFFLE 300 + ADD_BOTTLE 900 on a progressing
+     *  board. A real pour conserves layers: if the ONLY difference
+     *  from the planned board is the source bottle gaining/losing
+     *  exactly one duplicate top layer (every other bottle's layers
+     *  identical as a multiset), no pour or manual move can explain
+     *  it — it is a lift read artifact, and the source is lifted.
+     *  [source] is the planned source bottle. */
+    fun isLiftReadArtifact(planned: Board, frame: Board, source: Bottle): Boolean {
+        if (planned.bottles.size != frame.bottles.size) return false
+        val top = source.top ?: return false
+        if (top == UNKNOWN) return false
+        val frameLayers = frame.bottles.map { it.layers }
+            .sortedWith(compareBy({ it.size }, { it.joinToString(",") }))
+        fun matches(replacement: List<Int>): Boolean {
+            val keys = planned.bottles.map { it.layers }.toMutableList()
+            if (!keys.remove(source.layers)) return false
+            keys.add(replacement)
+            return keys.sortedWith(compareBy({ it.size }, { it.joinToString(",") })) ==
+                frameLayers
+        }
+        // Phantom extra layer on the lifted bottle, or the planned
+        // board itself carried the phantom and the frame reads real.
+        return matches(source.layers + top) ||
+            (source.topGroup >= 2 && matches(source.layers.dropLast(1)))
+    }
+
     /**
      * Admissible heuristic: excess color segments. Goal has one segment per
      * color; a single pour can reduce total segments by at most one.
