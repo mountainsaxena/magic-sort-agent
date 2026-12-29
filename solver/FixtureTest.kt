@@ -1157,6 +1157,22 @@ fun main(args: Array<String>) {
         LayerSanitizer.sanitize(
             listOf(UNKNOWN) + List(8) { Palette.PURPLE }, sinkOnly = true) ==
             List(9) { Palette.PURPLE })
+    // v0.48 (relay 28675-28723): phantom amber band atop the orange
+    // clay sink read as a yellow top layer; planner tapped illegal
+    // yellow pours into the sink. Sink is single-color: strict-
+    // majority color wins every layer. Orange id=2 (no const).
+    check("v0.48 sanitize clay phantom yellow top reads orange",
+        LayerSanitizer.sanitize(
+            List(12) { 2 } + Palette.YELLOW, sinkOnly = true) ==
+            List(13) { 2 })
+    check("v0.48 sanitize clay tie left untouched",
+        LayerSanitizer.sanitize(
+            listOf(2, 2, Palette.YELLOW, Palette.YELLOW),
+            sinkOnly = true) ==
+            listOf(2, 2, Palette.YELLOW, Palette.YELLOW))
+    check("v0.48 sanitize non-sink mixed layers untouched",
+        LayerSanitizer.sanitize(List(3) { 2 } + Palette.YELLOW) ==
+            List(3) { 2 } + Palette.YELLOW)
 
     // ---- v0.16: Level 177 (relay 1542-1601) ----
     // Wooden cabinets with purple/pink padlocks, purple key glyph in

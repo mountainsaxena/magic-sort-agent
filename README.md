@@ -2323,3 +2323,25 @@ Regression: SolverTest v0.47 block (4 checks). Suites: solver
 empty-destination pours should log "source undetected while raised
 … source lifted (v0.47)" and pour without the ~10s stall or the
 manual-intervention abort.
+
+## v0.48: clay-sink phantom top + seal pricing (Dec 29)
+
+Relay 28675-28723: the orange clay sink read [orange x12, yellow] —
+a phantom amber band above the surface (rgb 251,147,20, score 33 vs
+0 for every real layer) classified yellow. The planner tapped illegal
+yellow pours into the sink (2->10 x3, 8->10, all no-change) until a
+re-read dropped the phantom; the board then proved genuinely dead
+and the agent stopped without tapping bottom buttons. Fix:
+`LayerSanitizer` enforces the sink single-color invariant — when one
+known color is the strict majority of a sink's known layers, every
+layer reads as that color; a tie is left untouched.
+
+Also relay 26846: the planner sealed mixed bottles twice because
+freeing the source outscored the seal. Seal state price raised
+(260+150/buried -> 420+220, x2.0 with no empty; frozen exempt),
+frees-discount reduced (0.35 -> 0.7 with locked bottles, else 0.5),
+near-seal pricing extended to one-empty boards.
+
+Regression: FixtureTest v0.48 sanitizer checks (3) + SolverTest
+v0.48 seal checks (2). Suites: solver 189 PASS, fixture 351 PASS.
+Retest: install `magicsortagent48.apk` over v0.47, Start.

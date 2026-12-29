@@ -682,12 +682,21 @@ object Solver {
             // empty. (Transition penalty in transitionAdjustment
             // is the heavy first-move pricing; this state term
             // also rewards lines that OPEN a sealed bottle.)
-            if (b.free == 0 && !b.sinkOnly && b.topGroup in 1 until b.layers.size) {
+            if (b.free == 0 && !b.sinkOnly &&
+                    b.topGroup in 1 until b.layers.size) {
                 val buried = b.layers.dropLast(b.topGroup)
                     .filter { it != UNKNOWN }.distinct().size
                 if (buried > 0)
-                    score -= (260.0 + 150.0 * buried) *
-                        if (emptyCount == 0) 1.7 else 1.0
+                    // v0.48 (relay 26846): planner sealed mixed
+                    // bottles twice (moves 1/7) because freeing
+                    // outscored the seal; state price raised.
+                    // Frozen boards keep old price: heavier
+                    // price broke L200 thaw-first planning.
+                    score -= if (board.bottles.any { it.frozen })
+                        (260.0 + 150.0 * buried) *
+                            if (emptyCount == 0) 1.7 else 1.0
+                    else (420.0 + 220.0 * buried) *
+                        if (emptyCount == 0) 2.0 else 1.0
             }
         }
         val empties = unlocked.count { it.isEmpty }
@@ -906,11 +915,21 @@ object Solver {
                         (o.free > dstAfter.topGroup ||
                             o.layers.all { it == move.color })))
             }
-            if (cleanReopen) p *= 0.35
+            // v0.48: frees-discount was 0.35 flat — the freed
+            // empty is the sole working space and gets spent
+            // before the seal reopens, esp. with racks/locked
+            // bottles still to unlock (relay 26846 moves 1/7).
+            if (cleanReopen) p *= when {
+                before.bottles.any { it.frozen } -> 0.35
+                before.bottles.any { it.locked } -> 0.7
+                else -> 0.5 }
             if (reveals) p *= 0.6
             adj -= p
         } else if (dstAfter.free == 1 && !completes && !dstBefore.sinkOnly &&
-                emptiesBefore == 0 && dstAfter.topGroup in 1 until dstAfter.layers.size) {
+                (emptiesBefore == 0 ||
+                    (emptiesBefore == 1 &&
+                        before.bottles.none { it.frozen })) &&
+                dstAfter.topGroup in 1 until dstAfter.layers.size) {
             // Near-seal (v0.31): leaving a mixed bottle one layer
             // from full on a no-empty board spends its escape
             // space; the next matching pour seals it. Smaller

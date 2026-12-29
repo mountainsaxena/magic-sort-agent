@@ -1791,6 +1791,28 @@ fun main() {
         check("v0.47 source missing plus change is not source-missing",
             !Solver.isLiftSourceMissing(planned42, changed47,
                 planned42.bottles[0]))
+        // v0.48 (relay 26846): sealing a mixed bottle while
+        // freeing the source must price far below consolidating
+        // onto a non-full same-top bottle, racks still locked.
+        // green7 yellow1 pink6; dst0 [7,1,7] top7 free1,
+        // src1 [7] frees, alt2 [7,7] non-full, locked sack.
+        val seal48 = Board(listOf(
+            Bottle(listOf(7, 1, 7)), Bottle(listOf(7)),
+            Bottle(listOf(7, 7)), Bottle(listOf(6, 6, 6)),
+            Bottle(listOf(-1, -1, -1, -1), locked = true,
+                unlockColor = 6)))
+        val sealMove48 = Move(1, 0, 1, 7)
+        val altMove48 = Move(1, 2, 1, 7)
+        val sealAdj48 = Solver.transitionAdjustment(seal48,
+            sealMove48, Solver.apply(seal48, sealMove48))
+        val altAdj48 = Solver.transitionAdjustment(seal48,
+            altMove48, Solver.apply(seal48, altMove48))
+        check("v0.48 seal+free << non-full consolidation (racks)",
+            sealAdj48 < altAdj48 - 700.0,
+            "seal=$sealAdj48 alt=$altAdj48")
+        check("v0.48 full mixed state priced heavily",
+            Solver.boardScore(Solver.apply(seal48, sealMove48)) <
+                Solver.boardScore(Solver.apply(seal48, altMove48)) - 300.0)
     }
 
     run {

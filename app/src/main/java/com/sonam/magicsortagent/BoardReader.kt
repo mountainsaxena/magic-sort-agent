@@ -1138,7 +1138,26 @@ object BoardMatching {
 object LayerSanitizer {
     fun sanitize(layers: List<Int>, sinkOnly: Boolean = false): List<Int> {
         val known = layers.lastOrNull { it != UNKNOWN } ?: return layers
-        if (sinkOnly) return layers.map { if (it == UNKNOWN) known else it }
+        if (sinkOnly) {
+            // v0.48 (relay 28675-28723): a clay sink is single-color
+            // by construction (prefilled one color, pour-in only,
+            // matching top only), yet the orange sink read
+            // [orange x12, yellow] — a phantom amber band above the
+            // surface (rgb 251,147,20, score 33 vs 0 for every real
+            // layer) classified yellow. The planner then tapped
+            // illegal yellow pours into it (2->10 x3, 8->10, all
+            // no-change) until a re-read dropped the phantom.
+            // Enforce the invariant: when one known color is the
+            // strict majority of known layers, every layer reads as
+            // that color. A tie (no majority) is left untouched —
+            // genuine ambiguity, not a phantom band.
+            val knownLayers = layers.filter { it != UNKNOWN }
+            val (modal, modalCount) = knownLayers.groupingBy { it }
+                .eachCount().maxByOrNull { it.value }!!
+            return if (modalCount * 2 > knownLayers.size)
+                List(layers.size) { modal }
+            else layers.map { if (it == UNKNOWN) known else it }
+        }
         val highestKnown = layers.indexOfLast { it != UNKNOWN }
         return layers.take(highestKnown + 1)
     }
