@@ -1451,6 +1451,98 @@ fun main() {
                 Bottle(listOf(1, 1, 1, 1)), Bottle(emptyList())))) == null)
     }
 
+    // v0.37 destination-blocked endgame rescue (relay 16356).
+    // Colors: Y=0 R=1 B=2 O=3 Br=4 P=5 Sl=6 Pk=7 M=8 LB=9 F=10.
+    // Final dead board (bottom->top); exact NoSolution.
+    run {
+        fun relayBoard(b4: Bottle, b5: Bottle, b12: Bottle) = Board(listOf(
+            Bottle(listOf(0, 1, 1)), Bottle(listOf(2, 2, 2, 2)),
+            Bottle(listOf(3, 4, 3, 5)), Bottle(listOf(5, 0, 6, 7)),
+            b4, b5,
+            Bottle(listOf(8, 8, 8, 8)), Bottle(listOf(0, 4, 4, 4)),
+            Bottle(listOf(9, 9, 9)), Bottle(listOf(7, 7, 6, 6)),
+            Bottle(listOf(7, 1, 1)), Bottle(listOf(9, 10, 0, 3)),
+            b12))
+        val dead = relayBoard(Bottle(listOf(5, 5)),
+            Bottle(listOf(6, 3)), Bottle(listOf(10, 10, 10)))
+        check("v0.37 relay16356 dead board: exact NoSolution",
+            Solver.solve(dead) is SolveResult.NoSolution)
+        // Board before move 20 (reverse 5->4 purple, 4->12 forest
+        // x3): solvable, exact first move 2->5 purple into bottle5.
+        val pre20 = relayBoard(Bottle(listOf(5, 10, 10, 10)),
+            Bottle(listOf(6, 3, 5)), Bottle())
+        val pre20Solve = Solver.solve(pre20)
+        check("v0.37 pre-move20 board: exact Solved, first 2->5",
+            pre20Solve is SolveResult.Solved &&
+                pre20Solve.moves.firstOrNull() == Move(2, 5, 1, 5),
+            "result=$pre20Solve")
+        check("v0.37 spendsLastEmpty: 4->12 forest true, 2->5 false",
+            Solver.spendsLastEmptyNonCompleting(pre20, Move(4, 12, 3, 10)) &&
+                !Solver.spendsLastEmptyNonCompleting(pre20, Move(2, 5, 1, 5)))
+        // Bottle 5 destination-blocked in the model, both variants:
+        // (a) tag=slate misread (slate present in contents, so the
+        // old tagSoftReason never fired); (b) capacity read as 3.
+        val variants = listOf(
+            "tag=slate" to relayBoard(Bottle(listOf(5, 10, 10, 10)),
+                Bottle(listOf(6, 3, 5), onlyColor = 6), Bottle()),
+            "capacity=3" to relayBoard(Bottle(listOf(5, 10, 10, 10)),
+                Bottle(listOf(6, 3, 5), capacity = 3), Bottle()))
+        for ((name, hard) in variants) {
+            val pp = Solver.planProgress(hard)
+            check("v0.37 hard planner ($name): chosen move is dying " +
+                    "(last-empty spend or all-lines-die)",
+                pp != null &&
+                    (Solver.spendsLastEmptyNonCompleting(hard, pp.move) ||
+                        pp.allLinesDie),
+                "chosen=${pp?.move} allLinesDie=${pp?.allLinesDie}")
+            val trial = Solver.relaxedDestinationTrial(hard)
+            check("v0.37 relaxed trial ($name): accepts 2->5 into " +
+                    "blocked bottle 5, exact surviving line",
+                trial != null && trial.move == Move(2, 5, 1, 5) &&
+                    trial.blockedBottle == 5 && trial.exact &&
+                    trial.blockedReason.contains("bottle 5"),
+                "trial=$trial")
+            // A rejected trial is learned/excluded: with the pair
+            // forbidden (suspect pair), no trial is re-proposed.
+            check("v0.37 relaxed trial ($name): forbidden pair, no retry",
+                Solver.relaxedDestinationTrial(hard,
+                    forbidden = setOf(2 to 5)) == null)
+        }
+        // Genuinely dead board with a real tag: relaxed line also
+        // dies (exact NoSolution), acceptance gate holds — no trial.
+        val deadTagged = relayBoard(Bottle(listOf(5, 5)),
+            Bottle(listOf(6, 3), onlyColor = 6), Bottle(listOf(10, 10, 10)))
+        check("v0.37 dead+real tag: relaxed exact NoSolution",
+            Solver.solve(Solver.relaxedDestinationBoard(deadTagged))
+                is SolveResult.NoSolution)
+        check("v0.37 dead+real tag: no relaxed trial",
+            Solver.relaxedDestinationTrial(deadTagged) == null)
+        // Irrelevant tag elsewhere: relaxed first move (2->5) does
+        // not pour into a blocked bottle — no trial.
+        val irrelevantTag = Board(pre20.bottles.mapIndexed { i, b ->
+            if (i == 0) b.copy(onlyColor = 0) else b })
+        check("v0.37 irrelevant tag: no relaxed trial",
+            Solver.relaxedDestinationTrial(irrelevantTag) == null)
+        // Relaxation scope: sink tag/capacity pinned, tall capacity
+        // kept, locked untouched; normal tag dropped, cap<4 -> 4.
+        val scope = Solver.relaxedDestinationBoard(Board(listOf(
+            Bottle(listOf(1, 1), capacity = 16, onlyColor = 1,
+                sinkOnly = true),
+            Bottle(listOf(2, 2), capacity = 6),
+            Bottle(listOf(3), capacity = 3, onlyColor = 4, locked = true),
+            Bottle(listOf(5, 6, 5), capacity = 3, onlyColor = 6),
+            Bottle(listOf(7), frozen = true))))
+        check("v0.37 relaxed scope: sink/tall/locked kept, tag+cap relaxed",
+            scope.bottles[0].onlyColor == 1 &&
+                scope.bottles[0].capacity == 16 &&
+                scope.bottles[1].capacity == 6 &&
+                scope.bottles[2].onlyColor == 4 &&
+                scope.bottles[2].capacity == 3 &&
+                scope.bottles[3].onlyColor == null &&
+                scope.bottles[3].capacity == 4 &&
+                scope.bottles[4].frozen)
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

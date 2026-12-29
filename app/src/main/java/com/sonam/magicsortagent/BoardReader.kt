@@ -1310,9 +1310,9 @@ object BoardConsensus {
     /** [softTags] (v0.31): also drop low-confidence tags.
      *  Inconsistent tags are ALWAYS softened (misread signature
      *  above); low-confidence-but-consistent tags stay hard in
-     *  normal planning and soften only in the executor's
-     *  no-progress fallback, where the alternative is stuck /
-     *  extreme rescue and a rejected pour is harmless. */
+     *  normal planning. v0.37: the executor's fallback is the
+     *  relaxed-destination trial (Solver.relaxedDestinationTrial);
+     *  [softTags] is retained for fixture tests. */
     fun planningBoard(reading: BoardReading, softTags: Boolean = false): Board {
         val board = reading.board ?: return Board(emptyList())
         // Sink capacity reconciliation (v0.27, L185 endgame relay
@@ -1405,14 +1405,12 @@ object BoardTotalGuard {
         v == Verdict.ESTABLISH || v == Verdict.FULL ||
             v == Verdict.PHASE_INCREASE || v == Verdict.HEALED_DOWN
 
-    /** v0.36 (relay 14516-14547): extreme rescue may never spend
-     *  on a board where this session has made zero verified
-     *  moves. A proven-dead FIRST board is far more likely a
+    /** v0.36 (relay 14516-14547): a proven-dead FIRST board
+     *  (zero verified moves this session) is far more likely a
      *  truncated/misread establish (top row only, 6 of 11) than a
-     *  genuinely dead fresh level, and undo/+bottle cannot fix a
-     *  misread — they only burn inventory/coins. Caller resets
-     *  the total and re-reads instead; rescue re-arms once a
-     *  real pour has verified on the established board. */
+     *  genuinely dead fresh level. Caller resets the total and
+     *  re-reads instead of stopping. (v0.37: no booster spend
+     *  exists to gate; predicate retained for fixture tests.) */
     fun rescueAllowed(movesMadeThisSession: Int): Boolean =
         movesMadeThisSession > 0
 
@@ -1667,11 +1665,12 @@ class BoardReader(private val cal: Calibration = Calibration()) {
     /** Level-button center as fractions, for armed start-from-home only. */
     fun levelButtonCenter(w: Int, h: Int): Pair<Float, Float> = (w * 0.50f) to (h * 0.80f)
 
-    // ---------- extreme-rescue buttons (v0.31) ----------
+    // ---------- booster-panel buttons (detection only) ----------
     //
-    // Sonam Dec 28 2026: "The agent always has an option to add a
-    // bottle or reshuffle a bottle. Those are the buttons below.
-    // In extreme scenarios, use that." The booster panel below
+    // v0.37: NEVER tapped (standing guardrail; extreme-rescue
+    // taps removed after relay 16347/16375). Detection retained
+    // for fixture tests / screen understanding. The booster
+    // panel below
     // the board holds three purple rounded-square buttons with
     // white icons and red inventory badges, left->right:
     // UNDO (badge 3 on the L193 fixture), RESHUFFLE (badge 1),

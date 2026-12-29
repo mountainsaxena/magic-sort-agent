@@ -296,16 +296,15 @@ object Solver {
         val boardScoreAfter: Double,       // immediate score after move
         val completesBottle: Boolean,
         val alternatives: List<ScoredMove>, // best-first, includes chosen move
-        /** v0.31: every first move was an immediate model dead
-         *  end; chosen move is a dying fallback, not progress.
-         *  Executor extreme-rescue gate reads this. */
+        /** Every first move was an immediate model dead end;
+         *  chosen move is a dying fallback, not progress.
+         *  Executor destination-blocked gate reads this. */
         val allDie: Boolean = false,
-        /** v0.31 proactive rescue: chosen move has NO surviving
-         *  line within the beam horizon (all lines die), even
-         *  if first moves were not immediate dead ends. Bottom
-         *  icons (rollback/shake/add-bottle) are cheaper than
-         *  a purchased bottle after death, so the executor
-         *  rescue gate fires on this BEFORE the dying pours,
+        /** Chosen move has NO surviving line within the beam
+         *  horizon (all lines die), even if first moves were
+         *  not immediate dead ends. The executor's v0.37
+         *  destination-blocked gate fires on this BEFORE the
+         *  dying pours (relaxed trial, else re-read/stop),
          *  subject to reveal/completion/locked escape checks. */
         val allLinesDie: Boolean = false
     )
@@ -1190,7 +1189,7 @@ object Solver {
         // shuffle), whenever an alternative exists. Executor
         // cycle pairs needed 2 repeats within 6 moves — too slow.
         // v0.32 crash guard (relay 13300): lastMove indices come
-        // from a previous board; after rescue/prompt reads the
+        // from a previous board; after prompt reads the
         // bottle count can shrink (13 -> 7) and stale indices
         // (11) crashed the executor. Out-of-range = no last move.
         val lastMoveSafe = lastMove?.takeIf {
@@ -1614,8 +1613,138 @@ object Solver {
         return null
     }
 
+    // ---------- destination-blocked endgame rescue (v0.37) ----------
+    //
+    // Relay 16356 (Dec 28 2026): the planning board differed from
+    // reality — bottle 5 was destination-blocked in the model
+    // (tag misread with the tag color present in the contents, so
+    // tagSoftReason never fired, and/or capacity read as 3/full).
+    // Both surviving lines poured INTO bottle 5 (2->5, then 4->5);
+    // the agent instead spent the LAST empty on a non-completing
+    // pour (4->12 forest), then 5->4, landing on a proven-dead
+    // board. The old softTagFallback only fired on no-legal-move
+    // or proven-dead — by then the last empty was already spent.
+    // It never fired while the planner still had (dying) moves.
+    //
+    // Fix: BEFORE pouring a dying move (spends the last empty
+    // without completing, all-lines-die, proven-dead, or
+    // no-legal-move), try a relaxed-destination board: drop
+    // onlyColor tags on non-sink bottles, restore capacity to at
+    // least 4 for non-sink bottles read with capacity < 4 (clay
+    // sink pinning/capacity, tall capacities > 4, locked and
+    // frozen rules all kept). Accept the relaxed plan ONLY if its
+    // first move pours into a bottle that was destination-blocked
+    // in the hard board AND the relaxed line survives (exact
+    // Solved, or partial plan with allLinesDie=false). The trial
+    // pour is then arbitrated by the game itself: rejection is a
+    // no-change pour, suspect-pair learning excludes the pair,
+    // and the executor never retries that trial in the session.
+
+    /** Accepted relaxed-destination trial: pour [move] first
+     *  (into hard-board-blocked bottle [blockedBottle],
+     *  [blockedReason]); [plan] is the full exact solution when
+     *  [exact], else just the trial move (replan after pour). */
+    data class RelaxedTrial(
+        val move: Move,
+        val plan: List<Move>,
+        val relaxedBoard: Board,
+        val blockedBottle: Int,
+        val blockedReason: String,
+        val exact: Boolean
+    )
+
+    /** Relaxed-destination board: non-sink, non-locked bottles
+     *  lose their tag and regain capacity 4 if read below it.
+     *  Sink (clay) bottles keep pinned tag/capacity; tall
+     *  capacities > 4 and locked bottles are untouched; frozen
+     *  flags stay (destination-only rule unchanged). */
+    fun relaxedDestinationBoard(hard: Board): Board =
+        Board(hard.bottles.map { b ->
+            if (b.sinkOnly || b.locked) b
+            else b.copy(onlyColor = null,
+                capacity = maxOf(b.capacity, 4))
+        })
+
+    /** Why [move]'s destination is blocked in the HARD board by
+     *  a possibly-misread tag/capacity, or null if it is not
+     *  destination-blocked. A genuinely full bottle (capacity
+     *  >= 4, free < amount) is real fullness, not a misread. */
+    fun destinationBlockedReason(hard: Board, move: Move): String? {
+        val dst = hard.bottles.getOrNull(move.to) ?: return null
+        if (dst.sinkOnly || dst.locked) return null
+        val reasons = ArrayList<String>()
+        if (dst.onlyColor != null && dst.onlyColor != move.color)
+            reasons.add("tag=${dst.onlyColor} blocks color ${move.color}")
+        if (dst.capacity < 4 && dst.free < move.amount)
+            reasons.add("capacity=${dst.capacity} free=${dst.free} " +
+                "< amount ${move.amount}")
+        return if (reasons.isEmpty()) null
+            else "bottle ${move.to} " + reasons.joinToString(" + ")
+    }
+
+    /** True if [move] spends the last empty bottle without
+     *  completing a bottle — the relay-16356 fatal shape. */
+    fun spendsLastEmptyNonCompleting(board: Board, move: Move): Boolean {
+        val dst = board.bottles.getOrNull(move.to) ?: return false
+        if (!dst.isEmpty || dst.locked) return false
+        val after = apply(board, move)
+        if (after.bottles.any { !it.locked && it.isEmpty }) return false
+        return !after.bottles[move.to].isComplete
+    }
+
+    /** Replan on the relaxed-destination board and apply the
+     *  acceptance gate above. Null = no trial (nothing was
+     *  relaxed, relaxed line dies/proven dead, first move does
+     *  not use a blocked destination, or the trial pair is
+     *  forbidden/suspect). Pure logic; executor wires triggers,
+     *  logging, and the trial tap. */
+    fun relaxedDestinationTrial(
+        hard: Board,
+        targetColors: Set<Int> = emptySet(),
+        history: Set<String> = emptySet(),
+        forbidden: Set<Pair<Int, Int>> = emptySet(),
+        excludedSources: Set<Int> = emptySet(),
+        racks: Int = 0,
+        lastMove: Move? = null,
+        exactMaxExpansions: Int = 120_000,
+        exactMaxMillis: Long = 220,
+        planMaxMillis: Long = 600
+    ): RelaxedTrial? {
+        val relaxed = relaxedDestinationBoard(hard)
+        if (relaxed == hard) return null
+        fun accept(plan: List<Move>, exact: Boolean): RelaxedTrial? {
+            val first = plan.firstOrNull() ?: return null
+            if (first.from in excludedSources) return null
+            if ((first.from to first.to) in forbidden) return null
+            val reason = destinationBlockedReason(hard, first)
+                ?: return null
+            return RelaxedTrial(first, plan, relaxed, first.to,
+                reason, exact)
+        }
+        if (!relaxed.hasUnknown && relaxed.bottles.none { it.locked }) {
+            when (val r = solve(relaxed,
+                    maxExpansions = exactMaxExpansions,
+                    maxMillis = exactMaxMillis)) {
+                is SolveResult.Solved ->
+                    accept(r.moves, exact = true)?.let { return it }
+                // Proven dead even relaxed: the tag/capacity was
+                // real (or death is real) — never trial-pour.
+                is SolveResult.NoSolution -> return null
+                else -> { /* cap: fall through to partial planner */ }
+            }
+        }
+        val pp = planProgress(relaxed, targetColors, history,
+            maxDepth = 12, beamWidth = 300, maxMillis = planMaxMillis,
+            forbidden = forbidden, excludedSources = excludedSources,
+            racks = racks, lastMove = lastMove) ?: return null
+        if (pp.allLinesDie) return null
+        return accept(listOf(pp.move), exact = false)
+    }
+
     /** v0.32 reshuffle target (Sonam: "You have to choose a
-     *  bottle"): after the reshuffle icon the game enters
+     *  bottle") — v0.37: unused by the executor (boosters never
+     *  tapped); retained pure logic. After the reshuffle icon
+     *  the game enters
      *  choose-a-bottle mode. Pick the bottle whose layers most
      *  need rearranging: full mixed bottle sealing the most
      *  distinct visible colors under its top group, then most

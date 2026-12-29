@@ -19,19 +19,27 @@ cost no lives. **The agent still never spends coins.**
   source/destination identity **by contents**, not position.
 - **Never tap**: racks/medallions, covered sacks, the small ad/reward
   bottle, SALE/SPIN/shop, the No-Available-Moves popup's Play On
-  (coins/ad) buttons, or anything outside freshly detected tappable
-  bottles — **except extreme rescue (v0.31, Sonam Dec 28 2026: "In
-  extreme scenarios, use that")**: only on a dead board (game_no_moves,
-  no legal progress move, or proven all-lines-die with alternatives
-  exhausted) may the agent tap the booster panel below the board in
-  strict order **undo -> reshuffle -> +bottle (~900 coins last
-  resort), once each per Start session**, each tap relay-logged with
-  cost and verified by board change before replanning. Undo/reshuffle
-  require the red inventory badge (no badge may mean a coin/ad prompt
-  — skipped). On the popup, BACK is pressed once to try to reveal the
-  panel; Play On/ad are never tapped. If rescue is exhausted or the
-  panel is not unambiguously detected, the agent stops and recommends
-  undo/restart vs buy bottle manually.
+  (coins/ad) buttons, the booster panel below the board
+  (undo/reshuffle/+bottle), or anything outside freshly detected
+  tappable bottles. **No exceptions** (v0.37 removed the v0.31
+  extreme-rescue booster taps after relay 16347/16375 tapped
+  ADD_BOTTLE ~900 coins; the exception conflicted with this
+  guardrail). On a dead board (game_no_moves, no legal progress
+  move, proven all-lines-die) the agent stops and recommends
+  undo/restart vs buy extra bottle (~900 coins) **manually**,
+  tapping nothing — no BACK/outside-tap popup dismissal either.
+  One trial exception inside the bottle grid (v0.37, relay
+  16356): before pouring a dying move (spends the last empty
+  without completing, all-lines-die, proven-dead, no-legal-move),
+  a relaxed-destination replan (non-sink tags dropped, capacity
+  <4 restored to 4; clay-sink/tall/locked/frozen rules kept) may
+  trial-pour into a bottle the model blocks by a possibly-misread
+  tag/capacity — only if the relaxed line survives (exact Solved
+  or partial plan not all-lines-die) and its first move pours
+  into the blocked bottle. The game arbitrates: rejection is a
+  no-change pour, suspect-pair learning excludes the pair, and
+  the trial is never retried that session
+  (`relaxed_destination_trial` relay event).
 - **Home screen**: recognized (Level button + bottom nav) and not tapped,
   unless Sonam explicitly arms one Level-button tap in the agent app.
 - **Lives / uncertainty (v0.3)**: exact solver on fully-known boards;
@@ -210,7 +218,8 @@ directly, so v0.2 builds the equivalent: a Cloudflare Worker relay
   boosters/ad/+bottle. **Local STOP always wins**: it latches and relay
   commands are ignored until Sonam presses Start again.
 - **Meaningful event types** for wake: `agent_stopped`, `agent_stuck`,
-  `level_complete` (plus routine `log`/`state`/`command-ack`).
+  `level_complete`, `relaxed_destination_trial` (plus routine
+  `log`/`state`/`command-ack`).
 - **HAL CLI**: `relay/hal-relay.py health|tail [--follow]|frame [path]|cmd ...`
   (token read from hidden file, never printed).
 - **Hook poller**: `relay/hook-poller.py [--wait 20]` — long-polls, exits 0
@@ -1857,3 +1866,70 @@ existing guard sequences updated to 3-read establish. Solver
 + fixture suites PASS. Retest: install `magicsortagent36.apk`
 over v0.35, Start on the next level; expect the first board
 read to take one extra settle frame, then normal play.
+
+## v0.37: destination-blocked rescue; booster taps removed (relay 16356)
+
+Root cause: at move 20 the planning board differed from
+reality — bottle 5 was destination-blocked in the model (tag
+misread with the tag color present in the contents, so
+`tagSoftReason` never fired, and/or capacity read as 3/full).
+Both surviving lines poured INTO bottle 5 (2->5 purple, then
+4->5); offline the reconstructed board solves exactly in 21
+moves starting 2->5. On-device the agent instead spent the
+LAST empty on a non-completing pour (4->12 forest x3), then
+5->4 purple, landing on a proven-dead board (exact NoSolution,
+11 expansions; agent_stuck 16356). The old soft-tag fallback
+only fired on no-legal-move/proven-dead — by then the last
+empty was already spent; it never fired while the planner
+still had (dying) moves. Sonam restarted manually and v0.36
+beat the level in 34 moves (16826); this fix is for
+recurrence. Second issue, guardrail breach: extreme rescue
+tapped ADD_BOTTLE (~900 coins) at relay 16347 and again 16375
+(no board change either time, no evidence coins were spent).
+
+Fix 1, destination-blocked endgame rescue
+(`Solver.relaxedDestinationTrial`, pure/JVM-tested, executor
+wires triggers): BEFORE pouring a dying move — chosen move
+spends the last empty without completing, planner
+all-lines-die, exact proven-dead, or no-legal-move — replan
+on a relaxed-destination board (drop onlyColor tags on
+non-sink bottles, restore capacity to at least 4 for non-sink
+bottles read with capacity <4; clay-sink pinning/capacity,
+tall capacities >4, locked/frozen rules kept). Accept ONLY
+if the relaxed line survives (exact Solved, or partial plan
+with allLinesDie=false; exact NoSolution rejects outright)
+AND its first move pours into a bottle that was
+destination-blocked in the hard board (tag-blocked or
+capacity-blocked for that color/amount). Then trial-pour:
+the executor identity/tag checks let the accepted trial tap
+(including a 3/3 capacity-misread destination reading
+"complete"); if the game rejects it (board unchanged),
+suspect-pair learning excludes the pair (forbidden in the
+trial gate) and the trial is never retried that session.
+Logged as `relaxed_destination_trial` with blocked bottle +
+reason + trigger. Supersedes the v0.31 soft-tag fallback.
+
+Fix 2, guardrail restored: extreme-rescue booster taps
+(undo/reshuffle/+bottle) removed entirely — `tryExtremeRescue`
+deleted, popup BACK/outside-tap dismissal deleted. Dead
+board (popup, no legal move, proven-dead, state loop, no
+progress) stops with "recommend undo/restart vs buy extra
+bottle (~900 coins) manually; agent never taps
+coins/boosters/ad/Play On", tapping nothing. Booster-panel
+detection code retained (fixture-tested, never tapped).
+Hard-requirements section no longer claims a coin-tap
+exception.
+
+Regression (SolverTest): relay-16356 dead board exact
+NoSolution; pre-move-20 board exact Solved first move 2->5;
+pre-move-20 with bottle 5 blocked by tag=slate AND by
+capacity=3 — hard planner's chosen move is the dying
+last-empty spend/all-lines-die, relaxed trial accepts 2->5,
+forbidden pair yields no retry; dead board + real tag —
+relaxed exact NoSolution, no trial; irrelevant tag — no
+trial; relaxation scope (sink/tall/locked kept). Solver +
+fixture suites PASS. Retest: install `magicsortagent37.apk`
+over v0.36, Start, resume board if still open; on a dying
+board expect a `relaxed_destination_trial` log/event instead
+of a last-empty spend, and a dead board stops with the
+manual recommendation — no booster tap ever.
