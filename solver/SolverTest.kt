@@ -1867,6 +1867,54 @@ fun main() {
             "move=${pp45c?.move} score=${pp45c?.score}")
     }
 
+    run {
+        // v0.49 picking improvements.
+        // Effective mobility: same group into 2 empties = 1 option;
+        // whole single-color into empty (swap) = 0.
+        val mob = boardOf(listOf(0, 1), listOf(2, 2), emptyList(), emptyList())
+        check("v0.49 effectiveMobility dedupes empties, drops swap",
+            Solver.effectiveMobility(mob, Solver.legalMoves(mob, true)) == 1,
+            "eff=${Solver.effectiveMobility(mob, Solver.legalMoves(mob, true))} raw=${Solver.legalMoves(mob, true).size}")
+        // Exposed top: pouring 0 off [2,0,0] onto [0] exposes 2 with
+        // a matching [2,2] destination; pouring 1 off [3,1,1] onto
+        // [1] exposes stranded 3 (no empty, no 3-top). Usable
+        // exposure must outscore stranded by a wide margin.
+        val exp = boardOf(listOf(2, 0, 0), listOf(0, 0), listOf(2, 2),
+            listOf(3, 1, 1), listOf(1, 1), listOf(4, 4, 4, 4))
+        val adjUsable = Solver.transitionAdjustment(exp, Move(0, 1, 2, 0),
+            Solver.apply(exp, Move(0, 1, 2, 0)))
+        val adjStranded = Solver.transitionAdjustment(exp, Move(3, 4, 2, 1),
+            Solver.apply(exp, Move(3, 4, 2, 1)))
+        check("v0.49 exposed usable >> exposed stranded",
+            adjUsable > adjStranded + 400.0,
+            "usable=$adjUsable stranded=$adjStranded")
+        val ppExp = Solver.planProgress(exp)
+        check("v0.49 planner picks usable-exposure pour 0->1",
+            ppExp?.move?.from == 0 && ppExp.move.to == 1,
+            "move=${ppExp?.move}")
+        // Reveal EV: empty landing is not a match. Same reveal pour,
+        // board with matching tops for the hidden pool vs empty-only.
+        val revMatch = Board(listOf(
+            Bottle(listOf(UNKNOWN, 0)), Bottle(listOf(0, 0)),
+            Bottle(listOf(1, 1)), Bottle(listOf(2, 2)), Bottle()))
+        val revEmpty = Board(listOf(
+            Bottle(listOf(UNKNOWN, 0)), Bottle(listOf(0, 0)),
+            Bottle(listOf(1, 1, 1, 1)), Bottle(listOf(2, 2, 2, 2)), Bottle()))
+        val adjMatch = Solver.transitionAdjustment(revMatch, Move(0, 1, 1, 0),
+            Solver.apply(revMatch, Move(0, 1, 1, 0)))
+        val adjEmpty = Solver.transitionAdjustment(revEmpty, Move(0, 1, 1, 0),
+            Solver.apply(revEmpty, Move(0, 1, 1, 0)))
+        check("v0.49 reveal EV: matching tops > empty-only landing",
+            adjMatch > adjEmpty + 100.0, "match=$adjMatch empty=$adjEmpty")
+        // Color spread + orphan pricing are live in boardScore:
+        // gathered board outscores spread/orphan board.
+        val gathered = boardOf(listOf(0, 0, 1), listOf(1, 1, 0), listOf(2, 2), emptyList())
+        val spread = boardOf(listOf(0, 1, 0), listOf(1, 0, 1), listOf(2, 2), emptyList())
+        check("v0.49 gathered board outscores spread board",
+            Solver.boardScore(gathered) > Solver.boardScore(spread),
+            "gathered=${Solver.boardScore(gathered)} spread=${Solver.boardScore(spread)}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

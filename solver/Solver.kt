@@ -516,6 +516,30 @@ object Solver {
 
     /** Heuristic board quality. Higher is better. Locked bottles and
      *  unknown layers are neutral (unknown future), not penalized. */
+    /** Effective mobility (v0.49 picking): raw legal-move count
+     *  overstates options — pouring the same group into either of
+     *  two empty bottles, or onto either of two identical matching
+     *  tops, is ONE real option, and a whole single-color bottle
+     *  into an empty (empty-swap) is zero progress. Counting those
+     *  inflated mobility on fragile boards and let consolidations
+     *  that strand tops score as "mobile". Dedupe by
+     *  (color, amount, destination class); drop empty-swaps. */
+    fun effectiveMobility(board: Board, moves: List<Move>): Int {
+        val keys = HashSet<String>()
+        for (m in moves) {
+            val src = board.bottles[m.from]; val dst = board.bottles[m.to]
+            if (dst.isEmpty && dst.onlyColor == null && !dst.frozen &&
+                src.isSingleColor && m.amount == src.layers.size) continue
+            val dstClass = when {
+                dst.isEmpty -> "E${dst.onlyColor ?: -9}${if (dst.frozen) "F" else ""}"
+                dst.sinkOnly -> "S${dst.top}"
+                else -> "T${dst.top}/${minOf(dst.free, 2)}"
+            }
+            keys.add("${m.color}|${m.amount}|$dstClass")
+        }
+        return keys.size
+    }
+
     fun boardScore(board: Board, targetColors: Set<Int> = emptySet()): Double =
         boardScore(board, targetColors, null)
 
@@ -559,6 +583,16 @@ object Solver {
             for (b in unlocked) for (i in 1 until b.layers.size)
                 if (b.layers[i] == c && b.layers[i - 1] == c) adj++
             score += adj * (if (c in targetColors || c in sackTargets) 14.0 else 7.0)
+            // Color spread (v0.49): best-bottle consolidation alone
+            // ignores how many OTHER bottles still hold stray layers
+            // of c — each extra holder is a future pour that must
+            // find space, and stray singles under other tops are
+            // how boards strand. Price holders beyond the first
+            // (complete/sink holders are finished business).
+            val holders = unlocked.count { b ->
+                !b.isComplete && !b.sinkOnly && c in b.layers }
+            if (holders > 1) score -= (holders - 1) *
+                if (c in targetColors || c in sackTargets) 55.0 else 35.0
         }
         val emptyCount = unlocked.count { it.isEmpty }
         // Strategy heuristics (v0.6, from guides + Sonam's tag rule):
@@ -749,7 +783,7 @@ object Solver {
         // space scarce); prefer sequences keeping options open.
         // Stronger when no empty bottle (v0.12).
         if (unfinished) {
-            val mobility = moves.size
+            val mobility = effectiveMobility(board, moves)
             val w = if (empties == 0) 2.2 else 1.0
             score -= when (mobility) {
                 0 -> 0.0 // dead-end term above (or reveal pending)
@@ -767,7 +801,10 @@ object Solver {
             // escape space in a non-full matching bottle) beat
             // consolidations that strand tops. Full bottles
             // count: their top group is equally stranded.
-            if (empties == 0) {
+            // v0.49: one-empty boards too — the empty is one pour
+            // from gone, and orphan tops are what the board looks
+            // like right after it is spent. Half price there.
+            if (empties <= 1) {
                 val tops = unlocked.filter { !it.isEmpty && !it.isComplete }
                 var orphans = 0
                 for (i in tops.indices) {
@@ -781,7 +818,7 @@ object Solver {
                     }
                     if (!hasMatch) orphans++
                 }
-                score -= orphans * 85.0
+                score -= orphans * if (empties == 0) 85.0 else 40.0
             }
         }
         return score
@@ -960,20 +997,61 @@ object Solver {
         if (reveals) {
             val acct = colorAccounting(before)
             var matchP = 0.0
+            // v0.49: an empty bottle is NOT a match — pouring the
+            // revealed layer into it spends the empty, the exact
+            // cost reveal EV is meant to weigh. Empty-only landing
+            // earns a small fraction; a real matching top/tag/clay
+            // destination earns full probability.
+            val hasEmptyLanding = after.bottles.indices.any { i ->
+                i != move.from && !after.bottles[i].locked &&
+                    after.bottles[i].isEmpty }
             for ((c, p) in acct.distribution) {
                 if (c == NEW_COLOR) continue
                 val usable = after.bottles.indices.any { i ->
                     i != move.from && !after.bottles[i].locked &&
                         !after.bottles[i].isComplete &&
                         after.bottles[i].free > 0 &&
-                        (after.bottles[i].top == c ||
-                            after.bottles[i].isEmpty) &&
+                        after.bottles[i].top == c &&
                         (after.bottles[i].onlyColor == null ||
                             after.bottles[i].onlyColor == c)
                 }
                 if (usable) matchP += p
+                else if (hasEmptyLanding) matchP += p * 0.2
             }
             adj += (matchP - 0.45) * 700.0
+        }
+        // Exposed known top (v0.49 picking): pouring off a bottle
+        // exposes a new top — previously priced only under racks
+        // (v0.38). Exposing a color with a matching destination
+        // (especially one it completes next pour) is real
+        // progress; exposing a stranded distinct top on a
+        // no-empty board is how distinct-tops deaths start.
+        val exposed = srcAfter.top?.takeIf {
+            it != UNKNOWN && srcBefore.layers.size > move.amount }
+        if (exposed != null && !srcAfter.isEmpty) {
+            val group = srcAfter.topGroup
+            var matching = false; var completesNext = false
+            var emptyLanding = false
+            for (i in after.bottles.indices) {
+                if (i == move.from) continue
+                val o = after.bottles[i]
+                if (o.locked || o.isComplete) continue
+                if (o.isEmpty && (o.onlyColor == null ||
+                        o.onlyColor == exposed)) emptyLanding = true
+                if (o.top == exposed && o.free >= group &&
+                    (o.onlyColor == null || o.onlyColor == exposed)) {
+                    matching = true
+                    if (o.isSingleColor &&
+                        o.layers.size + group == o.capacity)
+                        completesNext = true
+                }
+            }
+            adj += when {
+                completesNext -> 420.0
+                matching -> 240.0
+                emptyLanding -> 60.0
+                else -> if (emptiesBefore == 0) -450.0 else -260.0
+            }
         }
         if (emptiesBefore == 0) {
             if (reveals) adj += 280.0 + 160.0 * hiddenEntropy(before)
@@ -1502,13 +1580,23 @@ object Solver {
                 sackCompletedIn(b)
         val bestPeakByFirst = HashMap<Move, Double>()
         val bestSurvivingByFirst = HashMap<Move, Double>()
+        // v0.49 robustness: best surviving line alone treats a
+        // first move with ONE surviving thread the same as one
+        // with twenty — under hidden layers the single thread is
+        // a coin flip. Count distinct surviving states per first
+        // move; breadth earns a capped bonus at ranking time.
+        val survivingKeysByFirst = HashMap<Move, HashSet<String>>()
         fun record(state: State, surviving: Boolean) {
             if (state.score > (bestPeakByFirst[state.first]
                     ?: Double.NEGATIVE_INFINITY))
                 bestPeakByFirst[state.first] = state.score
-            if (surviving && state.score > (bestSurvivingByFirst[state.first]
-                    ?: Double.NEGATIVE_INFINITY))
-                bestSurvivingByFirst[state.first] = state.score
+            if (surviving) {
+                survivingKeysByFirst.getOrPut(state.first) { HashSet() }
+                    .add(state.key)
+                if (state.score > (bestSurvivingByFirst[state.first]
+                        ?: Double.NEGATIVE_INFINITY))
+                    bestSurvivingByFirst[state.first] = state.score
+            }
         }
         val transitionBonus = java.util.IdentityHashMap<State, Double>()
         var frontier = viable.map { m ->
@@ -1617,7 +1705,7 @@ object Solver {
             // below any mobility-preserving alternative even when
             // the hard filter could not exclude it (no safe move).
             val afterM = apply(board, m)
-            val legalCnt = legalAfter(board, m).size
+            val legalCnt = effectiveMobility(afterM, legalAfter(board, m))
             val tops = afterM.bottles.filter {
                 !it.locked && !it.isEmpty && !it.isComplete }
                 .mapNotNull { it.top }.filter { it != UNKNOWN }
@@ -1776,6 +1864,8 @@ object Solver {
                     swapPenalty + keySeqBonus - transitionPenalty
             else (surviving ?:
                 if (completes(board, m)) peak else (peak - 3000.0)) +
+                // v0.49 surviving-breadth bonus (capped).
+                minOf(survivingKeysByFirst[m]?.size ?: 0, 24) * 6.0 +
                 (if (allDie) transitionAdjustment(board, m, apply(board, m)) * 2.0
                 else 0.0) - mobilityPenalty - sealPenalty - racksPenalty -
                 swapPenalty + keySeqBonus - transitionPenalty +

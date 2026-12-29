@@ -2376,7 +2376,7 @@ relay frame upscaled 2x) — 11 bottles, frozen=5, thaw bottle
 and thaws within 10 moves (8 in simulation). Retest: install
 `magicsortagent49.apk` over v0.48, Start on Level 232.
 
-### v0.49 picking/planner improvements (Dec 29)
+## v0.50 picking/planner improvements (Dec 29)
 
 Move-picking audit + self-play benchmark (100 random full boards,
 9-12 colors, 1-2 empties, greedy replan): v0.48 planner solved
@@ -2396,9 +2396,10 @@ Move-picking audit + self-play benchmark (100 random full boards,
   rack/sack targets), complete/sink holders exempt.
 - Orphan tops priced on one-empty boards too (40 vs 85 no-empty).
 - Surviving-breadth bonus: distinct surviving beam states per
-  first move, capped 24 x 12 — one surviving thread no longer
+  first move, capped 24 x 6 — one surviving thread no longer
   ties twenty under hidden layers.
 
 Regression: SolverTest v0.49 block (5 checks: mobility dedupe,
 exposed usable vs stranded + planner pick, reveal EV, gathered
 vs spread). No bottom buttons; dead boards still stop for Sonam.
+Retest: install `magicsortagent50.apk` over v0.49, Start.
