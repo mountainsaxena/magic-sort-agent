@@ -24,7 +24,8 @@ class BitmapBoardReader(private val reader: BoardReader = BoardReader()) {
         reading.bottles.forEachIndexed { i, b ->
             paint.color = if (b.tappable) Color.GREEN else Color.MAGENTA
             canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat(), paint)
-            val label = "$i " + (b.bottle?.layers?.joinToString(",") {
+            val label = "$i" + (if (b.bottle?.frozen == true) " ICE " else " ") +
+                (b.bottle?.layers?.joinToString(",") {
                 if (it == UNKNOWN) "?" else Palette.names.getOrElse(it) { it.toString() }
             } ?: b.kind.name)
             canvas.drawText(label, b.left.toFloat(), b.top - 10f, text)

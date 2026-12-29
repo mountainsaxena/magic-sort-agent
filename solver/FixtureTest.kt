@@ -7,6 +7,7 @@ import com.sonam.magicsortagent.LayerSanitizer
 import com.sonam.magicsortagent.ColorRegistry
 import com.sonam.magicsortagent.isMostlyBlack
 import com.sonam.magicsortagent.BoardReader
+import com.sonam.magicsortagent.IceDetector
 import com.sonam.magicsortagent.BoardReading
 import com.sonam.magicsortagent.Calibration
 import com.sonam.magicsortagent.DetectedObject
@@ -1037,219 +1038,7 @@ fun main(args: Array<String>) {
     }
 
 
-    // ---- v0.12: Level 175 three-row board (relay 587-646) ----
-    // Level 174 beaten by v0.11 (relay 583-584). Level 175 is
-    // 13 bottles in 3 rows (5/5/3) + 1 small ad bottle, no empty.
-    // v0.11 read bottles=10 ad=3: the 0.75 area bottom clipped the
-    // bottom row to ~0.61x bottle height and height-only ad
-    // classification excluded all three real bottles (red over ??,
-    // purple/blue/orange/light-blue, purple over ??), so the
-    // planner dead-ended in a model missing those sources.
-    ColorRegistry.reset()
-    val r9 = readFixture("board-level175.png")
-    println("note: ${r9.note}")
-    r9.bottles.forEachIndexed { i, b ->
-        println("level175 bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
-            "layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
-            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} ${b.note}")
-    }
-    r9.obstacles.forEach { o ->
-        println("level175 obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
-    }
-    check("level175 bottles=13 covered=0 racks=0 ad=1",
-        r9.screen == ScreenKind.BOARD && r9.bottles.size == 13 &&
-            r9.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 0 &&
-            r9.obstacles.count { it.kind == ObjectKind.RACK } == 0 &&
-            r9.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
-            r9.obstacles.none { it.tappable },
-        r9.note)
-    // ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6 green7
-    // light-blue8 slate16; bottom->top, row-major 5/5/3.
-    val expected9 = listOf(
-        listOf(4, 16, 7, 7),               // blue slate green green
-        listOf(8, 3, 8),                   // light-blue red light-blue
-        listOf(3),                         // red
-        listOf(1, 6, 6, 6),                // yellow pink pink pink
-        listOf(0, 4, 16),                  // brown blue slate
-        listOf(1),                         // yellow
-        listOf(UNKNOWN, UNKNOWN, 0, 0),    // ?? brown brown
-        listOf(UNKNOWN, UNKNOWN, 6),       // ?? pink
-        listOf(UNKNOWN, UNKNOWN, 2, 2),    // ?? orange orange
-        listOf(UNKNOWN, UNKNOWN, 5),       // ?? purple
-        listOf(UNKNOWN, UNKNOWN, 3),       // bottom row: ?? red
-        listOf(8, 2, 4, 5),                // bottom: light-blue orange blue purple
-        listOf(UNKNOWN, UNKNOWN, 5)        // bottom row: ?? purple
-    )
-    expected9.forEachIndexed { i, exp ->
-        val got = r9.bottles.getOrNull(i)?.bottle?.layers
-        check("level175 bottle[$i] layers", got == exp,
-            "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
-    }
-    check("level175 bottom row parsed (red/purple sources present)",
-        r9.bottles.getOrNull(10)?.bottle?.top == Palette.RED &&
-            r9.bottles.getOrNull(11)?.bottle?.top == Palette.PURPLE &&
-            r9.bottles.getOrNull(12)?.bottle?.top == Palette.PURPLE &&
-            r9.bottles.none { it.bottle?.onlyColor != null },
-        "tops=${r9.bottles.map { it.bottle?.top?.let { c -> Palette.name(c) } }}")
-    run {
-        val planBoard = BoardConsensus.planningBoard(r9)
-        val t0 = System.currentTimeMillis()
-        val pp = Solver.planProgress(planBoard, r9.targetColors.toSet())
-        val planMs = System.currentTimeMillis() - t0
-        println("level175 planner move=${pp?.move} planMs=$planMs " +
-            "alts=${pp?.alternatives?.map { it.move to it.score }}")
-        check("level175 planner legal progress move (no empty board)",
-            pp != null && Solver.legalMoves(planBoard).any {
-                it.from == pp.move.from && it.to == pp.move.to } &&
-                planBoard.bottles.none { it.isEmpty },
-            "move=${pp?.move}")
-        check("level175 planner frees or reveals, never seals",
-            pp != null && run {
-                val after = Solver.apply(planBoard, pp.move)
-                val frees = after.bottles[pp.move.from].isEmpty
-                val reveals = after.bottles[pp.move.from].top == UNKNOWN &&
-                    planBoard.bottles[pp.move.to].layers.none { it == UNKNOWN }
-                val seals = after.bottles[pp.move.to].free == 0 &&
-                    after.bottles[pp.move.to].layers.any { it == UNKNOWN }
-                (frees || reveals) && !seals
-            },
-            "move=${pp?.move} reasons=${pp?.alternatives?.firstOrNull()?.reasons}")
-        check("level175 planning under ~300ms budget (warm JVM)",
-            planMs < 1000, "planMs=$planMs")
-        ColorRegistry.reset()
-    }
-    // Ad-sanity regression: even with the OLD clipped area bottom,
-    // short bottle-shaped bottom-row objects must not all become
-    // ad bottles; at most one ad candidate survives.
-    run {
-        ColorRegistry.reset()
-        val img = ImageIO.read(File(dir, "board-level175.png"))
-        val clipped = BoardReader(Calibration(areaBottomFrac = 0.75f))
-            .read(img.width, img.height) { x, y -> img.getRGB(x, y) }
-        println("level175 clipped-area read: ${clipped.note}")
-        check("level175 clipped area: ad<=1, bottom row not deleted",
-            clipped.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } <= 1 &&
-                clipped.bottles.size >= 12,
-            clipped.note)
-        ColorRegistry.reset()
-    }
-
-
-    // ---- v0.13: known-total invariant (v0.12 Level 175 stuck) ----
-    // Relay 647-905: speed confirmed ~1.6-3.3s/move, 20 moves,
-    // pink/red/purple/light-blue completed, then stuck no legal
-    // move. Bottle count fluctuated 13->9->13->11->13->7: adaptive
-    // single-frame/poll accepted incomplete animation frames and
-    // the final 7-bottle partial model (missing empty, red done,
-    // orange/??, orange, light-blue done, green/?) dead-ended,
-    // though legal moves existed on the real 13-bottle board.
-    run {
-        // Guard sequence from the live run: every drop incomplete,
-        // full count accepted, total never ratchets down.
-        var known = -1; var knownCompleted = 0
-        fun verdict(count: Int, completed: Int = 4, racksKnown: Int = 0,
-                    racksRead: Int = 0, explained: Boolean = false) =
-            BoardTotalGuard.assess(known, knownCompleted, count, completed,
-                racksKnown, racksRead, explained)
-        check("total guard establishes on first full read",
-            verdict(13) == BoardTotalGuard.Verdict.ESTABLISH)
-        known = 13; knownCompleted = 4
-        for (drop in listOf(9, 11, 7, 12, 0)) {
-            check("total guard drop 13->$drop incomplete",
-                verdict(drop) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
-                    !BoardTotalGuard.acceptable(verdict(drop)))
-        }
-        check("total guard full 13 accepted",
-            verdict(13) == BoardTotalGuard.Verdict.FULL &&
-                BoardTotalGuard.acceptable(verdict(13)))
-        check("total guard completed regression incomplete",
-            verdict(13, completed = 3) ==
-                BoardTotalGuard.Verdict.COMPLETED_REGRESSION)
-        check("total guard rack phase increase accepted",
-            verdict(17, racksKnown = 2, racksRead = 0) ==
-                BoardTotalGuard.Verdict.PHASE_INCREASE)
-        check("total guard explained completion increase accepted",
-            verdict(15, explained = true) ==
-                BoardTotalGuard.Verdict.PHASE_INCREASE)
-        check("total guard unexplained increase rejected",
-            verdict(15) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
-                !BoardTotalGuard.acceptable(verdict(15)))
-        check("total guard huge increase rejected even if explained",
-            verdict(21, explained = true) ==
-                BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE)
-        // Consensus: incomplete reads never outvote a complete read,
-        // even 2-to-1 (the v0.12 modal-count poison).
-        fun simReading(n: Int, complete: Boolean) =
-            com.sonam.magicsortagent.BoardReading(ScreenKind.BOARD,
-                Board(List(n) { Bottle(listOf(1)) }),
-                List(n) { i -> DetectedObject(ObjectKind.LIQUID_BOTTLE,
-                    i * 120, 0, i * 120 + 100, 340, bottle = Bottle(listOf(1))) },
-                emptyList(), "sim", complete = complete)
-        val merged13 = BoardConsensus.merge(listOf(
-            simReading(13, true), simReading(7, false), simReading(7, false)))
-        check("consensus incomplete reads cannot outvote complete 13",
-            merged13.bottles.size == 13 && merged13.complete,
-            "merged=${merged13.bottles.size} complete=${merged13.complete}")
-    }
-    ColorRegistry.reset()
-    val r10 = readFixture("board-level175-v12stuck.png")
-    println("note: ${r10.note}")
-    r10.bottles.forEachIndexed { i, b ->
-        println("v12stuck bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
-            "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} ${b.note}")
-    }
-    r10.obstacles.forEach { o ->
-        println("v12stuck obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
-    }
-    check("v12stuck bottles=13 empty=1 ad=1 racks=0",
-        r10.screen == ScreenKind.BOARD && r10.bottles.size == 13 &&
-            r10.bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE } == 1 &&
-            r10.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
-            r10.obstacles.count { it.kind == ObjectKind.RACK } == 0 &&
-            r10.obstacles.none { it.tappable },
-        r10.note)
-    // ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6 green7
-    // light-blue8 slate16; bottom->top, row-major 5/5/3.
-    val expected10 = listOf(
-        listOf(4, 16, 7, 7),               // blue slate green green
-        listOf(16, 16),                    // slate slate
-        listOf(6, 6, 6, 6),                // pink complete
-        emptyList(),                       // empty dark bottle
-        listOf(0, 4, 4, 4),                // brown blue blue blue
-        listOf(1, 1, 1),                   // yellow yellow yellow
-        listOf(UNKNOWN, UNKNOWN, 0, 0),    // ?? brown brown
-        listOf(3, 3, 3, 3),                // red complete
-        listOf(UNKNOWN, UNKNOWN, 2, 2),    // ?? orange orange
-        listOf(2),                         // orange
-        listOf(5, 5, 5, 5),                // purple complete
-        listOf(8, 8, 8, 8),                // light-blue complete
-        listOf(UNKNOWN, 7)                 // ? green
-    )
-    expected10.forEachIndexed { i, exp ->
-        val got = r10.bottles.getOrNull(i)?.bottle?.layers
-        check("v12stuck bottle[$i] layers", got == exp,
-            "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
-    }
-    check("v12stuck completed pink/red/purple/light-blue",
-        r10.board?.bottles?.count { !it.locked && it.isComplete } == 4 &&
-            listOf(2, 7, 10, 11).all {
-                r10.board?.bottles?.getOrNull(it)?.isComplete == true },
-        "completed=${r10.board?.bottles?.mapIndexedNotNull { i, b ->
-            if (b.isComplete) i to b.top?.let { Palette.name(it) } else null }}")
-    run {
-        val planBoard = BoardConsensus.planningBoard(r10)
-        val pp = Solver.planProgress(planBoard, r10.targetColors.toSet())
-        println("v12stuck planner move=${pp?.move} " +
-            "legal=${Solver.legalMoves(planBoard)}")
-        check("v12stuck planner legal move exists (not stuck)",
-            pp != null && Solver.legalMoves(planBoard).any {
-                it.from == pp.move.from && it.to == pp.move.to } &&
-                Solver.legalMoves(planBoard).isNotEmpty(),
-            "move=${pp?.move}")
-        ColorRegistry.reset()
-    }
-
-
+    fixture175AndGuard(::check, ::readFixture, dir)
     // ---- v0.14: Level 176 tall clay-base bottles (relay 1067-1083) ----
     // Agent read bottles=6 racks=2 ad=1 and stuck immediately: the two
     // TALL bottles (stone/clay base, ~2.3x height, merged with the
@@ -1588,6 +1377,7 @@ fun main(args: Array<String>) {
 
     fixture193Rescue(::check, ::readFixture, dir)
     fixture199(::check, ::readFixture)
+    fixture200(::check, ::readFixture)
 
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
@@ -1982,4 +1772,364 @@ fun fixture199(check: (String, Boolean, String) -> Unit,
     check("199 planner finds a move on 17-bottle board",
         pp199 != null, "move=${pp199?.move} alternatives=${pp199?.alternatives}")
     ColorRegistry.reset()
+}
+
+fun fixture200(check: (String, Boolean, String) -> Unit,
+               readFixture: (String) -> BoardReading) {
+    // ---- v0.34: Level 200 ice bottles (Sonam screenshot) ----
+    // Bottom 6 bottles sit in a bright cyan connected ice
+    // strip (pointed bottoms); pre-v0.34 they merged into two
+    // wide "rack" components and the row was lost (bottles=6).
+    // Sonam: "One of them have to be solved for the ice to
+    // break." Costs on screen: reshuffle 300, +bottle 900,
+    // undo badge 2.
+    ColorRegistry.reset()
+    val r200 = readFixture("board-level200.png")
+    println("note: ${r200.note}")
+    r200.bottles.forEachIndexed { i, b ->
+        println("200 bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "frozen=${b.bottle?.frozen} iceFrac=${"%.2f".format(b.iceFrac)} ${b.note}")
+    }
+    check("200 board detected (12 bottles, ice row split)",
+        r200.screen == ScreenKind.BOARD && r200.bottles.size == 12,
+        r200.note)
+    check("200 frozen=6 bottom row, top row not frozen",
+        r200.bottles.count { it.bottle?.frozen == true } == 6 &&
+            r200.bottles.take(6).none { it.bottle?.frozen == true } &&
+            r200.bottles.drop(6).all { it.bottle?.frozen == true },
+        "frozen=${r200.bottles.map { it.bottle?.frozen }}")
+    check("200 empty=2 ad=1 racks=0",
+        r200.bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE } == 2 &&
+            r200.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+            r200.obstacles.count { it.kind == ObjectKind.RACK } == 0,
+        r200.note)
+    // Exact layers bottom->top. Iced slate/orange are x2 (fill
+    // height + color totals reconcile to 4 each); pointed
+    // bottom tips are real layers, ice is not a light-blue layer.
+    val expected200 = listOf(
+        listOf(3, 1, 0, 16), listOf(0, 6, 0, 4), emptyList(), emptyList(),
+        listOf(6, 16, 4, 6), listOf(4, 3, 5, 4),
+        listOf(2, 7, 1, 1), listOf(16, 16), listOf(0, 5, 5, 2),
+        listOf(3, 7, 6, 7), listOf(2, 2), listOf(1, 3, 5, 7))
+    check("200 exact layers all 12 (pointed tips count, ice not liquid)",
+        r200.bottles.map { it.bottle?.layers } == expected200,
+        "got=${r200.bottles.map { it.bottle?.layers }}")
+    check("200 no phantom key layers from ice tint",
+        r200.bottles.none { it.bottle?.hasKey == true },
+        "keys=${r200.bottles.map { it.bottle?.keyLayer }}")
+    val plan200 = BoardConsensus.planningBoard(r200)
+    val pp200 = Solver.planProgress(plan200, r200.targetColors.toSet())
+    println("200 planner move=${pp200?.move} alternatives=${pp200?.alternatives}")
+    check("200 planner move exists and works an iced bottle",
+        pp200 != null &&
+            (plan200.bottles[pp200.move.from].frozen ||
+                plan200.bottles[pp200.move.to].frozen),
+        "move=${pp200?.move}")
+    // Planner thaws the cluster within a few moves (simulated).
+    run {
+        var b = plan200; val hist = HashSet<String>()
+        var last: magicsort.solver.Move? = null; var thawIdx = -1
+        for (i in 0 until 4) {
+            val pp = Solver.planProgress(b, history = hist, lastMove = last)
+                ?: break
+            hist.add(b.canonical())
+            val wasFrozen = b.bottles.any { it.frozen }
+            b = Solver.apply(b, pp.move); last = pp.move
+            if (wasFrozen && b.bottles.none { it.frozen }) {
+                thawIdx = i; break
+            }
+        }
+        check("200 planner thaws ice cluster within 4 moves",
+            thawIdx in 0..3, "thawIdx=$thawIdx")
+    }
+    // Ice pixel classifier unit checks.
+    check("ice pixel: bright facet + deep facet classified",
+        IceDetector.isIcePixel(70, 235, 255) &&
+            IceDetector.isIcePixel(1, 145, 244) &&
+            IceDetector.isBrightIcePixel(70, 235, 255), "")
+    check("ice pixel: slate and blue liquid are not ice",
+        !IceDetector.isIcePixel(92, 100, 165) &&
+            !IceDetector.isIcePixel(21, 22, 190) &&
+            !IceDetector.isBrightIcePixel(5, 155, 220), "")
+    check("ice mask: deep facet masked, blue/slate tips survive",
+        IceDetector.isIceMaskPixel(1, 104, 209) &&
+            !IceDetector.isIceMaskPixel(21, 22, 190) &&
+            !IceDetector.isIceMaskPixel(92, 100, 165), "")
+    // Synthetic pixel arrays: ice base vs light-blue bottom layer.
+    run {
+        fun argb(r: Int, g: Int, b: Int) =
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        // 120x360 bottle: dark glass, ice strip bottom 20%.
+        val icePx = { x: Int, y: Int ->
+            if (y >= 360 * 80 / 100) argb(40, 210, 250)
+            else argb(5, 10, 50) }
+        val iceStats = IceDetector.stats(0, 0, 120, 360, icePx)
+        check("ice synthetic: ice-base bottle frozen",
+            iceStats.frozen, "stats=$iceStats")
+        // Light-blue bottom layer only in center columns, dark
+        // glass edges, no bright ridge: not frozen.
+        val lbPx = { x: Int, y: Int ->
+            if (y >= 360 * 78 / 100 && x in 18..102) argb(5, 155, 220)
+            else argb(5, 10, 50) }
+        val lbStats = IceDetector.stats(0, 0, 120, 360, lbPx)
+        check("ice synthetic: light-blue bottom layer not frozen",
+            !lbStats.frozen, "stats=$lbStats")
+    }
+    // Consensus frozen majority + identity jitter tolerance.
+    run {
+        fun reading(frozen: Boolean): BoardReading {
+            val bottles = listOf(
+                Bottle(listOf(16, 16), frozen = frozen),
+                Bottle(listOf(3, 1, 0, 16)), Bottle(emptyList()))
+            val objs = bottles.mapIndexed { i, b ->
+                DetectedObject(ObjectKind.LIQUID_BOTTLE,
+                    i * 130, 0, i * 130 + 114, 351, bottle = b,
+                    bottleEvidence = 1.0,
+                    iceFrac = if (frozen && i == 0) 0.58 else 0.0)
+            }
+            return BoardReading(ScreenKind.BOARD, Board(bottles),
+                objs, emptyList(), "synthetic")
+        }
+        val merged = BoardConsensus.merge(
+            listOf(reading(true), reading(true), reading(false)))
+        check("ice consensus: frozen majority wins 2/3",
+            merged.board?.bottles?.get(0)?.frozen == true &&
+                merged.board?.bottles?.get(1)?.frozen == false,
+            "merged=${merged.board}")
+        val merged2 = BoardConsensus.merge(
+            listOf(reading(true), reading(false), reading(false)))
+        check("ice consensus: frozen minority loses 1/3",
+            merged2.board?.bottles?.get(0)?.frozen == false, "")
+        check("ice identity: frozen flip compatible, not exact",
+            BoardMatching.bottleCompatible(
+                Bottle(listOf(16, 16), frozen = true),
+                Bottle(listOf(16, 16))) &&
+                !BoardMatching.exactBottle(
+                    Bottle(listOf(16, 16), frozen = true),
+                    Bottle(listOf(16, 16))), "")
+    }
+    ColorRegistry.reset()
+}
+
+
+// Extracted from main (v0.34): main hit the JVM 64KB method
+// limit when the L200 fixture call was added.
+fun fixture175AndGuard(checkFn: (String, Boolean, String) -> Unit,
+                       readFixture: (String) -> BoardReading,
+                       dir: String) {
+    fun check(name: String, cond: Boolean, detail: String = "") =
+        checkFn(name, cond, detail)
+// ---- v0.12: Level 175 three-row board (relay 587-646) ----
+// Level 174 beaten by v0.11 (relay 583-584). Level 175 is
+// 13 bottles in 3 rows (5/5/3) + 1 small ad bottle, no empty.
+// v0.11 read bottles=10 ad=3: the 0.75 area bottom clipped the
+// bottom row to ~0.61x bottle height and height-only ad
+// classification excluded all three real bottles (red over ??,
+// purple/blue/orange/light-blue, purple over ??), so the
+// planner dead-ended in a model missing those sources.
+ColorRegistry.reset()
+val r9 = readFixture("board-level175.png")
+println("note: ${r9.note}")
+r9.bottles.forEachIndexed { i, b ->
+    println("level175 bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
+        "layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+        "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} ${b.note}")
+}
+r9.obstacles.forEach { o ->
+    println("level175 obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
+}
+check("level175 bottles=13 covered=0 racks=0 ad=1",
+    r9.screen == ScreenKind.BOARD && r9.bottles.size == 13 &&
+        r9.bottles.count { it.kind == ObjectKind.COVERED_BOTTLE } == 0 &&
+        r9.obstacles.count { it.kind == ObjectKind.RACK } == 0 &&
+        r9.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+        r9.obstacles.none { it.tappable },
+    r9.note)
+// ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6 green7
+// light-blue8 slate16; bottom->top, row-major 5/5/3.
+val expected9 = listOf(
+    listOf(4, 16, 7, 7),               // blue slate green green
+    listOf(8, 3, 8),                   // light-blue red light-blue
+    listOf(3),                         // red
+    listOf(1, 6, 6, 6),                // yellow pink pink pink
+    listOf(0, 4, 16),                  // brown blue slate
+    listOf(1),                         // yellow
+    listOf(UNKNOWN, UNKNOWN, 0, 0),    // ?? brown brown
+    listOf(UNKNOWN, UNKNOWN, 6),       // ?? pink
+    listOf(UNKNOWN, UNKNOWN, 2, 2),    // ?? orange orange
+    listOf(UNKNOWN, UNKNOWN, 5),       // ?? purple
+    listOf(UNKNOWN, UNKNOWN, 3),       // bottom row: ?? red
+    listOf(8, 2, 4, 5),                // bottom: light-blue orange blue purple
+    listOf(UNKNOWN, UNKNOWN, 5)        // bottom row: ?? purple
+)
+expected9.forEachIndexed { i, exp ->
+    val got = r9.bottles.getOrNull(i)?.bottle?.layers
+    check("level175 bottle[$i] layers", got == exp,
+        "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+}
+check("level175 bottom row parsed (red/purple sources present)",
+    r9.bottles.getOrNull(10)?.bottle?.top == Palette.RED &&
+        r9.bottles.getOrNull(11)?.bottle?.top == Palette.PURPLE &&
+        r9.bottles.getOrNull(12)?.bottle?.top == Palette.PURPLE &&
+        r9.bottles.none { it.bottle?.onlyColor != null },
+    "tops=${r9.bottles.map { it.bottle?.top?.let { c -> Palette.name(c) } }}")
+run {
+    val planBoard = BoardConsensus.planningBoard(r9)
+    val t0 = System.currentTimeMillis()
+    val pp = Solver.planProgress(planBoard, r9.targetColors.toSet())
+    val planMs = System.currentTimeMillis() - t0
+    println("level175 planner move=${pp?.move} planMs=$planMs " +
+        "alts=${pp?.alternatives?.map { it.move to it.score }}")
+    check("level175 planner legal progress move (no empty board)",
+        pp != null && Solver.legalMoves(planBoard).any {
+            it.from == pp.move.from && it.to == pp.move.to } &&
+            planBoard.bottles.none { it.isEmpty },
+        "move=${pp?.move}")
+    check("level175 planner frees or reveals, never seals",
+        pp != null && run {
+            val after = Solver.apply(planBoard, pp.move)
+            val frees = after.bottles[pp.move.from].isEmpty
+            val reveals = after.bottles[pp.move.from].top == UNKNOWN &&
+                planBoard.bottles[pp.move.to].layers.none { it == UNKNOWN }
+            val seals = after.bottles[pp.move.to].free == 0 &&
+                after.bottles[pp.move.to].layers.any { it == UNKNOWN }
+            (frees || reveals) && !seals
+        },
+        "move=${pp?.move} reasons=${pp?.alternatives?.firstOrNull()?.reasons}")
+    check("level175 planning under ~300ms budget (warm JVM)",
+        planMs < 1000, "planMs=$planMs")
+    ColorRegistry.reset()
+}
+// Ad-sanity regression: even with the OLD clipped area bottom,
+// short bottle-shaped bottom-row objects must not all become
+// ad bottles; at most one ad candidate survives.
+run {
+    ColorRegistry.reset()
+    val img = ImageIO.read(File(dir, "board-level175.png"))
+    val clipped = BoardReader(Calibration(areaBottomFrac = 0.75f))
+        .read(img.width, img.height) { x, y -> img.getRGB(x, y) }
+    println("level175 clipped-area read: ${clipped.note}")
+    check("level175 clipped area: ad<=1, bottom row not deleted",
+        clipped.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } <= 1 &&
+            clipped.bottles.size >= 12,
+        clipped.note)
+    ColorRegistry.reset()
+}
+
+
+// ---- v0.13: known-total invariant (v0.12 Level 175 stuck) ----
+// Relay 647-905: speed confirmed ~1.6-3.3s/move, 20 moves,
+// pink/red/purple/light-blue completed, then stuck no legal
+// move. Bottle count fluctuated 13->9->13->11->13->7: adaptive
+// single-frame/poll accepted incomplete animation frames and
+// the final 7-bottle partial model (missing empty, red done,
+// orange/??, orange, light-blue done, green/?) dead-ended,
+// though legal moves existed on the real 13-bottle board.
+run {
+    // Guard sequence from the live run: every drop incomplete,
+    // full count accepted, total never ratchets down.
+    var known = -1; var knownCompleted = 0
+    fun verdict(count: Int, completed: Int = 4, racksKnown: Int = 0,
+                racksRead: Int = 0, explained: Boolean = false) =
+        BoardTotalGuard.assess(known, knownCompleted, count, completed,
+            racksKnown, racksRead, explained)
+    check("total guard establishes on first full read",
+        verdict(13) == BoardTotalGuard.Verdict.ESTABLISH)
+    known = 13; knownCompleted = 4
+    for (drop in listOf(9, 11, 7, 12, 0)) {
+        check("total guard drop 13->$drop incomplete",
+            verdict(drop) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                !BoardTotalGuard.acceptable(verdict(drop)))
+    }
+    check("total guard full 13 accepted",
+        verdict(13) == BoardTotalGuard.Verdict.FULL &&
+            BoardTotalGuard.acceptable(verdict(13)))
+    check("total guard completed regression incomplete",
+        verdict(13, completed = 3) ==
+            BoardTotalGuard.Verdict.COMPLETED_REGRESSION)
+    check("total guard rack phase increase accepted",
+        verdict(17, racksKnown = 2, racksRead = 0) ==
+            BoardTotalGuard.Verdict.PHASE_INCREASE)
+    check("total guard explained completion increase accepted",
+        verdict(15, explained = true) ==
+            BoardTotalGuard.Verdict.PHASE_INCREASE)
+    check("total guard unexplained increase rejected",
+        verdict(15) == BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE &&
+            !BoardTotalGuard.acceptable(verdict(15)))
+    check("total guard huge increase rejected even if explained",
+        verdict(21, explained = true) ==
+            BoardTotalGuard.Verdict.UNEXPLAINED_INCREASE)
+    // Consensus: incomplete reads never outvote a complete read,
+    // even 2-to-1 (the v0.12 modal-count poison).
+    fun simReading(n: Int, complete: Boolean) =
+        com.sonam.magicsortagent.BoardReading(ScreenKind.BOARD,
+            Board(List(n) { Bottle(listOf(1)) }),
+            List(n) { i -> DetectedObject(ObjectKind.LIQUID_BOTTLE,
+                i * 120, 0, i * 120 + 100, 340, bottle = Bottle(listOf(1))) },
+            emptyList(), "sim", complete = complete)
+    val merged13 = BoardConsensus.merge(listOf(
+        simReading(13, true), simReading(7, false), simReading(7, false)))
+    check("consensus incomplete reads cannot outvote complete 13",
+        merged13.bottles.size == 13 && merged13.complete,
+        "merged=${merged13.bottles.size} complete=${merged13.complete}")
+}
+ColorRegistry.reset()
+val r10 = readFixture("board-level175-v12stuck.png")
+println("note: ${r10.note}")
+r10.bottles.forEachIndexed { i, b ->
+    println("v12stuck bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+        "onlyColor=${b.bottle?.onlyColor?.let { Palette.name(it) }} ${b.note}")
+}
+r10.obstacles.forEach { o ->
+    println("v12stuck obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
+}
+check("v12stuck bottles=13 empty=1 ad=1 racks=0",
+    r10.screen == ScreenKind.BOARD && r10.bottles.size == 13 &&
+        r10.bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE } == 1 &&
+        r10.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1 &&
+        r10.obstacles.count { it.kind == ObjectKind.RACK } == 0 &&
+        r10.obstacles.none { it.tappable },
+    r10.note)
+// ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6 green7
+// light-blue8 slate16; bottom->top, row-major 5/5/3.
+val expected10 = listOf(
+    listOf(4, 16, 7, 7),               // blue slate green green
+    listOf(16, 16),                    // slate slate
+    listOf(6, 6, 6, 6),                // pink complete
+    emptyList(),                       // empty dark bottle
+    listOf(0, 4, 4, 4),                // brown blue blue blue
+    listOf(1, 1, 1),                   // yellow yellow yellow
+    listOf(UNKNOWN, UNKNOWN, 0, 0),    // ?? brown brown
+    listOf(3, 3, 3, 3),                // red complete
+    listOf(UNKNOWN, UNKNOWN, 2, 2),    // ?? orange orange
+    listOf(2),                         // orange
+    listOf(5, 5, 5, 5),                // purple complete
+    listOf(8, 8, 8, 8),                // light-blue complete
+    listOf(UNKNOWN, 7)                 // ? green
+)
+expected10.forEachIndexed { i, exp ->
+    val got = r10.bottles.getOrNull(i)?.bottle?.layers
+    check("v12stuck bottle[$i] layers", got == exp,
+        "expected=${exp.map { Palette.name(it) }} got=${got?.map { Palette.name(it) }}")
+}
+check("v12stuck completed pink/red/purple/light-blue",
+    r10.board?.bottles?.count { !it.locked && it.isComplete } == 4 &&
+        listOf(2, 7, 10, 11).all {
+            r10.board?.bottles?.getOrNull(it)?.isComplete == true },
+    "completed=${r10.board?.bottles?.mapIndexedNotNull { i, b ->
+        if (b.isComplete) i to b.top?.let { Palette.name(it) } else null }}")
+run {
+    val planBoard = BoardConsensus.planningBoard(r10)
+    val pp = Solver.planProgress(planBoard, r10.targetColors.toSet())
+    println("v12stuck planner move=${pp?.move} " +
+        "legal=${Solver.legalMoves(planBoard)}")
+    check("v12stuck planner legal move exists (not stuck)",
+        pp != null && Solver.legalMoves(planBoard).any {
+            it.from == pp.move.from && it.to == pp.move.to } &&
+            Solver.legalMoves(planBoard).isNotEmpty(),
+        "move=${pp?.move}")
+    ColorRegistry.reset()
+}
+
+
 }

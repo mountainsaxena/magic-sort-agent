@@ -250,9 +250,9 @@ Relay status shows in the agent app ("Relay: connected ✓").
   filtered out entirely then — never tapped either way).
 - Unlock rules for covered sacks/racks are inferred, not confirmed;
   executor replans on unlock-like transitions and stops if stuck.
-- Short/refill tubes, curtains, ice, locked slots beyond covered sacks:
+- Short/refill tubes, curtains, locked slots beyond covered sacks:
   not yet modeled; unknown objects classify as obstacles and the agent
-  stops rather than guessing.
+  stops rather than guessing. (Ice modeled in v0.34, see below.)
 - Color palette: 12 matchable named colors (brown/yellow/orange/red/blue/
   purple/pink/green/light-blue/teal/lime/magenta); gold/gray/white/black
   named-only. Unseen colors get stable synthetic hue ids the solver can
@@ -1703,3 +1703,96 @@ Improvements ranked by impact:
 - Level 199 (watcher): beige liquid palette (sat~0.28 read
   gray/?) + maxBottles 16->20 (17-bottle phase board read
   UNKNOWN_SCREEN); fixture board-level199.png, planner move.
+
+## v0.34: ice bottles, Level 200 (relay 14139-14159 note + Sonam screenshot)
+
+Relay events 14139-14159 were pre-v0.33 rescue undo+add_bottle
+with no board change (lastId 14159); the L200 evidence is
+Sonam's screenshot, now `fixtures/board-level200.png`.
+Sonam: "One of them have to be solved for the ice to break."
+Bottom 6 bottles sit in a bright cyan-blue connected ice
+strip/base with pointed bottoms; top row 6 with 2 empties.
+Booster costs on screen: reshuffle 300, +bottle 900, undo
+badge 2 (existing rescue gate: badge = free, no badge on
+undo/reshuffle = skip, +bottle coin spend gated).
+
+Mechanic model (corrected from the fixture — web guides say
+frozen tubes cannot pour out, but that cannot be the whole
+rule here: mixed FULL iced bottles can never complete by
+pouring in, so iced bottles must be tappable):
+- `Bottle.frozen`: NORMAL source and destination (matching
+  top or empty, whole-group rule). Non-matching pour into a
+  non-empty frozen bottle is illegal like any bottle.
+- Solving ONE iced bottle — completing it (pour in) OR
+  emptying it (pour out) — thaws the WHOLE frozen cluster
+  in `apply()`. Completing a non-frozen bottle does not thaw.
+- Planner strongly prioritizes the iced solve: thaw
+  transition +2600 (unlock-class), board score prices the
+  closest iced bottle's closeness-to-solved (emptying or
+  completing path), pours out of / into iced bottles earn
+  closeness-proportional bonus, burying a mixed iced bottle
+  is penalized. Whole single-color frozen into an empty
+  bottle is a thaw, not an empty-swap (prune + swap gating
+  exempt frozen). Executor uses the partial planner while
+  any frozen bottle is incomplete (thaw first, replan after;
+  exact A* resumes once thawed) and guards fresh-read /
+  override destinations against non-matching iced pours.
+  Reshuffle never picks a frozen bottle.
+- Canonical includes frozen (normalized out on complete
+  bottles); consensus frozen majority; identity/compatibility
+  tolerate a frozen flip (contents are identity, thaw/jitter
+  is not a different bottle); exactBottle includes frozen.
+
+Detection (`IceDetector`): ice pixel = bright cyan
+(b>=205, g>=135, r<=115, g>r+65, b>=g+5; measured
+(70,235,255)/(1,145,244)). Slate (92,100,165) fails every
+term; light-blue liquid (5,155,220) passes the pixel test,
+so the bottle test is positional + brightness: overall
+ice fraction >=0.40 of the bottom 14% band (L200 slices
+0.54-0.60, top row ~0.00) AND bright-ridge fraction >=0.08
+of the bottom 22% (g>=185, b>=225; L200 0.17-0.26,
+light-blue liquid g~155 never reaches it). All 22 pre-L200
+fixtures read frozen=0 (several light-blue-bottom bottles
+reach overall 0.41-0.52 but bright ~0 — the bright gate is
+the discriminator). The connected ice strip merges the row
+into wide normal-height components (399x360 = 3 bottles,
+read as RACK pre-v0.34): wide comps with positive bottom-
+band ice evidence split at column minima like tall clay;
+racks/cabinets have no cyan base and are never split.
+Pointed bottom layer still counts: ice pixels masked in
+the frozen bottom band during layer sampling (incl. deep
+facets (1,104,209); blue/slate tips survive the mask),
+bottom band sampled in its upper slice. Cyan glass tint
+over purple layers false-read a key glyph, so key
+detection is suppressed while frozen. `iceFrac` logged per
+bottle; note carries `frozen=N`.
+
+Fixture parse exact: 12 bottles, frozen=6 bottom, empty=2,
+ad=1, racks=0; layers top [red,yellow,brown,slate]
+[brown,pink,brown,blue] [] [] [pink,slate,blue,pink]
+[blue,red,purple,blue], iced [orange,green,yellow,yellow]
+[slate,slate] [brown,purple,purple,orange]
+[red,green,pink,green] [orange,orange]
+[yellow,red,purple,green] (iced slate/orange are x2 by
+fill height + color totals). Planner thaws the cluster
+within 1-2 moves in simulation (slate into iced slate,
+then emptying it; or emptying iced slate directly).
+Exact solver also solves the board (29 moves) under the
+model. Tests: solver suite ALL PASS (19 new ice checks),
+fixture suite 334 PASS (15 new L200/ice checks; FixtureTest
+main extracted a block after hitting the JVM method limit).
+
+Caveats (untested on-device): emptying = "solved" is an
+assumption from Sonam's rule + fixture arithmetic — if the
+game requires COMPLETING an iced bottle, the emptying pour
+still succeeds, ice remains read as frozen, and the agent
+replans toward completing another iced bottle (watch relay
+for thaw log vs frozen count after the pour). If pour-OUT
+of iced bottles is actually blocked, the no-effect/suspect-
+pair machinery surfaces it and alternatives are tried. A
+light-blue pointed tip is ice-colored and would be masked
+in bottom-band sampling (ambiguous by construction).
+Retest: install `magicsortagent34.apk` over v0.33 (grants
+persist), Start on Level 200; expect "Ice cluster: 6 frozen
+bottle(s)" then an iced-solve move (slate toward iced
+slate / emptying it) and the ice breaking.

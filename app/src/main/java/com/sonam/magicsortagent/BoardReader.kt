@@ -74,7 +74,12 @@ data class DetectedObject(
     /** Positive bottle-silhouette evidence 0..1 (v0.27): fraction of
      *  top rows with a narrow centered neck run. -1 = n/a. Objects
      *  without it are obstacles by default, never tappable. */
-    val bottleEvidence: Double = -1.0
+    val bottleEvidence: Double = -1.0,
+    /** Ice-base fraction (v0.34, Level 200): share of ice-cyan
+     *  pixels in the bottom band of the bbox. -1 = n/a. Frozen
+     *  bottles sit in a bright cyan ice strip/base; the flag
+     *  itself lives on Bottle.frozen. */
+    val iceFrac: Double = -1.0
 ) {
     val centerX get() = (left + right) / 2f
     val centerY get() = (top + bottom) / 2f
@@ -185,10 +190,11 @@ object Palette {
         val tag = b.onlyColor?.let { " tag=${name(it)}" } ?: ""
         val lock = if (b.locked) " locked" else ""
         val clay = if (b.sinkOnly) " clay(cap=${b.capacity},pour-in-only)" else ""
+        val ice = if (b.frozen) " FROZEN(ice)" else ""
         val key = if (b.hasKey) " key@layer${b.keyLayer}" +
             (b.keyColor?.let { "(${name(it)})" } ?: "") else ""
         val unlock = b.unlockColor?.let { " unlock=${name(it)}" } ?: ""
-        "[$i] ${b.layers.joinToString(" ") { name(it) }.ifEmpty { "(empty)" }}$tag$lock$clay$key"
+        "[$i] ${b.layers.joinToString(" ") { name(it) }.ifEmpty { "(empty)" }}$tag$lock$clay$ice$key"
     }.joinToString("\n")
 
     /** Hue in degrees 0..360, saturation/value 0..1. */
@@ -457,6 +463,91 @@ object LiveCalibration {
     }
 }
 
+/** Ice-base detection (v0.34, Level 200 fixture). The bottom
+ *  row sits in a bright cyan-blue ice strip: pointed bottle
+ *  bottoms inside a connected faceted ice base occupying the
+ *  bottom ~20-25% of the bottle, edge-to-edge and merging
+ *  adjacent bottles into one wide component.
+ *
+ *  Pixel class: bright cyan (b>=205, g>=135, r<=115, g>r+65,
+ *  b>=g+5; measured ice rgb (70,235,255)/(1,145,244)/
+ *  (88,227,250)). Slate liquid rgb(92,100,165) fails every
+ *  term. Light-blue LIQUID rgb(5,155,220) passes the pixel
+ *  test — pixels alone cannot separate ice from light-blue,
+ *  so the bottle test is positional + brightness: ice fills
+ *  the bottom band across the full width (measured overall
+ *  0.55-0.61 of the bottom 14% on L200 slices vs ~0.00 on the
+ *  top row) AND contains a bright cyan ridge (g>=185,
+ *  b>=225; measured 0.17-0.26 of the bottom 22%) that
+ *  light-blue liquid (g~155) and slate never reach. Edge
+ *  fraction is logged but NOT gated: in a merged cluster the
+ *  slice edges are inter-bottle ice valleys (darker, edge
+ *  0.26-0.39) while the bright ridge sits at bottle centers.
+ *  Conservative thresholds (overall>=0.40 AND bright>=0.08)
+ *  keep every pre-L200 fixture at zero frozen. */
+object IceDetector {
+    const val OVERALL_THRESHOLD = 0.40
+    const val BRIGHT_THRESHOLD = 0.08
+
+    fun isIcePixel(r: Int, g: Int, b: Int): Boolean =
+        b >= 205 && g >= 135 && r <= 115 && g > r + 65 && b >= g + 5
+
+    /** Broader mask class for frozen bottom-band sampling:
+     *  includes deep-blue ice facets rgb(1,104,209) below the
+     *  bright ridge. Blue LIQUID rgb(21,22,190) has g~22 and
+     *  slate rgb(92,100,165) b<190, so both survive the mask;
+     *  only light-blue tips are ambiguous (see sampleLayers). */
+    fun isIceMaskPixel(r: Int, g: Int, b: Int): Boolean =
+        isIcePixel(r, g, b) ||
+            (b >= 190 && g >= 80 && r <= 80 && g > r + 60)
+
+    /** Bright cyan ridge facet: g>=185 separates ice from
+     *  light-blue liquid (g~155) and slate (g~100). */
+    fun isBrightIcePixel(r: Int, g: Int, b: Int): Boolean =
+        g >= 185 && b >= 225 && r <= 120 && g > r + 80
+
+    data class IceStats(val overallFrac: Double, val edgeFrac: Double,
+                        val brightFrac: Double = 0.0) {
+        val frozen get() = overallFrac >= OVERALL_THRESHOLD &&
+            brightFrac >= BRIGHT_THRESHOLD
+    }
+
+    /** Ice fractions: overall/edge over the bottom 14% band,
+     *  bright-ridge over the bottom 22% band. */
+    fun stats(left: Int, top: Int, right: Int, bottom: Int,
+              px: (Int, Int) -> Int): IceStats {
+        val cw = right - left; val ch = bottom - top
+        if (cw <= 0 || ch <= 0) return IceStats(0.0, 0.0, 0.0)
+        val yBright = bottom - maxOf(4, ch * 22 / 100)
+        val yOverall = bottom - maxOf(4, ch * 14 / 100)
+        var ice = 0; var total = 0; var edgeIce = 0; var edgeTotal = 0
+        var bright = 0; var brightTotal = 0
+        var y = yBright
+        while (y < bottom) {
+            var x = left
+            while (x < right) {
+                val c = px(x, y)
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF; val b = c and 0xFF
+                brightTotal++; if (isBrightIcePixel(r, g, b)) bright++
+                if (y >= yOverall) {
+                    val isIce = isIcePixel(r, g, b)
+                    total++; if (isIce) ice++
+                    val edge = x < left + cw * 22 / 100 ||
+                        x >= right - cw * 22 / 100
+                    if (edge) { edgeTotal++; if (isIce) edgeIce++ }
+                }
+                x += 3
+            }
+            y += 3
+        }
+        return IceStats(
+            if (total == 0) 0.0 else ice.toDouble() / total,
+            if (edgeTotal == 0) 0.0 else edgeIce.toDouble() / edgeTotal,
+            if (brightTotal == 0) 0.0 else bright.toDouble() / brightTotal)
+    }
+}
+
 /** Pure cross-frame identity / divergence logic (unit-tested offline). */
 object BoardMatching {
 
@@ -474,7 +565,12 @@ object BoardMatching {
 
     fun exactBottle(a: Bottle, b: Bottle): Boolean =
         a.layers == b.layers && a.onlyColor == b.onlyColor &&
-            a.locked == b.locked && a.capacity == b.capacity && a.sinkOnly == b.sinkOnly
+            a.locked == b.locked && a.capacity == b.capacity &&
+            a.sinkOnly == b.sinkOnly && a.frozen == b.frozen
+    // bottleCompatible deliberately ignores frozen (v0.34):
+    // contents are identity; a frozen flip between frames is
+    // detection jitter or a thaw, not a different bottle.
+    // Consensus majority + canonical() carry the frozen state.
 
     /** Multiset match tolerant to UNKNOWN refinement (order may shift). */
     fun boardsMatchRefined(a: Board, b: Board): Boolean {
@@ -941,6 +1037,8 @@ object BoardMatching {
     fun identityCompatible(fresh: Bottle, expected: Bottle): Boolean {
         if (fresh.locked != expected.locked) return false
         if (fresh.sinkOnly != expected.sinkOnly) return false
+        // frozen ignored (v0.34 jitter/thaw tolerance, see above):
+        // an iced bottle is tappable either way, contents decide.
         if (fresh.onlyColor != null && expected.onlyColor != null &&
             fresh.onlyColor != expected.onlyColor) return false
         if (fresh.sinkOnly) {
@@ -1120,6 +1218,12 @@ object BoardConsensus {
             } ?: objs[0]
             val sinkVotes = objs.count { it.bottle?.sinkOnly == true }
             val sinkOnly = sinkVotes * 2 > n
+            // Frozen majority (v0.34): one frame's ice misread
+            // cannot freeze/thaw a bottle in the merged board.
+            val frozenVotes = objs.count { it.bottle?.frozen == true }
+            val frozen = frozenVotes * 2 > n
+            val iceFrac = objs.map { it.iceFrac }.filter { it >= 0.0 }
+                .average().takeIf { !it.isNaN() } ?: -1.0
             val capacity = objs.mapNotNull { it.bottle?.capacity }
                 .groupingBy { it }.eachCount()
                 .maxByOrNull { it.value }?.key ?: 4
@@ -1141,9 +1245,10 @@ object BoardConsensus {
                     keyColor = objs.mapNotNull { it.bottle?.keyColor }
                         .groupingBy { it }.eachCount()
                         .maxByOrNull { it.value }
-                        ?.takeIf { it.value * 2 >= n }?.key),
+                        ?.takeIf { it.value * 2 >= n }?.key,
+                    frozen = frozen),
                 note = (rep.note + " consensus$n").trim(),
-                lockConfidence = lockConfidence))
+                lockConfidence = lockConfidence, iceFrac = iceFrac))
             layerConf.add(confs)
         }
         val targets = group.flatMap { it.targetColors }
@@ -1158,7 +1263,8 @@ object BoardConsensus {
             "bottles=$modalCount covered=${bottles.count { it.kind == ObjectKind.COVERED_BOTTLE }} " +
             "empty=${bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE }} " +
             "racks=${obstacles.count { it.kind == ObjectKind.RACK }} " +
-            "ad=${obstacles.count { it.kind == ObjectKind.AD_BOTTLE }}" +
+            "ad=${obstacles.count { it.kind == ObjectKind.AD_BOTTLE }} " +
+            "frozen=${bottles.count { it.bottle?.frozen == true }}" +
             (if (targets.isNotEmpty())
                 " targets=${targets.joinToString(",") { Palette.name(it) }}" else "") +
             if (sackTargets.isNotEmpty())
@@ -1478,7 +1584,8 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val note = "bottles=${bottles.size} covered=${bottles.count { it.kind == ObjectKind.COVERED_BOTTLE }} " +
             "empty=${bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE }} " +
             "racks=${obstacles.count { it.kind == ObjectKind.RACK }} " +
-            "ad=${obstacles.count { it.kind == ObjectKind.AD_BOTTLE }}" +
+            "ad=${obstacles.count { it.kind == ObjectKind.AD_BOTTLE }} " +
+            "frozen=${bottles.count { it.bottle?.frozen == true }}" +
             (if (targets.isNotEmpty()) " targets=${targets.joinToString(",") { Palette.name(it) }}" else "") +
             if (sackTargets.isNotEmpty()) " sackTargets=${sackTargets.joinToString(",") { Palette.name(it) }}" else ""
         return BoardReading(ScreenKind.BOARD, board, bottles, obstacles, note, targets,
@@ -1786,8 +1893,20 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val splitComps = ArrayList<Comp>()
         for (c in comps) {
             val cw = c.right - c.left; val ch = c.bottom - c.top
-            if (ch > medianH * 1.45 && cw > narrowW * 1.7) {
+            // Ice cluster (v0.34, L200): the connected cyan ice
+            // strip merges a whole row of normal-height bottles
+            // into one wide component (measured 399x360 = 3
+            // bottles, classified RACK pre-v0.34, bottom row lost).
+            // Split wide NORMAL-height comps only with positive
+            // ice evidence in the bottom band — racks/cabinets
+            // have no bright-cyan base and are never split.
+            val iceCluster = cw > narrowW * 1.7 &&
+                ch <= medianH * 1.45 &&
+                IceDetector.stats(c.left, c.top, c.right, c.bottom, px)
+                    .let { it.overallFrac >= IceDetector.OVERALL_THRESHOLD }
+            if ((ch > medianH * 1.45 || iceCluster) && cw > narrowW * 1.7) {
                 val n = max(2, Math.round(cw.toDouble() / (narrowW * 1.18)).toInt())
+                    .coerceAtMost(6)
                 val bounds = ArrayList<Int>(); bounds.add(c.left)
                 for (k in 1 until n) {
                     val target = c.left + cw * k / n
@@ -2196,6 +2315,16 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         if (cw > narrowW * 1.7) {
             return DetectedObject(ObjectKind.OTHER, c.left, c.top, c.right, c.bottom, note = "wide object")
         }
+        // Ice base (v0.34, L200): bright cyan strip in the
+        // bottom band, edge-to-edge. Computed before interior
+        // stats so ice pixels are not counted as liquid (cyan
+        // is saturated and palette-matches light-blue).
+        val iceStats = IceDetector.stats(c.left, c.top, c.right, c.bottom, px)
+        val frozen = iceStats.frozen
+        val iceNote = if (frozen)
+            " FROZEN iceFrac=${"%.2f".format(iceStats.overallFrac)}" +
+            " bright=${"%.2f".format(iceStats.brightFrac)}" +
+            " edge=${"%.2f".format(iceStats.edgeFrac)}" else ""
         // Interior statistics, incl. purple fraction in the BOTTOM third.
         // v0.3: a liquid bottle with purple top layers + a yellow layer
         // (reload board bottle[1]: pink/yellow/purple/purple) passed the
@@ -2263,6 +2392,11 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 // only fed this empty-vs-liquid fraction; exact color
                 // identity still comes from layer sampling/clustering.
                 if (!Palette.isWoodTan(r, g, b) &&
+                    // Ice pixels in the bottom band are not liquid
+                    // (v0.34; only when frozen, so a real light-blue
+                    // bottom layer in a normal bottle still counts).
+                    !(frozen && y >= c.bottom - ch * 22 / 100 &&
+                        IceDetector.isIcePixel(r, g, b)) &&
                     sat > 0.30 && maxOf(r, g, b) > 55 &&
                     Palette.dist(r, g, b, bg[0], bg[1], bg[2]) > 55) liquid++
                 x += 4
@@ -2586,7 +2720,8 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 else sampleLayers(c, px, bg, tagged = false,
                     capacity = capacity,
                     interiorTopOverride = interiorTop,
-                    interiorBottomOverride = interiorBottom)
+                    interiorBottomOverride = interiorBottom,
+                    frozen = frozen)
             val tallLayers = tallSamples.map { UNKNOWN }.toMutableList()
             // Matching-color-only is enforced by legalMoves' top-color
             // rule (prefilled top = the color); onlyColor stays null
@@ -2596,23 +2731,28 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 else ObjectKind.LIQUID_BOTTLE,
                 c.left, c.top, c.right, c.bottom,
                 bottle = Bottle(tallLayers, capacity,
-                    onlyColor = null, sinkOnly = clay),
+                    onlyColor = null, sinkOnly = clay, frozen = frozen),
                 note = "tall bottle cap=$capacity clay=$clay " +
                     "clayFrac=${"%.2f".format(clayFrac)} " +
-                    if (clay) "(pour-in only, matching color)" else "",
-                samples = tallSamples, bottleEvidence = sil.neckEvidence)
+                    (if (clay) "(pour-in only, matching color)" else "") + iceNote,
+                samples = tallSamples, bottleEvidence = sil.neckEvidence,
+                iceFrac = iceStats.overallFrac)
         }
         // Empty dark bottle — but a rope/tag bottle emptied of wrong
         // colors keeps its tag (it still only accepts the tag color).
         if (liquidFrac < 0.12f) {
             return DetectedObject(ObjectKind.EMPTY_BOTTLE, c.left, c.top, c.right, c.bottom,
-                bottle = Bottle(emptyList(), cal.capacity, onlyColor = onlyColor),
-                note = if (tagged) "empty tagged bottle onlyColor=" +
+                bottle = Bottle(emptyList(), cal.capacity, onlyColor = onlyColor,
+                    frozen = frozen),
+                note = (if (tagged) "empty tagged bottle onlyColor=" +
                     "${Palette.name(onlyColor ?: UNKNOWN)} tagConf=${"%.2f".format(tagConfidence)}" +
-                    " votes=[$tagVotes]" else "empty",
-                tagConfidence = tagConfidence, tagVotes = tagVotes, bottleEvidence = sil.neckEvidence)
+                    " votes=[$tagVotes]" else "empty") + iceNote,
+                tagConfidence = tagConfidence, tagVotes = tagVotes,
+                bottleEvidence = sil.neckEvidence,
+                iceFrac = iceStats.overallFrac)
         }
-        val samples = sampleLayers(c, px, bg, tagged, medianH = medianH)
+        val samples = sampleLayers(c, px, bg, tagged, medianH = medianH,
+            frozen = frozen)
         // Layers list is mutable and filled by resolveColors after adaptive
         // clustering across the whole frame.
         val layers = samples.map { UNKNOWN }.toMutableList()
@@ -2623,24 +2763,30 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             return DetectedObject(ObjectKind.COVERED_BOTTLE, c.left, c.top, c.right, c.bottom,
                 bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor, locked = true,
                     keyLayer = samples.indexOfFirst { it.hasKey },
-                    keyColor = samples.firstOrNull { it.hasKey }?.keyColor),
-                note = "ambiguous sack (low lock confidence, plans as revealed) [$sackEvidence]",
+                    keyColor = samples.firstOrNull { it.hasKey }?.keyColor,
+                    frozen = frozen),
+                note = "ambiguous sack (low lock confidence, plans as revealed) [$sackEvidence]" + iceNote,
                 samples = samples,
                 tagConfidence = tagConfidence, tagVotes = tagVotes,
-                lockConfidence = 0.45, sackEvidence = sackEvidence, bottleEvidence = sil.neckEvidence)
+                lockConfidence = 0.45, sackEvidence = sackEvidence,
+                bottleEvidence = sil.neckEvidence,
+                iceFrac = iceStats.overallFrac)
         }
         return DetectedObject(ObjectKind.LIQUID_BOTTLE, c.left, c.top, c.right, c.bottom,
             bottle = Bottle(layers, cal.capacity, onlyColor = onlyColor,
                 keyLayer = samples.indexOfFirst { it.hasKey },
-                keyColor = samples.firstOrNull { it.hasKey }?.keyColor),
+                keyColor = samples.firstOrNull { it.hasKey }?.keyColor,
+                frozen = frozen),
             note = (if (tagged) "tagged bottle onlyColor=${Palette.name(onlyColor ?: UNKNOWN)}" +
                 " tagConf=${"%.2f".format(tagConfidence)} votes=[$tagVotes]" else "") +
-                if (sackCandidate) " revealed-not-sack [$sackEvidence]" else "",
+                (if (sackCandidate) " revealed-not-sack [$sackEvidence]" else "") + iceNote,
             samples = samples,
             tagConfidence = tagConfidence,
             tagVotes = tagVotes,
             lockConfidence = if (sackCandidate) 0.05 else -1.0,
-            sackEvidence = if (sackCandidate) sackEvidence else "", bottleEvidence = sil.neckEvidence)
+            sackEvidence = if (sackCandidate) sackEvidence else "",
+            bottleEvidence = sil.neckEvidence,
+            iceFrac = iceStats.overallFrac)
     }
 
     /** Sample layer colors bottom-to-top. Multiple columns avoiding the
@@ -2661,7 +2807,8 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                              capacity: Int = cal.capacity,
                              interiorTopOverride: Int? = null,
                              interiorBottomOverride: Int? = null,
-                             medianH: Int = 0): List<LayerSample> {
+                             medianH: Int = 0,
+                             frozen: Boolean = false): List<LayerSample> {
         val cw = c.right - c.left; val ch = c.bottom - c.top
         val baseCols = if (tagged)
             listOf(0.16f, 0.21f, 0.26f, 0.31f, 0.36f, 0.41f)
@@ -2684,6 +2831,16 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 val pb = col and 0xFF
                 // Mask cream tag pixels (tag card + medallion discs).
                 if (pr > 195 && pg > 170 && pb > 130) continue
+                // Mask ice cyan in the frozen bottom band (v0.34):
+                // the pointed tip tapers inside the ice, flank
+                // columns are ice and outvoted the tip color
+                // (L200 orange/brown/red/yellow tips read
+                // light-blue). Remaining pixels are the tip
+                // liquid. Caveat: a light-blue tip itself is
+                // ice-colored and would be masked — ambiguous
+                // by construction, noted in README.
+                if (frozen && y >= c.bottom - ch * 22 / 100 &&
+                    IceDetector.isIceMaskPixel(pr, pg, pb)) continue
                 // Mask cabinet wood (v0.20): never a liquid layer.
                 if (Palette.isWoodTan(pr, pg, pb)) continue
                 // Mask key-glyph pixels (v0.16, Level 177): light
@@ -2783,14 +2940,26 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             val bandBottom = interiorBottom - i * layerH
             val bandTop = bandBottom - layerH
             val bandH = max(1, bandBottom - bandTop)
-            val midTop = bandTop + bandH * 22 / 100
+            // Frozen bottom band starts higher (see midBottom):
+            // pointed tip color lives in the band's upper part.
+            val midTop = if (frozen && i == 0)
+                bandTop + bandH * 8 / 100
+            else bandTop + bandH * 22 / 100
             // Tall clay bottle bottom band (v0.14): stone base wraps
             // the lower part of the bottom layer (cream rows masked,
             // shadow rows dark -> read "?"). Sample the upper slice
             // of the bottom band, above the stone.
-            val midBottom = if (capacity > cal.capacity && i == 0)
-                bandTop + bandH * 55 / 100
-            else bandBottom - bandH * 22 / 100
+            // Frozen bottom band (v0.34): the pointed bottom
+            // layer tapers into the ice; below its tip the center
+            // columns are ice cyan (reads light-blue). Sample the
+            // upper slice of the bottom band, where the pointed
+            // tip color still fills the center columns.
+            val midBottom = when {
+                frozen && i == 0 -> bandTop + bandH * 42 / 100
+                capacity > cal.capacity && i == 0 ->
+                    bandTop + bandH * 55 / 100
+                else -> bandBottom - bandH * 22 / 100
+            }
             val band = liquidRows.filter { it.y in midTop..midBottom }
                 .ifEmpty { liquidRows.filter { it.y in bandTop..bandBottom } }
             if (band.isEmpty()) {
@@ -2835,7 +3004,12 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             // (yellow/blue/pink/lime/purple). Liquid sample comes
             // from the dominant cluster, key pixels masked out.
             var keyColor: Int? = null
-            if (!hidden && capacity == cal.capacity) {
+            // Frozen bottles: cyan glass tint over purple layers
+            // reads as a slate/purple key glyph (L200 bottles
+            // 8/11 false key@layer2). Ice+key combo unobserved;
+            // suppress key detection while frozen rather than
+            // distort planning with a phantom key.
+            if (!hidden && capacity == cal.capacity && !frozen) {
                 val byId = HashMap<Int, MutableList<Triple<Int, Int, Int>>>()
                 val edgeById = HashMap<Int, MutableList<Triple<Int, Int, Int>>>()
                 val centerCounts = HashMap<Int, Int>()
@@ -2850,6 +3024,10 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                         val pb = col and 0xFF
                         if (!(pr > 195 && pg > 170 && pb > 130) &&
                             !Palette.isWoodTan(pr, pg, pb) &&
+                            // Ice cyan in the bottom band is not a
+                            // key glyph / liquid cluster (v0.34).
+                            !(frozen && sy >= c.bottom - ch * 22 / 100 &&
+                                IceDetector.isIceMaskPixel(pr, pg, pb)) &&
                             saturation(pr, pg, pb) > 0.40f &&
                             maxOf(pr, pg, pb) > 70) {
                             val m = Palette.match(pr, pg, pb, 75.0)
@@ -2921,8 +3099,9 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             samples.add(LayerSample(
                 sampleR, sampleG, sampleB,
                 gray = hidden || grayFrac > 0.6f,
-                hasKey = keyColor != null || legacyKey,
-                keyColor = keyColor ?: if (legacyKey) Palette.PURPLE else null))
+                hasKey = !frozen && (keyColor != null || legacyKey),
+                keyColor = if (frozen) null
+                    else keyColor ?: if (legacyKey) Palette.PURPLE else null))
         }
         return samples
     }

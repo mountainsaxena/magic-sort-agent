@@ -734,12 +734,32 @@ class Executor(private val context: Context) {
                         AgentBus.log("Tap-pair override $f->$t invalid on current board — ignoring")
                         continue
                     }
+                    // Ice (v0.34): frozen source/destination are
+                    // tappable (normal pour rules); a non-matching
+                    // pour into a non-empty frozen bottle is not.
+                    if (board.bottles[t].frozen && !board.bottles[t].isEmpty &&
+                        board.bottles[t].top != board.bottles[f].top) {
+                        AgentBus.log("Tap-pair override $f->$t: non-matching pour into iced bottle — ignoring")
+                        continue
+                    }
                     val amount = if (board.bottles[f].topGroup <= board.bottles[t].free) board.bottles[f].topGroup else 0
                     if (amount <= 0) {
                         AgentBus.log("Tap-pair override $f->$t: nothing pourable — ignoring")
                         continue
                     }
                     listOf(Move(f, t, amount, board.bottles[f].top ?: -1))
+                } else if (planBoard.bottles.any { it.frozen && !it.isComplete }) {
+                    // Ice cluster (v0.34, L200): partial planner
+                    // first — it strongly prioritizes solving an
+                    // iced bottle (empty/complete -> cluster thaws)
+                    // and replans after the thaw. Exact A* would
+                    // happily pour out of mixed iced bottles for
+                    // many moves before thawing, which is exactly
+                    // the unverified mechanic to test last, not
+                    // first. Once thawed, exact solving resumes.
+                    AgentBus.log("Ice cluster: ${planBoard.bottles.count { it.frozen }} frozen bottle(s) — " +
+                        "partial planner prioritizing iced-bottle solve/thaw")
+                    partialPlan(planBoard, reading)
                 } else if (!planBoard.hasUnknown && planBoard.bottles.none { it.locked }) {
                     // Fully known board: exact solver first. If it cannot
                     // prove a solution (misread / cap), fall back to the
@@ -822,7 +842,9 @@ class Executor(private val context: Context) {
                     val escape = after0.bottles[m0.to].isComplete ||
                         after0.bottles.any { !it.locked &&
                             it.top == magicsort.solver.UNKNOWN } ||
-                        planBoard.bottles.any { it.locked }
+                        planBoard.bottles.any { it.locked } ||
+                        // Ice thaw is an unlock transition (v0.34).
+                        Solver.thawsIce(planBoard, m0)
                     if (lastSolveProvenDead || !escape) {
                         // Soft-tag trial before re-read/rescue:
                         // death may be a tag misread artifact.
@@ -875,9 +897,23 @@ class Executor(private val context: Context) {
                     AgentBus.log("Plan $move touches a completed/corked or clay-base source bottle — replanning, no tap")
                     continue
                 }
+                if (expectedDst.frozen && !expectedDst.isEmpty &&
+                    expectedDst.top != move.color) {
+                    AgentBus.log("Plan $move: non-matching pour into iced bottle — replanning, no tap")
+                    continue
+                }
                 val expectedAfter = Solver.apply(planBoard, move)
                 AgentBus.log("Move ${describeMoves(listOf(move))}: " +
-                    "${Palette.name(move.color)} x${move.amount}")
+                    "${Palette.name(move.color)} x${move.amount}" +
+                    when {
+                        Solver.thawsIce(planBoard, move) ->
+                            " — solves iced bottle, expecting ice cluster to break/thaw"
+                        expectedSrc.frozen ->
+                            " — pours OUT of iced bottle ${move.from} toward solving it"
+                        expectedDst.frozen ->
+                            " — pours INTO iced bottle ${move.to} toward completing it"
+                        else -> ""
+                    })
 
                 // Attempt the pour; retry if board unchanged (tap didn't
                 // register / stale frame), escalating waits each attempt.
@@ -969,6 +1005,18 @@ class Executor(private val context: Context) {
                         srcObj.bottle?.sinkOnly == true) {
                         AgentBus.log("Fresh read: $move source/destination is " +
                             "completed/corked or clay-base source — replanning, no tap")
+                        outcome = "identity"
+                        break
+                    }
+                    // Ice fresh-read guard (v0.34, like sinkOnly):
+                    // frozen SOURCE is tappable by design; frozen
+                    // destination must be empty or matching-top.
+                    if (dstObj.bottle?.frozen == true &&
+                        dstObj.bottle.isEmpty.not() &&
+                        dstObj.bottle.top != move.color) {
+                        AgentBus.log("Fresh read: destination ${move.to} is iced " +
+                            "with top ${dstObj.bottle.top?.let { Palette.name(it) }} " +
+                            "but pour is ${Palette.name(move.color)} — replanning, no tap")
                         outcome = "identity"
                         break
                     }
