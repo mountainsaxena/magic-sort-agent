@@ -90,6 +90,21 @@ class Executor(private val context: Context) {
     private data class SuspectSource(val x: Float, val y: Float,
         val layers: List<Int>, var cyclesLeft: Int)
     private var suspectSource: SuspectSource? = null
+    // Suspect PAIR (v0.25, relay 6590-6633): orange x2 from the
+    // orange-tagged bottle 3 into bottle 4 [orange] lifted but
+    // never poured, across two full attempts. Geometry was
+    // proven (bottle 4's center had just worked as a source),
+    // capacity fit, so the game rejected that specific pour
+    // (shade mismatch / tagged-bottle rule) — not a dead source:
+    // bottle 3 may still pour elsewhere, bottle 4 may still
+    // receive. Exclude only the exact (srcLayers -> dstLayers,
+    // color) pair for several cycles; planner takes the
+    // alternative line instead of re-planning the same pour
+    // after one suspect-source cycle (which is what happened
+    // at relay 6623).
+    private data class SuspectPair(val srcLayers: List<Int>,
+        val dstLayers: List<Int>, val color: Int, var cyclesLeft: Int)
+    private var suspectPair: SuspectPair? = null
     private var pendingReading: BoardReading? = null
     private var pendingReadingMs: Long = 0
     // Per-move timing breakdown (v0.12) logged to relay.
@@ -114,6 +129,7 @@ class Executor(private val context: Context) {
         identityFailStreak = 0
         stuckRecoveredStates.clear()
         suspectSource = null
+        suspectPair = null
         overrideMove = null
         totalGuard.reset()
         lastFullReading = null
@@ -439,8 +455,9 @@ class Executor(private val context: Context) {
                         maxExpansions = 120_000, maxMillis = 220)) {
                         is SolveResult.Solved -> {
                             val first = r.moves.firstOrNull()
-                            if (first != null && first.from in suspectIndices(reading)) {
-                                AgentBus.log("Exact solution starts from suspect source ${first.from} — partial planner excluding it")
+                            if (first != null && (first.from in suspectIndices(reading) ||
+                                (first.from to first.to) in suspectPairMoves(planBoard))) {
+                                AgentBus.log("Exact solution starts from suspect source/pair ${first.from}->${first.to} — partial planner excluding it")
                                 partialPlan(planBoard, reading)
                             } else if (first != null &&
                                 Solver.apply(planBoard, first).canonical() in history) {
@@ -546,20 +563,34 @@ class Executor(private val context: Context) {
                         break
                     }
                     identityFailStreak = 0
-                    if (attempt > 1) {
-                        // Retry after no-change: a stale selection may be
-                        // active (source lifted). Tap source once to
-                        // deselect, settle, then fresh pair below.
-                        AgentBus.log("Retry attempt $attempt: tapping source to clear any stale selection")
-                        tapAndWait(srcObj.centerX, srcObj.centerY)
-                        sleep(400)
+                    // v0.25 retry choreography (relay 6590-6633):
+                    // the old retry tapped the source first to
+                    // "clear stale selection" — but Sonam could
+                    // SEE the orange bottle lifted, i.e. selection
+                    // was live, so that tap DESELECTED it and the
+                    // destination tap merely selected bottle 4.
+                    // Retry was guaranteed to fail. Now:
+                    // attempt 2 = destination tap ONLY (source may
+                    // still be lifted; if it pours, done).
+                    // attempt 3 = fresh pair, long lift wait, no
+                    // pre-deselect tap.
+                    if (attempt == 2) {
+                        AgentBus.log("Retry attempt 2: destination-only tap " +
+                            "(source may still be lifted; no source tap)")
+                    } else {
+                        // Tagged/full bottles lift slower (rope
+                        // animation): give the lift time to settle
+                        // before the destination tap lands.
+                        val liftWait = if (expectedSrc.onlyColor != null ||
+                            expectedSrc.layers.size >= expectedSrc.capacity)
+                            maxOf(interTap, 650L) else interTap
+                        AgentBus.log("Tap attempt $attempt/3: source ${move.from} " +
+                            "at (${srcObj.centerX.toInt()},${srcObj.centerY.toInt()}), inter-tap ${liftWait}ms")
+                        if (!tapAndWait(srcObj.centerX, srcObj.centerY)) {
+                            stop("tap refused (game not foreground?)"); return
+                        }
+                        sleep(liftWait)
                     }
-                    AgentBus.log("Tap attempt $attempt/3: source ${move.from} " +
-                        "at (${srcObj.centerX.toInt()},${srcObj.centerY.toInt()}), inter-tap ${interTap}ms")
-                    if (!tapAndWait(srcObj.centerX, srcObj.centerY)) {
-                        stop("tap refused (game not foreground?)"); return
-                    }
-                    sleep(interTap)
                     if (paused) {
                         // Paused mid-pour: do not tap destination.
                         // Selection may be stale on resume; replan.
@@ -750,25 +781,28 @@ class Executor(private val context: Context) {
                                 "tap may not have registered; retrying with longer waits")
                             logMoveTiming(move, movesMade + 1, attempt,
                                 tapMs, verifyMs, poll)
-                            if (attempt >= 2) {
-                                // v0.20: two no-effect pours =
-                                // suspect source (wood remnant /
-                                // unreadable), not tap failure.
-                                // Exclude it one cycle and replan
-                                // an alternative instead of a 3rd
-                                // identical tap + stuck stop.
-                                val src = reading.bottles[move.from]
-                                suspectSource = SuspectSource(
-                                    src.centerX, src.centerY,
-                                    planBoard.bottles[move.from].layers, 3)
+                            if (attempt >= 3) {
+                                // v0.25: three no-effect attempts
+                                // (pair / dest-only / long-wait pair)
+                                // = game rejects this specific pour
+                                // (relay 6590: tagged orange into
+                                // [orange], geometry proven, fit
+                                // proven). Suspect the PAIR, not the
+                                // source: exclude exact src->dst
+                                // layers+color for 6 cycles and
+                                // replan the alternative line.
+                                suspectPair = SuspectPair(
+                                    planBoard.bottles[move.from].layers,
+                                    planBoard.bottles[move.to].layers,
+                                    move.color, 6)
                                 pendingReading = null
-                                AgentBus.log("Pour no-effect x2: source ${move.from} " +
-                                    "marked suspect/unreadable at " +
-                                    "(${src.centerX.toInt()},${src.centerY.toInt()}) " +
-                                    "layers=${planBoard.bottles[move.from].layers.map { Palette.name(it) }} " +
-                                    "— excluded as source, replanning alternative")
-                                RelayClient.event("suspect_source",
-                                    "source ${move.from} no-effect x2, excluded one cycle")
+                                AgentBus.log("Pour no-effect x3: pair ${move.from}->${move.to} " +
+                                    "${Palette.name(move.color)} marked suspect " +
+                                    "(src=${planBoard.bottles[move.from].layers.map { Palette.name(it) }} " +
+                                    "dst=${planBoard.bottles[move.to].layers.map { Palette.name(it) }}) " +
+                                    "— excluded 6 cycles, replanning alternative")
+                                RelayClient.event("suspect_pair",
+                                    "pair ${move.from}->${move.to} ${Palette.name(move.color)} no-effect x3, excluded 6 cycles")
                                 outcome = "identity"
                                 break
                             }
@@ -831,6 +865,21 @@ class Executor(private val context: Context) {
         }.toSet()
     }
 
+    /** v0.25: index pairs matching the suspect pour by exact
+     *  src/dst layers + top color, for planner forbidden set. */
+    private fun suspectPairMoves(board: Board): Set<Pair<Int, Int>> {
+        val sp = suspectPair ?: return emptySet()
+        val out = mutableSetOf<Pair<Int, Int>>()
+        for (i in board.bottles.indices) for (j in board.bottles.indices) {
+            if (i != j && board.bottles[i].layers == sp.srcLayers &&
+                board.bottles[j].layers == sp.dstLayers &&
+                board.bottles[i].top == sp.color) out.add(i to j)
+        }
+        if (out.isNotEmpty())
+            AgentBus.log("Planning excluding suspect pair(s) $out")
+        return out
+    }
+
     /** v0.3 uncertainty-aware partial plan: log chosen move, heuristic
      *  scores and top alternatives with reasons; return single move. */
     private fun partialPlan(board: Board, reading: BoardReading): List<Move>? {
@@ -841,7 +890,8 @@ class Executor(private val context: Context) {
             // v0.23: plan was 1-24ms live vs 2-3.3s verify; give
             // the deeper/diverse beam a real budget.
             maxDepth = 12, beamWidth = 300, maxMillis = 600,
-            forbidden = recentCycleMoves(), excludedSources = excluded,
+            forbidden = recentCycleMoves() + suspectPairMoves(board),
+            excludedSources = excluded,
             racks = reading.obstacles.count { it.kind == ObjectKind.RACK },
             // v0.22: last executed move — planner must not reverse
             // it or empty-swap twice (relay 4491-4503 ping-pong).
@@ -850,6 +900,10 @@ class Executor(private val context: Context) {
         suspectSource?.let {
             it.cyclesLeft--
             if (it.cyclesLeft <= 0) suspectSource = null
+        }
+        suspectPair?.let {
+            it.cyclesLeft--
+            if (it.cyclesLeft <= 0) suspectPair = null
         }
         if (pp == null) return null
         val alt = pp.alternatives.take(3).joinToString(" | ") { sm ->

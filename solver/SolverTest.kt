@@ -1134,6 +1134,33 @@ fun main() {
             "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
     }
 
+    // v0.25 relay 6585 board: cabinet hallucinated as bottle 3
+    // [orange,pink,orange,orange] tag=orange; pour 3->4 orange
+    // x2 no-effect x3. With that pair forbidden (suspect pair),
+    // planner must take the alternative 2->0 pink, not retry 3->4.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(6, 6)),                       // pink x2
+            Bottle(listOf(5, 5, 5, 5)),                 // purple done
+            Bottle(listOf(1, 4, 6), keyLayer = 1, keyColor = 7),
+            Bottle(listOf(2, 6, 2, 2), onlyColor = 2),  // cabinet fake
+            Bottle(listOf(2)),                          // orange
+            Bottle(listOf(16, 16, 16, 16)),
+            Bottle(listOf(0, 0, 0, 0)),
+            Bottle(listOf(3, 3, 3, 3)),
+            Bottle(listOf(2, 17, 17, 17)),
+            Bottle(listOf(2, 4, 7, 1)),
+            Bottle(listOf(4, 7, 7), keyLayer = 0, keyColor = 6),
+            Bottle(listOf(11, 11, 11)),
+            Bottle(listOf(8, 8, 8, 8))))
+        val pp = Solver.planProgress(board, racks = 1,
+            forbidden = setOf(3 to 4),
+            maxDepth = 12, beamWidth = 300, maxMillis = 600)
+        check("6585 suspect-pair: alternative pink 2->0, not cabinet 3->4",
+            pp != null && pp.move.from == 2 && pp.move.to == 0,
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

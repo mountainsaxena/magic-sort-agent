@@ -1549,6 +1549,39 @@ fun main(args: Array<String>) {
 
     fixture179Fresh(::check, ::readFixture)
 
+    // ---- v0.25 Level 184: saturated-orange padlocked cabinet ----
+    // Relay 6590-6744: cabinet at (148,1240) read as bottle
+    // [orange,pink,orange,orange] tag=orange (wood doors = orange
+    // layers, pink padlock = pink layer). Planner kept pouring
+    // "from" the cabinet; taps did nothing. Cabinet must be a
+    // RACK obstacle with pink padlock target, never a bottle.
+    run {
+        ColorRegistry.reset()
+        val r184 = readFixture("board-level184.png")
+        println("184 note: ${r184.note}")
+        r184.bottles.forEachIndexed { i, b ->
+            println("184 bottle[$i] ${b.kind} x=${b.left}..${b.right} y=${b.top}..${b.bottom} " +
+                "layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+                "tag=${b.bottle?.onlyColor?.let { Palette.name(it) }} ${b.note}")
+        }
+        r184.obstacles.forEach { o ->
+            println("184 obstacle ${o.kind} x=${o.left}..${o.right} y=${o.top}..${o.bottom} ${o.note}")
+        }
+        check("184 board", r184.screen == ScreenKind.BOARD, r184.note)
+        check("184 cabinet is rack, not bottle",
+            r184.obstacles.count { it.kind == ObjectKind.RACK } >= 1 &&
+                r184.bottles.none {
+                    it.bottle?.layers == listOf(2, 6, 2, 2) },
+            "racks=${r184.obstacles.count { it.kind == ObjectKind.RACK }} " +
+                "bottles=${r184.bottles.size}")
+        check("184 pink padlock target",
+            Palette.PINK in r184.targetColors,
+            "targets=${r184.targetColors.map { Palette.name(it) }}")
+        check("184 obstacles never tappable",
+            r184.obstacles.none { it.tappable })
+        ColorRegistry.reset()
+    }
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

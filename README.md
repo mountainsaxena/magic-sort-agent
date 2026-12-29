@@ -1320,3 +1320,36 @@ the level fresh (current board is dead), Start. Expect: no
 pour filling a bottle over a buried key, and empty spends
 that start completion chains are allowed. Untested
 on-device.
+
+### v0.25: saturated-orange cabinet + suspect pair + retry choreography
+
+Live Level 184 (relay 6590-6744): the padlocked cabinet at
+(148,1240) read as bottle [orange,pink,orange,orange]
+tag=orange — saturated orange wood doors (rgb ~214,92,5,
+blue ~0, so strict tan-wood test b>=40 missed; woodFrac sat
+at the 0.10 threshold in Sonam's screenshot, below it live)
+plus pink padlock as the pink layer. Planner kept pouring
+"from" the cabinet (3->4, then 3->8 orange x2); taps did
+nothing, suspect-source exclusion replanned the same pour
+one cycle later, and the retry's source tap deselected any
+live selection, guaranteeing retry failure.
+
+Fixes:
+- Cabinet: saturated-orange door pattern (cabOrange>0.28 +
+  padlock-pink 0.03-0.32 + oversize vs median bottle
+  129x393 vs 117x357) classifies RACK with pink padlock
+  target, never tappable. Fixture board-level184.png:
+  bottles=13 racks=1 targets=pink.
+- Retry: attempt 2 destination-only tap (source may still be
+  lifted), attempt 3 fresh pair with long lift wait, no
+  pre-deselect source tap; tagged/full source lift wait 650ms.
+- Suspect PAIR: 3 no-effect attempts exclude exact
+  src->dst layers+color 6 cycles (planner forbidden set +
+  exact-solver guard), alternative line taken instead.
+
+Regression: 184 fixture + relay-6585 suspect-pair solver test
+(pink 2->0 alternative). Solver + fixture suites PASS.
+Retest: install `magicsortagent25.apk` over v0.24, resume
+Level 184 board (no restart needed), Start. Expect cabinet
+counted as rack, pink padlock target, no pour from cabinet.
+Untested on-device.

@@ -1812,6 +1812,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         val thirdTotal = IntArray(3); val thirdBrightPurple = IntArray(3)
         val thirdGold = IntArray(3); val thirdDark = IntArray(3)
         var brightPurple = 0; var dark = 0; var palePink = 0; var wood = 0
+        var cabinetOrange = 0; var padlockPink = 0
         var y = c.top + ch / 8
         while (y < c.bottom - ch / 20) {
             val third = when {
@@ -1846,6 +1847,16 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 // Cabinet wood: strict tan (v0.20) — old test also
                 // matched orange/yellow liquid (blue ~0).
                 if (Palette.isWoodTan(r, g, b)) wood++
+                // Saturated-orange cabinet doors (v0.25, Level 184
+                // relay 6590): wood rgb ~(214,92,5), blue ~0, so
+                // strict tan test (b>=40) misses; doors + pink
+                // padlock read as [orange,pink,orange,orange]
+                // bottle. Per-pixel this overlaps orange liquid;
+                // only used with padlock-pink + oversize geometry.
+                if (r in 175..245 && g in 60..130 && b < 40 &&
+                    hue in 16.0..36.0 && sat > 0.65) cabinetOrange++
+                if (r > 200 && g in 70..170 && b > 170 &&
+                    hue in 295.0..345.0) padlockPink++
                 // Liquid-ish pixel (v0.12 speed): saturated + far from
                 // background. The old per-pixel Palette.match over
                 // every interior sample was a major read cost and
@@ -1900,10 +1911,26 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         // bottle[8] wood read as brown/tag/key, pour no-effect).
         // Strict wood pixels never occur in liquid, so >0.18
         // wood interior is cabinet at any height.
-        if (!forceLiquid && woodFrac > 0.10f) {
+        val cabinetOrangeFrac =
+            if (total == 0) 0f else cabinetOrange.toFloat() / total
+        val padlockPinkFrac =
+            if (total == 0) 0f else padlockPink.toFloat() / total
+        // v0.25: Level 184 cabinet sat exactly at wood=0.10 in
+        // Sonam's screenshot and below it live (racks=0, cabinet
+        // planned as source). Strict tan never occurs in liquid,
+        // so 0.07 is safe (0.05 broke desaturated-orange fixture). Saturated-orange doors need the full
+        // pattern: orange-dominant interior + pink padlock +
+        // oversize vs median bottle (cabinet 129x393 vs bottle
+        // 117x357) — a real orange/pink bottle is median-sized.
+        val saturatedCabinet = cabinetOrangeFrac > 0.28f &&
+            padlockPinkFrac in 0.03f..0.32f &&
+            ch > medianH * 1.05 && cw > narrowW * 1.04
+        if (!forceLiquid && (woodFrac > 0.10f || saturatedCabinet)) {
             val targets = readRackTargets(c, px)
             return DetectedObject(ObjectKind.RACK, c.left, c.top, c.right, c.bottom,
                 note = "cabinet/wood remnant wood=${"%.2f".format(woodFrac)} " +
+                    "cabOrange=${"%.2f".format(cabinetOrangeFrac)} " +
+                    "padPink=${"%.2f".format(padlockPinkFrac)} " +
                     "targets=${targets.joinToString(",") { Palette.name(it) }}: never tap",
                 targetColors = targets)
         }
