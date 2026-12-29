@@ -386,14 +386,75 @@ class Executor(private val context: Context) {
             // post-rescue board re-establishes from consensus
             // instead of reading as regression/incomplete.
             totalGuard.reset()
-            val after = captureAndReadAdaptive(forceConsensus = true)
+            var after = captureAndReadAdaptive(forceConsensus = true)
+            // v0.32 (Sonam: "The select to shuffle did not work.
+            // You have to choose a bottle", relay 13293-13301):
+            // RESHUFFLE icon enters choose-a-bottle mode; the
+            // prompt dims/occludes completed bottles so the read
+            // shrank 13 -> 7 and v0.31 accepted that prompt frame
+            // as a successful rescue, then crashed on stale
+            // indices. Now: pick the best bottle from the
+            // BEFORE board (full mixed, most sealed colors;
+            // never completed/tag/sink/empty), tap it in the
+            // prompt (nearest detected object to its old spot,
+            // else its old coordinates), then verify.
+            if (kind == BoardReader.RescueKind.RESHUFFLE &&
+                    before?.board != null) {
+                val targetIdx = Solver.chooseShuffleBottle(before.board)
+                val targetObj = targetIdx?.let { before.bottles.getOrNull(it) }
+                if (targetIdx != null && targetObj != null) {
+                    val prompt = after
+                    val near = prompt?.bottles?.minByOrNull {
+                        val dx = it.centerX - targetObj.centerX
+                        val dy = it.centerY - targetObj.centerY
+                        dx * dx + dy * dy }
+                    val tapX = near?.centerX ?: targetObj.centerX
+                    val tapY = near?.centerY ?: targetObj.centerY
+                    AgentBus.log("Extreme rescue: RESHUFFLE choose-a-bottle " +
+                        "— tapping bottle $targetIdx " +
+                        "${before.board.bottles[targetIdx].layers.map { Palette.name(it) }} " +
+                        "at (${tapX.toInt()},${tapY.toInt()}) " +
+                        "(prompt read bottles=${prompt?.bottles?.size})")
+                    RelayClient.event("extreme_rescue",
+                        "RESHUFFLE choosing bottle $targetIdx to shuffle")
+                    if (!tapAndWait(tapX, tapY)) {
+                        AgentBus.log("Extreme rescue: shuffle bottle tap refused")
+                        return false
+                    }
+                    sleep(1600)
+                    totalGuard.reset()
+                    after = captureAndReadAdaptive(forceConsensus = true)
+                } else {
+                    AgentBus.log("Extreme rescue: RESHUFFLE no eligible " +
+                        "bottle to shuffle — prompt may still be open")
+                }
+            }
+            // Verify, all kinds (v0.32): a prompt/occluded frame
+            // (bottle count shrunk vs before) is NEVER success.
+            // Undo keeps the count, reshuffle keeps it, +bottle
+            // raises it by one. Re-read a few times for the
+            // prompt/animation to clear before judging.
+            var verifyTries = 0
+            while (beforeCount > 0 && after?.board != null &&
+                    after.bottles.size < beforeCount && verifyTries < 3) {
+                verifyTries++
+                AgentBus.log("Extreme rescue: $kind read shrunk " +
+                    "${after.bottles.size}/$beforeCount (prompt/occlusion?) " +
+                    "— re-reading $verifyTries/3, not accepting as success")
+                sleep(1200)
+                totalGuard.reset()
+                after = captureAndReadAdaptive(forceConsensus = true)
+            }
             if (after == null || after.screen != ScreenKind.BOARD ||
-                    after.board == null) {
+                    after.board == null ||
+                    (beforeCount > 0 && after.bottles.size < beforeCount)) {
                 AgentBus.log("Extreme rescue: $kind left screen=${after?.screen} " +
-                    "(${after?.note}) — possible confirmation/purchase sheet; " +
-                    "tapping nothing further, stopping episode")
+                    "bottles=${after?.bottles?.size}/$beforeCount (${after?.note}) — " +
+                    "possible prompt/confirmation sheet; tapping nothing " +
+                    "further, stopping episode")
                 RelayClient.event("extreme_rescue",
-                    "$kind result unverified screen=${after?.screen}; no further tap")
+                    "$kind result unverified screen=${after?.screen} " +
+                    "bottles=${after?.bottles?.size}/$beforeCount; no further tap")
                 sendFrameForce("extreme-rescue-$kind-unverified")
                 return false
             }
@@ -408,7 +469,11 @@ class Executor(private val context: Context) {
                 // Fresh board: history/loop/progress state from
                 // the dead line must not forbid the rescued one
                 // (undo literally returns to a visited state).
+                // v0.32: also clear recentMoves/override — stale
+                // indices from the pre-rescue board crashed the
+                // planner when the count shrank (relay 13300).
                 history.clear(); stateVisits.clear()
+                recentMoves.clear(); overrideMove = null
                 movesSinceBest = 0; bestScore = Double.NEGATIVE_INFINITY
                 prevCovered = -1; prevCompleted = -1
                 suspectSource = null; suspectPairs.clear()
@@ -731,6 +796,12 @@ class Executor(private val context: Context) {
                 // a low-confidence locked source is unlocked there
                 // with sampled layers, matching its revealed form in
                 // fresh reads (tappable via low lock confidence).
+                if (move.from !in planBoard.bottles.indices ||
+                        move.to !in planBoard.bottles.indices) {
+                    AgentBus.log("Plan $move out of range for " +
+                        "${planBoard.bottles.size}-bottle board — replanning, no tap")
+                    continue
+                }
                 val expectedSrc = planBoard.bottles[move.from]
                 val expectedDst = planBoard.bottles[move.to]
                 // Corked-bottle guard (v0.11): a completed bottle is

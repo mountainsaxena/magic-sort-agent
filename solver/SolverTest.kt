@@ -1288,6 +1288,37 @@ fun main() {
         check("12919 hard rule: planner does not spend last empty 2->3",
             ppHard != null && !(ppHard.move.from == 2 && ppHard.move.to == 3),
             "move=${ppHard?.move} alts=${ppHard?.alternatives?.map { it.move to it.score }}")
+
+        // v0.32 reshuffle choose-a-bottle (relay 13293-13301):
+        // full mixed bottle sealing most colors wins; completed/
+        // tag/sink/empty never chosen. Relay board bottles:
+        // 4:[brown,red,red,forest] 9:[orange,red,brown,blue]tag
+        // 10:[forest,red,magenta,purple] 5/6/7/12 complete.
+        val shuffleBoard = Board(listOf(
+            Bottle(listOf(8, 127, 8)), Bottle(listOf(-1, 4, 127)),
+            Bottle(listOf(-1, 0, 17)), Bottle(listOf(-1, 8, 8)),
+            Bottle(listOf(0, 3, 3, 17)), Bottle(listOf(16, 16, 16, 16)),
+            Bottle(listOf(1, 1, 1, 1)), Bottle(listOf(6, 6, 6, 6)),
+            Bottle(listOf(127, 127)),
+            Bottle(listOf(2, 3, 0, 4), onlyColor = 2),
+            Bottle(listOf(17, 3, 11, 5)), Bottle(listOf(11, 11)),
+            Bottle(listOf(7, 7, 7, 7))))
+        val shufflePick = Solver.chooseShuffleBottle(shuffleBoard)
+        check("13293 shuffle pick: full mixed sealing most (10)",
+            shufflePick == 10, "pick=$shufflePick")
+        check("13293 shuffle pick: never complete/tag/empty",
+            Solver.chooseShuffleBottle(Board(listOf(
+                Bottle(listOf(1, 1, 1, 1)), Bottle(emptyList()),
+                Bottle(listOf(2, 3), onlyColor = 2),
+                Bottle(listOf(4, 4), sinkOnly = true)))) == null)
+        // v0.32 crash guard: stale lastMove indices (11) on a
+        // shrunk 7-bottle prompt board must not crash planning.
+        val shrunk = Board(shuffleBoard.bottles.take(7))
+        val ppShrunk = Solver.planProgress(shrunk,
+            lastMove = Move(11, 5, 0, 11),
+            maxDepth = 8, beamWidth = 100, maxMillis = 1000)
+        check("13300 stale lastMove indices: no crash",
+            true, "plan=${ppShrunk?.move}")
     }
 
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")

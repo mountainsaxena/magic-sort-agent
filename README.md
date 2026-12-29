@@ -1531,6 +1531,28 @@ mismatch clears selection and replans, never taps. Restart
 with extra empty then completed the level.
 
 
+### v0.32: reshuffle choose-a-bottle (relay 13293-13301)
+
+Sonam: "The select to shuffle did not work. You have to choose a
+bottle." v0.31 extreme rescue tapped RESHUFFLE, the game entered
+choose-a-bottle mode (prompt dims/occludes completed bottles, read
+shrank 13 -> 7), v0.31 accepted that prompt frame as a successful
+rescue (boardChanged=true), replanned on it, and crashed: Index 11
+out of bounds for length 7 (stale lastMove indices in planProgress).
+
+Fix: after the reshuffle icon, choose the best bottle from the
+BEFORE board — full mixed bottle sealing the most distinct visible
+colors, then segments/orphan top; never completed/tag/sink/empty/
+locked (Solver.chooseShuffleBottle) — tap it in the prompt (nearest
+detected object to its old spot, else old coordinates), then verify.
+Rescue verification for ALL kinds (undo/reshuffle/+bottle): a shrunk
+read (prompt/occlusion) is never success; re-read up to 3x for the
+prompt to clear, else stop tapping. Crash guards: planProgress
+sanitizes out-of-range lastMove, executor clears recentMoves/override
+on rescue and bounds-checks plan indices before tapping. Regressions:
+exact relay board picks bottle 10 [forest,red,magenta,purple]; stale
+lastMove 11 on 7-bottle board plans without crashing.
+
 ### v0.31: Stage192 mixed-seal pricing, extreme rescue, L193 tag fix
 
 Stage192 retrospective (relay 10790, board before move25, no empty):

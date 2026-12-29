@@ -1088,13 +1088,19 @@ object Solver {
         // makes zero canonical progress; a second one is pure
         // shuffle), whenever an alternative exists. Executor
         // cycle pairs needed 2 repeats within 6 moves — too slow.
-        if (lastMove != null) {
+        // v0.32 crash guard (relay 13300): lastMove indices come
+        // from a previous board; after rescue/prompt reads the
+        // bottle count can shrink (13 -> 7) and stale indices
+        // (11) crashed the executor. Out-of-range = no last move.
+        val lastMoveSafe = lastMove?.takeIf {
+            it.from in board.bottles.indices && it.to in board.bottles.indices }
+        if (lastMoveSafe != null) {
             // Amount may be 0 (executor passes indices only): a
             // swap leaves source empty + destination single-color.
-            val lastWasSwap = board.bottles[lastMove.to].isSingleColor &&
-                board.bottles[lastMove.from].isEmpty
+            val lastWasSwap = board.bottles[lastMoveSafe.to].isSingleColor &&
+                board.bottles[lastMoveSafe.from].isEmpty
             val noReverse = viable.filter {
-                !(it.from == lastMove.to && it.to == lastMove.from) &&
+                !(it.from == lastMoveSafe.to && it.to == lastMoveSafe.from) &&
                     !(lastWasSwap && isEmptySwap(it)) }
             if (noReverse.isNotEmpty()) viable = noReverse
         }
@@ -1132,12 +1138,12 @@ object Solver {
                     apply(after, it).canonical() != board.canonical() }
         }
         fun hardBanned(m: Move): Boolean {
-            if (lastMove != null && m.from == lastMove.to &&
-                m.to == lastMove.from) return true
+            if (lastMoveSafe != null && m.from == lastMoveSafe.to &&
+                m.to == lastMoveSafe.from) return true
             if (isEmptySwap(m)) {
-                val lastWasSwap = lastMove != null &&
-                    board.bottles[lastMove.to].isSingleColor &&
-                    board.bottles[lastMove.from].isEmpty
+                val lastWasSwap = lastMoveSafe != null &&
+                    board.bottles[lastMoveSafe.to].isSingleColor &&
+                    board.bottles[lastMoveSafe.from].isEmpty
                 if (lastWasSwap) return true
                 if (board.canonical() in effHistory) return true
                 if (!swapEnablesNew(m) &&
@@ -1505,5 +1511,36 @@ object Solver {
             }
         }
         return null
+    }
+
+    /** v0.32 reshuffle target (Sonam: "You have to choose a
+     *  bottle"): after the reshuffle icon the game enters
+     *  choose-a-bottle mode. Pick the bottle whose layers most
+     *  need rearranging: full mixed bottle sealing the most
+     *  distinct visible colors under its top group, then most
+     *  segments, then orphan top (no matching destination).
+     *  Never completed, empty, locked, clay sink, or tagged. */
+    fun chooseShuffleBottle(board: Board): Int? {
+        var best: Int? = null; var bestScore = Double.NEGATIVE_INFINITY
+        for ((i, b) in board.bottles.withIndex()) {
+            if (b.isEmpty || b.isComplete || b.locked || b.sinkOnly ||
+                b.onlyColor != null) continue
+            val known = b.layers.filter { it != UNKNOWN }
+            if (known.size < 2) continue
+            val distinct = known.distinct().size
+            if (distinct < 2 && b.layers.none { it == UNKNOWN }) continue
+            val sealed = b.layers.dropLast(b.topGroup.coerceAtLeast(1))
+                .filter { it != UNKNOWN }.distinct().size
+            val orphan = if (b.top != null && b.top != UNKNOWN &&
+                board.bottles.withIndex().none { (j, o) -> j != i &&
+                    !o.locked && !o.isComplete && o.free > 0 &&
+                    (o.isEmpty || o.top == b.top) &&
+                    (o.onlyColor == null || o.onlyColor == b.top) }) 1 else 0
+            val score = (if (b.free == 0) 100.0 else 0.0) +
+                sealed * 30.0 + distinct * 20.0 + b.segments * 5.0 +
+                orphan * 15.0 + known.size
+            if (score > bestScore) { bestScore = score; best = i }
+        }
+        return best
     }
 }
