@@ -2056,3 +2056,38 @@ resume board if still open — on a zero-legal-move-after
 board expect the gate log (`terminalPour=true`), rescue or
 stop with the dying move NOT poured, no No-Moves popup
 caused by the agent.
+
+## v0.40: fresh-board reveal escape from terminal-pour gate (relay 19002-19041)
+
+Fresh 10-bottle board (2 locked, 3 frozen, no empty, nothing
+completed). Only legal move: orange 4->1, uncovering a hidden
+"?" layer in bottle 4. The model after-state has zero known
+legal moves (revealed color unknown), so v0.39's terminal-pour
+gate treated the level's opening move as proven death; extreme
+rescue aborted on the fresh-board zero-moves gate and the agent
+stopped (`agent_stuck` 19041) without ever playing.
+
+Root cause: the terminal-pour gate conflated mid-level death
+(relay 17703, where stopping preserves undo/rescue options)
+with a fresh board's reveal pour, where stopping gains nothing
+— rescue is aborted at zero moves and the reveal is the only
+way the level can start.
+
+Fix: `Solver.freshRevealEscape(board, move, movesMade)` — true
+only at zero moves made, no completed bottle on the board (a
+completed bottle means a resumed mid-level board, v0.39 gate
+still applies), the pour is terminal in the model, and it
+uncovers a hidden layer on the source. Executor logs the escape
+and pours; exact-solver proven death still stops. Guardrails
+unchanged.
+
+Regression (SolverTest): exact relay-19041 board — only legal
+move orange 4->1, terminal in model, fresh escape fires;
+controls: moves-made > 0 and completed-bottle (resumed) boards
+do not escape. Suites: solver 167 PASS (one timing-sensitive
+ice-planner check failed on a single intermediate run, passed
+on reruns; unrelated to this change), fixture 350 PASS.
+Retest: install `magicsortagent40.apk` over v0.39, Start,
+resume board if still open — expect the "Fresh-board reveal
+pour" log and orange 4->1 poured instead of the proven-dead
+stop.

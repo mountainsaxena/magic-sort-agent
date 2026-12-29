@@ -948,7 +948,21 @@ class Executor(private val context: Context) {
                             // completion/key/thaw) — hidden tops,
                             // racks and covered bottles cannot be
                             // reached without a legal move (v0.39).
-                            val escape = !terminalPour &&
+                            // v0.40 exception (relay 19041): on a
+                            // fresh board (zero moves, nothing
+                            // completed) the terminal pour uncovers
+                            // a hidden layer — the reveal is the
+                            // level's opening move, and stopping
+                            // (rescue aborts at zero moves) gains
+                            // nothing. Pour it and re-read.
+                            val freshReveal = terminalPour &&
+                                Solver.freshRevealEscape(
+                                    planBoard, m0, movesMade)
+                            if (freshReveal) AgentBus.log(
+                                "Fresh-board reveal pour $m0: terminal " +
+                                "in model only (hidden layer uncovers) " +
+                                "— pouring, not stopping (v0.40)")
+                            val escape = freshReveal || (!terminalPour &&
                                 (after0.bottles[m0.to].isComplete ||
                                 after0.bottles.any { !it.locked &&
                                     it.top == magicsort.solver.UNKNOWN } ||
@@ -957,7 +971,7 @@ class Executor(private val context: Context) {
                                 // death unproven (v0.38 L209).
                                 rackCount > 0 || coveredNow > 0 ||
                                 // Ice thaw is an unlock transition (v0.34).
-                                Solver.thawsIce(planBoard, m0))
+                                Solver.thawsIce(planBoard, m0)))
                             if (lastSolveProvenDead || !escape) {
                                 if (rescueGateStates.add(canon)) {
                                     AgentBus.log("Proven-dead/all-die board " +

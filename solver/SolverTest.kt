@@ -1622,6 +1622,46 @@ fun main() {
             !Solver.isTerminalPour(swapOnly, Move(0, 2, 2, 2)))
     }
 
+    // ---- v0.40: fresh-board reveal escape (relay 19002-19041) ----
+    // Fresh 10-bottle board, 2 locked, 3 frozen, no empty, nothing
+    // completed. Only legal move: orange 4->1, uncovering a hidden
+    // layer in bottle 4. Model after-state has zero known legal
+    // moves, so v0.39's terminal-pour gate stopped the agent at
+    // zero moves (rescue aborted, agent_stuck 19041) without ever
+    // playing the level's opening reveal.
+    // Colors: pink0 slate1 green2 orange3 blue4 yellow5
+    // light-blue6 purple7 forest8 brown9.
+    run {
+        val b19041 = Board(listOf(
+            Bottle(listOf(0, UNKNOWN, 1)), Bottle(listOf(2, 3)),
+            Bottle(listOf(3, 4, 5, 5)),
+            Bottle(listOf(6, UNKNOWN, 7)),
+            Bottle(listOf(8, UNKNOWN, UNKNOWN, 3)),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN),
+                locked = true),
+            Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN),
+                locked = true),
+            Bottle(listOf(7, 1, 7, 2), frozen = true),
+            Bottle(listOf(4, 4, 4), frozen = true),
+            Bottle(listOf(9, 6, 0, 8), frozen = true)))
+        check("v0.40 relay19041 only legal move is orange 4->1",
+            Solver.legalMoves(b19041) == listOf(Move(4, 1, 1, 3)),
+            "moves=${Solver.legalMoves(b19041)}")
+        check("v0.40 relay19041 pour is terminal in model",
+            Solver.isTerminalPour(b19041, Move(4, 1, 1, 3)))
+        check("v0.40 fresh board: reveal escape pours it",
+            Solver.freshRevealEscape(b19041, Move(4, 1, 1, 3), 0))
+        check("v0.40 mid-level control: no escape after moves made",
+            !Solver.freshRevealEscape(b19041, Move(4, 1, 1, 3), 3))
+        // Completed bottle present = not a fresh board (resumed
+        // mid-level): v0.39 gate still applies.
+        val resumed = Board(b19041.bottles.mapIndexed { i, b ->
+            if (i == 8) Bottle(listOf(4, 4, 4, 4), frozen = true)
+            else b })
+        check("v0.40 resumed-board control: completed bottle, no escape",
+            !Solver.freshRevealEscape(resumed, Move(4, 1, 1, 3), 0))
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

@@ -1818,6 +1818,28 @@ object Solver {
         return legalMoves(after, allowEmptySwap = true).isEmpty()
     }
 
+    /** v0.40 (relay 19002-19041): fresh-board reveal escape from
+     *  the terminal-pour gate. A brand-new board (zero moves made,
+     *  no completed bottle) whose ONLY legal move pours off a top
+     *  group and uncovers a hidden "?" layer is not proven dead:
+     *  the revealed color is unknown to the model (so the
+     *  after-state shows zero known legal moves), but in the game
+     *  it may match a waiting top — that reveal IS the opening
+     *  move of the level. v0.39 gated it like proven death, rescue
+     *  aborted on the fresh-board gate, and the agent stopped at
+     *  zero moves without ever playing. Mid-level terminal pours
+     *  (relay 17703: moves already made, a bottle completed) keep
+     *  the v0.39 gate — there stopping preserves undo/rescue
+     *  options instead of triggering No Available Moves. */
+    fun freshRevealEscape(board: Board, move: Move,
+                          movesMade: Int): Boolean {
+        if (movesMade != 0) return false
+        if (board.bottles.any { it.isComplete }) return false
+        if (!isTerminalPour(board, move)) return false
+        val after = apply(board, move)
+        return after.bottles[move.from].top == UNKNOWN
+    }
+
     /** Replan on the relaxed-destination board and apply the
      *  acceptance gate above. Null = no trial (nothing was
      *  relaxed, relaxed line dies/proven dead, first move does
