@@ -254,6 +254,23 @@ then verify `/health` and an authenticated event round-trip. Note: new
 workers need workers.dev subdomain enabled (POST .../subdomain
 {"enabled":true}; PUT is rejected for this token scheme).
 
+**Storage migration Dec 28, 2026 ~21:55 PT:** D1 free-tier daily row-read
+quota (5M/day, account-wide) was exhausted — every table read 500'd
+until midnight UTC. Main burn: the retention prune
+`DELETE ... WHERE id NOT IN (SELECT ... LIMIT 200)` scanned ~400 rows
+per event insert (~11k events in the UTC day starting 16:00 PT).
+Storage moved to a single Durable Object's SQLite (`RelayDO`, binding
+`RELAY_DO`, separate free quota); prune is now a PK range delete
+(`id <= lastId - 200`). Event/command IDs seeded at 19000 (above last
+D1 id 18595) so watermarks stay monotonic. D1 binding `DB` remains
+bound but unused; the last <=200 D1 events stay in D1, readable after
+quota reset, superseded by DO events. Redeploys must preserve bindings
+ASSETS + DB + RELAY_DO + RELAY_TOKEN secret (`keep_assets`,
+`keep_bindings: ["secret_text"]`, migration tag v1 already applied) —
+`workers_code_deploy.py` alone does NOT carry the DO binding/secret,
+so use a multipart PUT with the full binding list (see worker.js
+header). Frame starts empty after migration; app reposts on next run.
+
 ## Troubleshooting / what to send HAL
 
 If it stops again, HAL likely already has it via relay (state + frame +
