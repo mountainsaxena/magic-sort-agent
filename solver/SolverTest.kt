@@ -1101,6 +1101,39 @@ fun main() {
             "solved=$solved/$games")
     }
 
+    // v0.24 relay 6145 board (racks=1, covered=1, keys pink in
+    // bottle 0 / green in bottle 2): v0.23 poured pink 9->2,
+    // filling bottle 2 full over the buried green key; the
+    // green-padlock cabinet never opened and the board died
+    // game_no_moves 6288. Brown 1->5 into the last empty starts
+    // a slate+brown completion chain (unlock triggers) but the
+    // flat racks -4000 buried it. Planner must pick brown and
+    // must not seal the key.
+    run {
+        val board = Board(listOf(
+            Bottle(listOf(2, 5, 5), keyLayer = 1, keyColor = 6),
+            Bottle(listOf(16, 0, 0, 0)),          // slate brown x3
+            Bottle(listOf(5, 9, 6), keyLayer = 1, keyColor = 7),
+            Bottle(listOf(4, 8, 2, 1)),           // forest lb orange yellow
+            Bottle(listOf(1, 0, 16, 16)),         // yellow brown slate x2
+            Bottle(emptyList()),
+            Bottle(listOf(7, 7, 7)),              // green x3
+            Bottle(listOf(3, 3, 3, 3)),           // red complete
+            Bottle(listOf(5, 8, 16)),             // purple lb slate
+            Bottle(listOf(4, 1, 9, 6)),           // forest yellow blue pink
+            Bottle(List(4) { UNKNOWN }, locked = true),
+            Bottle(listOf(9, 4, 7, 2)),           // blue forest green orange
+            Bottle(listOf(11, 11, 11, 11))))      // magenta complete
+        val pp = Solver.planProgress(board, racks = 1,
+            maxDepth = 12, beamWidth = 300, maxMillis = 600)
+        check("6145 key-seal: not pink 9->2 sealing green key",
+            pp != null && !(pp.move.from == 9 && pp.move.to == 2),
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("6145 key-seal: brown 1->5 completion chain wins",
+            pp != null && pp.move.from == 1 && pp.move.to == 5,
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

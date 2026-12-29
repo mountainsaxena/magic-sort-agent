@@ -351,7 +351,20 @@ object Solver {
             if (b.isComplete) continue
             // Key exposure (v0.16): fewer layers above the key layer
             // = closer to unlocking a padlocked cabinet.
-            if (b.hasKey) score -= (b.layers.size - 1 - b.keyLayer) * 130.0
+            if (b.hasKey) {
+                score -= (b.layers.size - 1 - b.keyLayer) * 130.0
+                // Sealed key (v0.24, relay 6145-6288): a FULL
+                // bottle with the key below its top group can only
+                // reopen if the whole top group fits a matching
+                // destination — pink x2 poured onto the green-key
+                // bottle filled it, the key never poured, the
+                // green-padlock cabinet never opened, and the
+                // board died game_no_moves 6288. Same near-fatal
+                // class as sealed unknowns.
+                if (b.free == 0 &&
+                    b.keyLayer < b.layers.size - b.topGroup)
+                    score -= 900.0
+            }
             if (b.isSingleColor) {
                 score += b.layers.size * b.layers.size * 9.0  // building a bottle
                 // Finish-one-color commitment: near-complete single-color
@@ -552,6 +565,16 @@ object Solver {
         }
         else if (dstBefore.layers.any { it == UNKNOWN } && !reveals)
             adj -= 180.0 // pours onto buried unknowns, burying deeper
+        // Key sealing (v0.24, relay 6145-6288): pouring ONTO a
+        // bottle whose key layer sits below its top buries the
+        // key deeper; filling that bottle full seals it (pink
+        // 9->2 over the green key, cabinet never opened, death
+        // 6288). Price the full seal like sealing unknowns, and
+        // any extra burial at all below a consolidation.
+        if (dstBefore.hasKey &&
+            dstBefore.keyLayer < dstBefore.layers.size - dstBefore.topGroup) {
+            adj -= if (dstAfter.free == 0 && !completes) 2200.0 else 300.0
+        }
         // v0.23 expected reveal value: probability the revealed
         // color (color-count pool) matches a usable top / anchor
         // with free space, vs strands as a distinct top. Analytic
@@ -776,6 +799,15 @@ object Solver {
             val after = apply(board, m)
             val legal = legalAfter(board, m)
             if (legal.isEmpty()) return false
+            // v0.24: filling a bottle full over a buried key
+            // seals the key (relay 6147 pink 9->2 over the green
+            // key; cabinet never opened, game_no_moves 6288).
+            // Unsafe whenever a mobility-safe alternative exists.
+            val dstB = board.bottles[m.to]
+            val dstA = after.bottles[m.to]
+            if (dstA.free == 0 && dstB.hasKey &&
+                dstB.keyLayer < dstB.layers.size - dstB.topGroup &&
+                !completes(board, m)) return false
             val spendsLastEmpty = board.bottles[m.to].isEmpty &&
                 after.bottles.none { it.isEmpty && !it.locked }
             if (spendsLastEmpty && legal.size < 2) return false
@@ -1037,7 +1069,16 @@ object Solver {
                     afterM.bottles[m.to].capacity)
                 afterM.bottles[m.to].layers.count { it == UNKNOWN }
                 else 0
-            val sealPenalty = sealedHidden * 6000.0
+            // v0.24: sealing a buried key under a full bottle is
+            // the same near-fatal class (relay 6147-6288).
+            val dstBeforeM = board.bottles[m.to]
+            val sealedKey = afterM.bottles[m.to].free == 0 &&
+                dstBeforeM.hasKey &&
+                dstBeforeM.keyLayer <
+                    dstBeforeM.layers.size - dstBeforeM.topGroup &&
+                !completes(board, m)
+            val sealPenalty = sealedHidden * 6000.0 +
+                if (sealedKey) 4000.0 else 0.0
             // v0.21 racks penalty: consuming the LAST empty while
             // racks remain (source not emptied, no completion) is
             // how relay 4281 (yellow 3->4) and 4409 (slate 5->3)
@@ -1046,7 +1087,39 @@ object Solver {
             val consumesLastEmpty = racks > 0 && !exempt(m) &&
                 board.bottles[m.to].isEmpty &&
                 afterM.bottles.none { it.isEmpty && !it.locked }
-            val racksPenalty = if (consumesLastEmpty) 4000.0 else 0.0
+            // v0.24 exemption (relay 6145-6288): the flat -4000
+            // also buried brown 1->5 into the last empty, whose
+            // forced chain completes slate then brown within
+            // 4 plies (each completion unlocks a sack/cabinet
+            // phase) — it outscored pink 9->2 before the penalty
+            // (4285 vs 3551) and pink sealed the green key.
+            // Spending the empty to START a short completion
+            // chain is not parking a partial group in it
+            // (v0.21 relay 4281/4409: no completion reachable
+            // from those spends, penalty stands there).
+            fun completionReachable(start: Board, plies: Int): Boolean {
+                val base = start.bottles.count { it.isComplete }
+                var frontier = listOf(start)
+                val seen = HashSet<String>()
+                seen.add(start.canonical())
+                repeat(plies) {
+                    val next = ArrayList<Board>()
+                    for (s in frontier) for (mm in legalMoves(s, allowSwap)) {
+                        val a = apply(s, mm)
+                        if (a.bottles.count { it.isComplete } > base)
+                            return true
+                        if (seen.add(a.canonical())) next.add(a)
+                        if (seen.size > 6000) return false
+                    }
+                    frontier = next
+                    if (frontier.isEmpty()) return false
+                }
+                return false
+            }
+            val emptySpendChain = consumesLastEmpty &&
+                completionReachable(afterM, 5)
+            val racksPenalty = if (consumesLastEmpty && !emptySpendChain)
+                4000.0 else 0.0
             // v0.22: empty-swap = zero canonical progress. Price
             // it below any real consolidation/reveal, hardest in
             // the all-die fallback (relay 4491: swap scored 2314
@@ -1086,6 +1159,12 @@ object Solver {
                     else emptyList()) +
                     (if (racksPenalty > 0)
                         listOf("WARNING: consumes last empty with racks=$racks remaining")
+                    else emptyList()) +
+                    (if (emptySpendChain)
+                        listOf("empty spend starts a completion chain (unlock trigger within 5 plies)")
+                    else emptyList()) +
+                    (if (sealedKey)
+                        listOf("WARNING: seals buried key in full bottle ${m.to}")
                     else emptyList()) +
                     (if (mobilityPenalty > 0)
                         listOf("WARNING: mobility reserve legal=$legalCnt" +

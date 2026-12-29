@@ -1281,3 +1281,42 @@ Honest limits: rack/sack contents still outside model, so
 all-die ranking remains heuristic; verify time unchanged
 (dominant cost); this level as read may need the reveal to
 land differently — restart fresh and watch first reveal.
+
+### v0.24: key-seal pricing + completion-chain empty spend
+
+Live death relay 6039-6294 (v0.23): magenta completion
+uncovered bottles 0/2 (keys pink in 0, green in 2), then at
+relay 6145 the planner poured pink 9->2, filling bottle 2
+full over the buried green key. The green-padlock cabinet
+(racks=1) never opened; brown/slate/green completions only
+uncovered the last sack, the board was provably NoSolution
+by relay 6220, and forced moves ended game_no_moves 6288
+(agent stopped, never tapped Play On — correct).
+
+Root causes, both pricing:
+- **Key sealing was free.** Sealing UNKNOWN layers was priced
+  near-fatal since v0.12, but pouring onto a bottle with a
+  buried key layer only paid the -130/layer burial term.
+  Now: full bottle with key below top group -900 in
+  boardScore, -2200 transition adjustment for the sealing
+  pour (-300 for any extra key burial), -4000 alternative
+  penalty, and mobility-unsafe when a safe alternative
+  exists. Reasons name "seals buried key".
+- **Flat racks -4000 buried the winning empty spend.**
+  Brown 1->5 into the last empty starts a forced slate+
+  brown completion chain within 4 plies (completions are
+  unlock triggers); it outscored pink before the penalty
+  (4285 vs 3551) and lost only to the flat -4000. Spending
+  the last empty is now exempt when a completion is
+  reachable within 5 plies (bounded BFS); v0.21 relay
+  4281/4409 spends reach no completion, penalty stands.
+
+Regression: exact relay-6145 board in SolverTest — planner
+picks brown 1->5, pink 9->2 excluded. Solver suite PASS,
+fixture suite PASS.
+
+Retest: install `magicsortagent24.apk` over v0.23, restart
+the level fresh (current board is dead), Start. Expect: no
+pour filling a bottle over a buried key, and empty spends
+that start completion chains are allowed. Untested
+on-device.
