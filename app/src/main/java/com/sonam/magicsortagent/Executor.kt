@@ -570,6 +570,19 @@ class Executor(private val context: Context) {
                         outcome = "identity"
                         break
                     }
+                    // v0.30 (L189 watcher): 8->13 magenta no-effect
+                    // repeatedly; bottle 13 later read tag=slate —
+                    // a tag bottle rejects non-tag colors, tag was
+                    // missed in the planning read. Fresh-read tag
+                    // mismatch = replan, never tap.
+                    if (dstObj.bottle?.onlyColor != null &&
+                        dstObj.bottle.onlyColor != move.color) {
+                        AgentBus.log("Fresh read: destination ${move.to} is " +
+                            "tag=${Palette.name(dstObj.bottle.onlyColor!!)} but pour is " +
+                            "${Palette.name(move.color)} — replanning, no tap")
+                        outcome = "identity"
+                        break
+                    }
                     if (srcObj.bottle?.isComplete == true ||
                         dstObj.bottle?.isComplete == true ||
                         srcObj.bottle?.sinkOnly == true) {
@@ -591,8 +604,12 @@ class Executor(private val context: Context) {
                     // attempt 3 = fresh pair, long lift wait, no
                     // pre-deselect tap.
                     if (attempt == 2) {
-                        AgentBus.log("Retry attempt 2: destination-only tap " +
-                            "(source may still be lifted; no source tap)")
+                        // v0.30: don't assume source still lifted —
+                        // verify/repair selection first (L189).
+                        AgentBus.log("Retry attempt 2: lift check before destination tap")
+                        if (!ensureSourceLifted(fresh, srcObj, dstObj, move.color)) {
+                            outcome = "identity"; break
+                        }
                     } else {
                         // Tagged/full bottles lift slower (rope
                         // animation): give the lift time to settle
@@ -606,6 +623,13 @@ class Executor(private val context: Context) {
                             stop("tap refused (game not foreground?)"); return
                         }
                         sleep(liftWait)
+                        // v0.30: empty-destination pours were every
+                        // L189 no-effect; confirm lift (and detect
+                        // manual board change) before dest tap.
+                        if (expectedDst.layers.isEmpty() &&
+                            !ensureSourceLifted(fresh, srcObj, dstObj, move.color)) {
+                            outcome = "identity"; break
+                        }
                     }
                     if (paused) {
                         // Paused mid-pour: do not tap destination.
@@ -622,9 +646,13 @@ class Executor(private val context: Context) {
                     // the pre-tap identity read already checked for
                     // the popup, and a legal source tap cannot
                     // trigger "No Available Moves".
+                    // v0.30: empty bottle centroid is air/glass —
+                    // tap upper-third (neck/shoulder hitbox).
+                    val dstTapY = if (expectedDst.layers.isEmpty())
+                        dstObj.top + dstObj.height * 0.38f else dstObj.centerY
                     AgentBus.log("Tap attempt $attempt/3: destination ${move.to} " +
-                        "at (${dstObj.centerX.toInt()},${dstObj.centerY.toInt()})")
-                    if (!tapAndWait(dstObj.centerX, dstObj.centerY)) {
+                        "at (${dstObj.centerX.toInt()},${dstTapY.toInt()})")
+                    if (!tapAndWait(dstObj.centerX, dstTapY)) {
                         stop("tap refused (game not foreground?)"); return
                     }
                     val tapMs = System.currentTimeMillis() - tapT0
@@ -1239,6 +1267,88 @@ class Executor(private val context: Context) {
         } catch (e: Exception) {
             AgentBus.log("Debug save failed: ${e.message}")
         }
+    }
+
+    /** v0.30 (L189 relay 9443-9571): every no-effect pour targeted
+     *  an EMPTY bottle and retries assumed selection state instead
+     *  of checking it. If the destination tap was ignored during
+     *  the lift animation, the source stays lifted: attempt 2's
+     *  destination-only tap then selects/deselects the empty, and
+     *  attempt 3's source tap DESELECTS the still-lifted source —
+     *  guaranteed no-effect x3. Fix: observe selection. A lifted
+     *  bottle's bbox top sits >=14px above its baseline row slot.
+     *  Returns the lifted object, or null if none/inconclusive. */
+    private fun liftedBottle(baseline: BoardReading, frame: BoardReading): DetectedObject? {
+        if (frame.board == null || !frame.complete) return null
+        for (o in frame.bottles) {
+            val base = baseline.bottles.minByOrNull {
+                kotlin.math.abs(it.centerX - o.centerX) +
+                    kotlin.math.abs(it.centerY - o.centerY) } ?: continue
+            if (kotlin.math.abs(base.centerX - o.centerX) < 60 &&
+                o.top < base.top - 14) return o
+        }
+        return null
+    }
+
+    /** Confirm the source is actually lifted before tapping the
+     *  destination; repair selection state if not. Inconclusive
+     *  frame = proceed (never stall on detection). */
+    /** Returns false if the board changed under us (manual
+     *  intervention): caller replans fresh, selection cleared. */
+    private fun ensureSourceLifted(fresh: BoardReading, srcObj: DetectedObject,
+        dstObj: DetectedObject, color: Int): Boolean {
+        val frame = captureAndReadSingle() ?: return true
+        if (frame.board == null || !frame.complete) {
+            AgentBus.log("Lift check inconclusive — proceeding to destination")
+            return true
+        }
+        // Tag-destination verification on the lift frame: a tag
+        // missed in planning (L189 bottle13 tag=slate) rejects
+        // the pour in-game; abort to replan instead of no-effect.
+        val dstNow = frame.bottles.minByOrNull {
+            kotlin.math.abs(it.centerX - dstObj.centerX) +
+                kotlin.math.abs(it.centerY - dstObj.centerY) }
+        if (dstNow?.bottle?.onlyColor != null &&
+            dstNow.bottle.onlyColor != color) {
+            AgentBus.log("Lift frame: destination tag=" +
+                "${Palette.name(dstNow.bottle.onlyColor!!)} rejects " +
+                "${Palette.name(color)} — clearing selection, replanning")
+            liftedBottle(fresh, frame)?.let {
+                tapAndWait(it.centerX, it.centerY); sleep(350)
+            }
+            pendingReading = frame
+            pendingReadingMs = System.currentTimeMillis()
+            return false
+        }
+        if (fresh.board != null &&
+            frame.board.canonical() != fresh.board.canonical()) {
+            AgentBus.log("Board changed since plan (manual intervention?) — " +
+                "clearing selection, replanning fresh")
+            liftedBottle(fresh, frame)?.let {
+                tapAndWait(it.centerX, it.centerY); sleep(350)
+            }
+            pendingReading = frame
+            pendingReadingMs = System.currentTimeMillis()
+            return false
+        }
+        val lifted = liftedBottle(fresh, frame)
+        when {
+            lifted != null &&
+                kotlin.math.abs(lifted.centerX - srcObj.centerX) < 60 ->
+                AgentBus.log("Lift check: source confirmed lifted")
+            lifted != null -> {
+                AgentBus.log("Lift check: WRONG bottle lifted at " +
+                    "(${lifted.centerX.toInt()},${lifted.centerY.toInt()}) — " +
+                    "deselecting it, then tapping source")
+                tapAndWait(lifted.centerX, lifted.centerY); sleep(400)
+                tapAndWait(srcObj.centerX, srcObj.centerY); sleep(550)
+            }
+            else -> {
+                AgentBus.log("Lift check: source NOT lifted — re-tapping source")
+                tapAndWait(srcObj.centerX, srcObj.centerY); sleep(550)
+            }
+        }
+        return true
     }
 
     private fun tapAndWait(x: Float, y: Float): Boolean {

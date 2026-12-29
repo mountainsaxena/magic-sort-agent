@@ -1476,3 +1476,44 @@ decisions — swap once, then purple 5->0, yellow 3->5, no
 reverse. Solver suite PASS, fixture suite PASS. Retest:
 install `magicsortagent29.apk` over v0.28, resume Level 186,
 Start.
+
+### v0.30: Level 189 post-mortem — empty-destination no-effects, selection state, manual intervention
+
+Level 189 solved in 17 moves (relay 9636) but with four
+no-effect sequences, every one pouring into an EMPTY bottle:
+13->10 magenta x3 (9443-9460), 0->10 blue x3 (9478-9496),
+13->4 magenta x3 (9527-9545), 6->10 yellow x3 (9552-9570,
+then again move 18, verify 17.4s, level complete anyway).
+Each burned ~13s in retries, then suspect-pair exclusion
+found an alternative; 0->10 later verified first try (9577).
+
+Agent-caused vs manual: the first stuck (13->10) had zero
+board change across attempts — purely agent. During 0->10
+retries the board DID change unexplained (bottle 2 red x2->x3,
+bottle 8 lost its red: a manual 8->2 pour mid-retry), so
+selection state was being fought over. 13->4 / 6->10 showed
+no board change — agent again. Root software fault: retries
+ASSUMED selection state (attempt 2 dest-only "source may
+still be lifted", attempt 3 fresh pair) without ever
+observing it. If the dest tap is ignored during the lift
+animation (250ms inter-tap), source stays lifted, attempt 2
+selects/deselects the empty, attempt 3's source tap
+DESELECTS the source — no-effect x3 guaranteed. Empty-bottle
+centroid taps (air/glass) may also miss the hitbox.
+
+Fix: lifted-bottle detection (bbox top >=14px above baseline
+slot). Empty-destination pours confirm source lift after the
+source tap; wrong bottle lifted -> deselect it, tap source;
+none lifted -> re-tap source; inconclusive frame -> proceed.
+Attempt 2 lift-checks instead of assuming. Board changed
+since plan (manual intervention) -> clear selection, replan
+fresh from that frame, never fight the user. Empty dest tap
+point moved to upper-third neck/shoulder. Retest: install
+`magicsortagent30.apk` over v0.29, Start next level.
+Watcher addendum: earlier L189 attempt died game_no_moves
+(relay 9220/9222) after sealing 9->2 orange; 8->13 magenta
+no-effect repeatedly because bottle 13 is tag=slate (read
+later) — tag missed in planning, game rejects non-tag pour.
+v0.30 verifies destination tag on fresh read AND lift frame;
+mismatch clears selection and replans, never taps. Restart
+with extra empty then completed the level.
