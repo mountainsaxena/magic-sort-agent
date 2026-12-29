@@ -1585,8 +1585,122 @@ fun main(args: Array<String>) {
     fixture185(::check, ::readFixture)
     fixture186(::check, ::readFixture)
 
+
+    fixture193Rescue(::check, ::readFixture, dir)
+
     println(if (failures == 0) "\nFIXTURE TESTS PASSED" else "\n$failures FIXTURE FAILURE(S)")
     if (failures > 0) exitProcess(1)
+}
+
+fun fixture193Rescue(check: (String, Boolean, String) -> Unit,
+                     readFixture: (String) -> BoardReading,
+                     dir: String) {
+// v0.31 extreme-rescue buttons (L193 screenshot, Sonam
+// Dec 28 2026): booster panel below board, undo badge3 /
+// reshuffle badge1 / +bottle badge1 left->right. Detection
+// must find exactly those three with badges, and must find
+// NONE on the No-Available-Moves popup (Play On panel) or
+// home screen — never guess a rescue tap.
+run {
+    fun rescueOf(file: String): List<BoardReader.RescueButton> {
+        val img = ImageIO.read(File(dir, file))
+        return BoardReader().detectRescueButtons(
+            img.width, img.height) { x, y -> img.getRGB(x, y) }
+    }
+    val r193 = readFixture("board-level193.png")
+    check("193 board screen", r193.screen == ScreenKind.BOARD, r193.note)
+    val btns = rescueOf("board-level193.png")
+    println("193 rescue buttons: $btns")
+    check("193 rescue: exactly undo/reshuffle/+bottle left->right",
+        btns.map { it.kind } == listOf(
+            BoardReader.RescueKind.UNDO,
+            BoardReader.RescueKind.RESHUFFLE,
+            BoardReader.RescueKind.ADD_BOTTLE),
+        "btns=$btns")
+    check("193 rescue: all badges present (inventory 3/1/1)",
+        btns.size == 3 && btns.all { it.badgePresent },
+        "badges=${btns.map { it.badgePresent }}")
+    check("193 rescue: centers below board, ordered, panel row",
+        btns.size == 3 &&
+            btns[0].centerX < btns[1].centerX &&
+            btns[1].centerX < btns[2].centerX &&
+            btns.all { it.centerY > 0.78f * 2047 &&
+                it.centerY < 0.93f * 2047 },
+        "centers=${btns.map { it.centerX to it.centerY }}")
+    check("193 rescue: ad bottle is not a rescue button",
+        btns.none { it.centerX > 0.85f * 944 },
+        "centers=${btns.map { it.centerX }}")
+    val popupBtns = rescueOf("board-level174-nomoves.png")
+    check("nomoves popup: no rescue buttons (Play On never tapped)",
+        popupBtns.isEmpty(), "btns=$popupBtns")
+    // v0.31 L193 tag reads: bottle8 blue rope/contents read
+    // tag=slate conf0.99 (blue excluded from voting, neck
+    // glass won) blocking blue completion; bottle1 red tag
+    // conf0.15 slate votes dominant. Icon swatch inside the
+    // cream card is the signal. (blue=4, no Palette const)
+    check("193 bottle8 tag=blue (icon swatch, not slate glass)",
+        r193.bottles.getOrNull(8)?.bottle?.onlyColor == 4,
+        "only=${r193.bottles.getOrNull(8)?.bottle?.onlyColor} " +
+            "conf=${r193.bottles.getOrNull(8)?.tagConfidence} " +
+            "votes=[${r193.bottles.getOrNull(8)?.tagVotes}]")
+    check("193 bottle1 tag=red",
+        r193.bottles.getOrNull(1)?.bottle?.onlyColor == Palette.RED,
+        "only=${r193.bottles.getOrNull(1)?.bottle?.onlyColor} " +
+            "conf=${r193.bottles.getOrNull(1)?.tagConfidence} " +
+            "votes=[${r193.bottles.getOrNull(1)?.tagVotes}]")
+    check("193 bottle6 tag=purple",
+        r193.bottles.getOrNull(6)?.bottle?.onlyColor == Palette.PURPLE,
+        "only=${r193.bottles.getOrNull(6)?.bottle?.onlyColor}")
+    // Contents sanity: inconsistent tag (majority blue x3,
+    // tag slate absent, conf0.99) softens in planningBoard;
+    // planner may pour the completing blue.
+    run {
+        val bottles = listOf(
+            Bottle(listOf(4, 4, 4), onlyColor = 16),
+            Bottle(listOf(4)))
+        val objs = bottles.mapIndexed { i, b ->
+            DetectedObject(ObjectKind.LIQUID_BOTTLE, i * 100, 0,
+                i * 100 + 80, 300, bottle = b,
+                tagConfidence = if (i == 0) 0.99 else -1.0)
+        }
+        val reading = BoardReading(ScreenKind.BOARD,
+            Board(bottles), objs, emptyList(), "l193-tag")
+        check("193 inconsistent tag soft reason",
+            BoardConsensus.tagSoftReason(objs[0])
+                ?.startsWith("inconsistent") == true,
+            "reason=${BoardConsensus.tagSoftReason(objs[0])}")
+        val planned = BoardConsensus.planningBoard(reading)
+        check("193 inconsistent tag dropped in planningBoard",
+            planned.bottles[0].onlyColor == null,
+            "only=${planned.bottles[0].onlyColor}")
+        val pp = Solver.planProgress(planned)
+        check("193 planner pours completing blue (either direction)",
+            pp != null && pp.move.color == 4 && pp.completesBottle,
+            "move=${pp?.move}")
+        // Low-confidence consistent tag: hard normally,
+        // soft only in fallback planning.
+        val lowBottles = listOf(
+            Bottle(listOf(Palette.RED, Palette.YELLOW),
+                onlyColor = Palette.RED),
+            Bottle(listOf(4)))
+        val lowObjs = lowBottles.mapIndexed { i, b ->
+            DetectedObject(ObjectKind.LIQUID_BOTTLE, i * 100, 0,
+                i * 100 + 80, 300, bottle = b,
+                tagConfidence = if (i == 0) 0.28 else -1.0)
+        }
+        val lowReading = BoardReading(ScreenKind.BOARD,
+            Board(lowBottles), lowObjs, emptyList(), "l193-lowconf")
+        check("193 low-conf tag hard in normal planning",
+            BoardConsensus.planningBoard(lowReading)
+                .bottles[0].onlyColor == Palette.RED, "")
+        check("193 low-conf tag soft in fallback planning",
+            BoardConsensus.planningBoard(lowReading, softTags = true)
+                .bottles[0].onlyColor == null, "")
+    }
+    val homeBtns = rescueOf("home-level174.png")
+    check("home screen: no rescue buttons",
+        homeBtns.isEmpty(), "btns=$homeBtns")
+}
 }
 
 fun fixture179Fresh(check: (String, Boolean, String) -> Unit,

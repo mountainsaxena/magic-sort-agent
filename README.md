@@ -18,8 +18,20 @@ cost no lives. **The agent still never spends coins.**
   tap pair the executor re-captures, re-detects, and verifies
   source/destination identity **by contents**, not position.
 - **Never tap**: racks/medallions, covered sacks, the small ad/reward
-  bottle, boosters (Undo/Shuffle), **+bottle (900 coins)**, SALE/SPIN/shop,
-  or anything outside freshly detected tappable bottles.
+  bottle, SALE/SPIN/shop, the No-Available-Moves popup's Play On
+  (coins/ad) buttons, or anything outside freshly detected tappable
+  bottles — **except extreme rescue (v0.31, Sonam Dec 28 2026: "In
+  extreme scenarios, use that")**: only on a dead board (game_no_moves,
+  no legal progress move, or proven all-lines-die with alternatives
+  exhausted) may the agent tap the booster panel below the board in
+  strict order **undo -> reshuffle -> +bottle (~900 coins last
+  resort), once each per Start session**, each tap relay-logged with
+  cost and verified by board change before replanning. Undo/reshuffle
+  require the red inventory badge (no badge may mean a coin/ad prompt
+  — skipped). On the popup, BACK is pressed once to try to reveal the
+  panel; Play On/ad are never tapped. If rescue is exhausted or the
+  panel is not unambiguously detected, the agent stops and recommends
+  undo/restart vs buy bottle manually.
 - **Home screen**: recognized (Level button + bottom nav) and not tapped,
   unless Sonam explicitly arms one Level-button tap in the agent app.
 - **Lives / uncertainty (v0.3)**: exact solver on fully-known boards;
@@ -1517,3 +1529,132 @@ later) — tag missed in planning, game rejects non-tag pour.
 v0.30 verifies destination tag on fresh read AND lift frame;
 mismatch clears selection and replans, never taps. Restart
 with extra empty then completed the level.
+
+
+### v0.31: Stage192 mixed-seal pricing, extreme rescue, L193 tag fix
+
+Stage192 retrospective (relay 10790, board before move25, no empty):
+unknowns magenta+slate by color totals (actual 12=magenta,
+6=slate); exhaustive BFS solvable under BOTH assignments (16
+moves). Agent chose 12->5 light-blue, filling bottle5
+[orange,forest,LB,LB] and sealing VISIBLE forest+orange; death
+by move29 game_no_moves. Winning class: 5->6 / 12->6, consolidate
+onto the non-full LB bottle preserving escape space. Root cause:
+seal pricing only covered buried UNKNOWN layers (plus flat -240
+for filling the last partial space), so the mixed seal beat the
+escape-preserving move by ~230. Extra bottle costs ~900 coins,
+so dead-board risk is now priced as a ~900-coin event:
+
+1. Mixed-bottle sealing (visible buried): transition penalty
+   900+320/buried distinct color, x1.8 on no-empty boards,
+   discounted only for a clean reopen path (source freed, or a
+   same-top bottle that can take the whole top group without
+   itself sealing) or a source reveal. Board score also prices
+   full mixed bottles per buried color (x1.7 no-empty) and
+   orphan tops (top color with no matching destination) on
+   no-empty boards. Near-seal (mixed bottle left 1 from full,
+   no empty) and non-full-consolidation preference (+260 when
+   the alternative destination would fill a mixed bottle).
+2. Last-empty spend: transition -950 (was -180; -520 reveal,
+   -300 completion), mobility-safe requires >=3 legal moves
+   after spending it (>=2 if revealing), alternatives penalty
+   1800 with thin mobility even without racks (4000 with racks,
+   completion-chain exemption kept). All-lines-die penalty
+   doubled (peak-3000), no-empty boards searched at depth 12,
+   exact survival check one ply deeper on no-empty boards.
+3. Regression: exact Stage192 board (unknowns UNKNOWN) planner
+   picks 12->6, 12->5 priced ~3750 below; determinized both
+   assignments solvable and planner first move keeps solvable
+   (exact-solver verified). Solver suite PASS (118 checks).
+
+Extreme rescue (Sonam Dec 28 2026 authorization, caps in Hard
+requirements above): booster panel detection below the board
+(three purple buttons, white icons, red badges; L193 fixture
+undo badge3 / reshuffle badge1 / +bottle badge1 at centers
+~(281,1750)/(472,1750)/(662,1747); popup and home detect none).
+Triggers (proactive, before death — bottom icons rollback/
+shake-color/add-bottle are cheaper than purchasing a bottle
+after stall-out): game_no_moves (BACK once to reveal panel,
+else stop), no legal progress move (after stuck-recovery
+re-read and soft-tag fallback), proven NoSolution /
+all-lines-die within the beam horizon with no
+reveal/completion/locked escape (after one fresh re-read and
+soft-tag fallback), state-loop x4, and 30 moves without
+progress — rescue fires BEFORE the dying pour so rollback
+reverses the pour that led here, cheapest first. Each kind capped once per
+Start session (overlay restart does not re-arm), capped before
+the tap, relay-logged (`extreme_rescue` event with kind/badge/
+cost/reason + before/after frames), verified by board change;
+unknown screen after a tap (possible purchase sheet) stops the
+episode with no further tap. Known-total guard and history/
+loop state reset after a verified rescue (undo un-completes /
+returns to visited states; +bottle raises the total).
+
+L193 tag fix: agent_stuck no legal progress x2 — bottle8
+(blue rope, blue contents) read tag=slate conf0.99 votes119
+because blue/light-blue were EXCLUDED from tag voting (neck
+glass) so slate glass won; blue completion pour blocked,
+Sonam poured manually, solved in 14. Bottle1 red tag conf
+0.15-0.28 with slate votes dominant. Fixes: (a) tag color
+voted from the icon liquid swatch INSIDE the cream card
+(blue/light-blue allowed there — no neck glass inside the
+card), rope band down-weighted; bottle8 now tag=blue,
+bottle1 red, bottle6 purple on the fixture. (b) Vote sanity
+vs contents: majority-other + tag-absent = inconsistent tag,
+softened in planningBoard regardless of confidence.
+(c) Low-confidence (<=0.45) or inconsistent tags never
+hard-block the only legal move: soft-tag fallback replans
+before stuck/rescue, trial pour into the softened bottle
+(fresh-read/lift-frame tag guards exempt soft tags), game
+rejection is harmless and the pair is learned/excluded for
+the session. Fixture suite PASS (314 checks, incl.
+board-level193.png). Retest: install `magicsortagent31.apk`
+over v0.30, Start next level; on a dead board expect
+soft-tag trial, then undo -> reshuffle -> +bottle rescue
+with relay logging, never Play On/ad. Untested on-device.
+
+
+#### Last-levels review (186-193+, relay/memory record)
+
+| Level | Outcome | Failure modes |
+|---|---|---|
+| 186 | beaten 35 moves (v0.29) | v0.27 identity-check loop zero taps; v0.28 light-blue empty-swap ping-pong x3 |
+| 187-188 | beaten 41/38/27-move streak era, clean | rack reveals handled, no stucks in retained window |
+| 189 | beaten 17 moves (v0.30) | earlier attempt died game_no_moves sealing orange; 4 empty-destination pours x~13s no-effect retries; manual intervention fought selection state; missed slate tag |
+| 190-191 | beaten 36 / 33 moves | clean in retained window |
+| 192 | DEAD v0.30, Sonam added bottle (~900c), then solved 11 | last empty spent move12 under uncertainty; 12->5 mixed seal move25 (retrospective above) |
+| 193 | stuck x2, Sonam manual blue pour, solved 14 | tag=slate misread conf0.99 blocked completion (above) |
+| 194 | beaten 39 moves | clean |
+| next (relay12919) | DEAD, restart solved 9 | last empty spent move8 slate (planner warned, poured anyway), no-empty consolidation, provably unsolvable move19, zero legal |
+
+Pace: plan 1-24ms, verify dominates 2-3.3s/move; a no-effect
+pour costs ~13s (3 attempts + polls), an identity loop or
+incomplete-read settle loop far more. Planner choices were
+sound when the model was right; every death/stuck above is a
+model-vs-game gap (tag read, identity jitter, selection state)
+or a priced-but-still-chosen space spend (last empty, mixed
+seal) — never raw search depth.
+
+Improvements ranked by impact:
+1. Tag reads — DONE v0.31 (icon swatch + contents sanity +
+   soft-tag trial/learn). Was: 2 stucks + manual solve (193),
+   missed-tag no-effects (189).
+2. Last-empty / mixed-seal spends — DONE v0.31 (900-coin
+   pricing + hard rule: last-empty spend without reveal or
+   completion chain loses to any safe alternative, relay12919
+   regression in SolverTest; extreme-rescue undo as backstop).
+3. Empty-destination taps / selection state — DONE v0.30
+   (lift detection, neck tap point, manual-intervention
+   replan); watch live whether no-effect rate actually drops.
+4. Suspect exclusion — DONE v0.31 (pair list cap 6, was single
+   slot overwritten by the next suspect; learned tag blocks
+   excluded for the session).
+5. Speed/verify polls — NOT done, listed: verify is 2-3.3s of
+   the ~3s move; options are shorter settle polls on
+   high-confidence reads and reusing post-pour reads more
+   aggressively, but each risks animation-frame misreads
+   (the v0.13 incomplete-board class). Needs live A/B timing
+   data per poll stage before touching.
+6. Identity jitter tolerance — done v0.28/v0.29; remaining
+   risk is new furniture shapes, mitigated by positive-ID
+   obstacle default (v0.27) + fixture-per-incident habit.

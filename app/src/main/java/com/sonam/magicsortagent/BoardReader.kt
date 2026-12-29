@@ -1150,7 +1150,41 @@ object BoardConsensus {
      *  planner — uncertainty to reveal/re-read, not hard facts that
      *  block legal moves or force wrong pours. Identity/expected
      *  boards keep the consensus colors. */
-    fun planningBoard(reading: BoardReading): Board {
+    /** Why a read tag should not hard-block pours (v0.31 L193):
+     *  - INCONSISTENT: contents majority is another color and
+     *    the tag color is absent (blue x2-3 bottle read
+     *    tag=slate conf0.99 from neck glass). A tagged bottle
+     *    can hold wrong colors, but majority-other + tag-absent
+     *    is a misread signature, not a fill state.
+     *  - LOW-CONFIDENCE: vote share <=0.45 (L193 bottle1 red
+     *    conf0.15-0.28, slate glass votes dominant).
+     *  Returns reason or null for a trustworthy tag. */
+    fun tagSoftReason(obj: DetectedObject?): String? {
+        val b = obj?.bottle ?: return null
+        val tag = b.onlyColor ?: return null
+        if (b.sinkOnly) return null
+        val known = b.layers.filter { it != UNKNOWN }
+        if (known.isNotEmpty() && tag !in known) {
+            val majority = known.groupingBy { it }.eachCount()
+                .maxByOrNull { it.value }
+            if (majority != null && majority.value >= 2 &&
+                    majority.value * 2 > known.size)
+                return "inconsistent tag=${Palette.name(tag)} vs contents " +
+                    "majority ${Palette.name(majority.key)}x${majority.value}"
+        }
+        if (obj.tagConfidence in 0.0..0.45)
+            return "low-confidence tag=${Palette.name(tag)} " +
+                "conf=${"%.2f".format(obj.tagConfidence)}"
+        return null
+    }
+
+    /** [softTags] (v0.31): also drop low-confidence tags.
+     *  Inconsistent tags are ALWAYS softened (misread signature
+     *  above); low-confidence-but-consistent tags stay hard in
+     *  normal planning and soften only in the executor's
+     *  no-progress fallback, where the alternative is stuck /
+     *  extreme rescue and a rejected pour is harmless. */
+    fun planningBoard(reading: BoardReading, softTags: Boolean = false): Board {
         val board = reading.board ?: return Board(emptyList())
         // Sink capacity reconciliation (v0.27, L185 endgame relay
         // 7299): tall-sink capacity is estimated from fill height
@@ -1190,6 +1224,14 @@ object BoardConsensus {
             val sinkColor = if (b.sinkOnly)
                 layers.lastOrNull { it != UNKNOWN } else null
             val lockConf = reading.bottles.getOrNull(i)?.lockConfidence ?: -1.0
+            // v0.31 tag sanity vs contents (see tagSoftReason).
+            val softReason = tagSoftReason(reading.bottles.getOrNull(i))
+            val effectiveTag = when {
+                sinkColor != null -> sinkColor
+                softReason != null &&
+                    (softTags || softReason.startsWith("inconsistent")) -> null
+                else -> b.onlyColor
+            }
             val reconciledCap = if (b.sinkOnly && sinkColor != null)
                 max(b.capacity, visibleTotals[sinkColor] ?: b.capacity)
             else b.capacity
@@ -1199,8 +1241,8 @@ object BoardConsensus {
                     reading.bottles[i].samples.map {
                         if (it.gray) UNKNOWN else it.colorId }
                 else layers
-                b.copy(layers = sampled, locked = false, capacity = reconciledCap, onlyColor = sinkColor ?: b.onlyColor)
-            } else b.copy(layers = layers, capacity = reconciledCap, onlyColor = sinkColor ?: b.onlyColor)
+                b.copy(layers = sampled, locked = false, capacity = reconciledCap, onlyColor = effectiveTag)
+            } else b.copy(layers = layers, capacity = reconciledCap, onlyColor = effectiveTag)
         })
     }
 }
@@ -1476,6 +1518,148 @@ class BoardReader(private val cal: Calibration = Calibration()) {
 
     /** Level-button center as fractions, for armed start-from-home only. */
     fun levelButtonCenter(w: Int, h: Int): Pair<Float, Float> = (w * 0.50f) to (h * 0.80f)
+
+    // ---------- extreme-rescue buttons (v0.31) ----------
+    //
+    // Sonam Dec 28 2026: "The agent always has an option to add a
+    // bottle or reshuffle a bottle. Those are the buttons below.
+    // In extreme scenarios, use that." The booster panel below
+    // the board holds three purple rounded-square buttons with
+    // white icons and red inventory badges, left->right:
+    // UNDO (badge 3 on the L193 fixture), RESHUFFLE (badge 1),
+    // +BOTTLE (badge 1). The ad/reward mini bottle sits at the
+    // right edge of the BOARD rows, well above this panel, and
+    // is never a rescue button. The No-Available-Moves popup
+    // REPLACES this panel with green/magenta Play On buttons —
+    // detection there must return empty (magenta Play On has
+    // r>170, excluded by the purple predicate below).
+
+    enum class RescueKind { UNDO, RESHUFFLE, ADD_BOTTLE }
+    data class RescueButton(
+        val kind: RescueKind,
+        val left: Int, val top: Int, val right: Int, val bottom: Int,
+        /** Red inventory badge at bottom-right corner: free use
+         *  in inventory. Absent badge on undo/reshuffle may mean
+         *  a coin/ad prompt — executor skips those; +bottle
+         *  without badge is the authorized ~900-coin last resort. */
+        val badgePresent: Boolean
+    ) {
+        val centerX get() = (left + right) / 2f
+        val centerY get() = (top + bottom) / 2f
+    }
+
+    /** Detect the three rescue buttons below the board. Returns
+     *  exactly [UNDO, RESHUFFLE, ADD_BOTTLE] left->right, or
+     *  EMPTY if the panel is not unambiguously present (popup,
+     *  home screen, partial occlusion) — never guess a tap. */
+    fun detectRescueButtons(w: Int, h: Int, px: (Int, Int) -> Int): List<RescueButton> {
+        // Purple button fill (L193 fixture: ~(120,42,255) center,
+        // ~(145,75,255) top gradient, ~(94,9,234) bottom).
+        // Panel blue is ~(27,34,150): b too low / r too low.
+        // Magenta Play On ~(220,40,220): r too high. Ad-bottle
+        // play icon is magenta and above the band.
+        fun purple(x: Int, y: Int): Boolean {
+            val c = px(x, y)
+            val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            return b > 190 && r in 50..175 && g < 100 && b > r + 60
+        }
+        val step = 3
+        val x0 = (w * 0.06f).toInt(); val x1 = (w * 0.94f).toInt()
+        val y0 = (h * 0.74f).toInt(); val y1 = (h * 0.97f).toInt()
+        val gw = (x1 - x0) / step + 1; val gh = (y1 - y0) / step + 1
+        val grid = BooleanArray(gw * gh)
+        for (gy in 0 until gh) for (gx in 0 until gw)
+            grid[gy * gw + gx] = purple(x0 + gx * step, y0 + gy * step)
+        data class Comp(val l: Int, val t: Int, val r: Int, val b: Int, val area: Int)
+        val seen = BooleanArray(gw * gh)
+        val comps = ArrayList<Comp>()
+        for (start in grid.indices) {
+            if (!grid[start] || seen[start]) continue
+            var l = Int.MAX_VALUE; var t = Int.MAX_VALUE
+            var r = Int.MIN_VALUE; var b = Int.MIN_VALUE; var area = 0
+            val stack = ArrayDeque<Int>(); stack.add(start); seen[start] = true
+            while (stack.isNotEmpty()) {
+                val cur = stack.removeLast()
+                val cx = cur % gw; val cy = cur / gw
+                area++; l = minOf(l, cx); r = maxOf(r, cx)
+                t = minOf(t, cy); b = maxOf(b, cy)
+                for ((dx, dy) in listOf(1 to 0, -1 to 0, 0 to 1, 0 to -1)) {
+                    val nx = cx + dx; val ny = cy + dy
+                    if (nx !in 0 until gw || ny !in 0 until gh) continue
+                    val ni = ny * gw + nx
+                    if (grid[ni] && !seen[ni]) { seen[ni] = true; stack.add(ni) }
+                }
+            }
+            comps.add(Comp(x0 + l * step, y0 + t * step,
+                x0 + r * step, y0 + b * step, area))
+        }
+        // Button shape: ~0.15w wide, ~0.065h tall on fixture,
+        // mostly filled bbox (white icon cuts a hole, badge
+        // overlaps the corner). Home Level button / nav bar are
+        // far wider; rack medallions are above the band.
+        val buttons = comps.filter { c ->
+            val cw = c.r - c.l; val ch = c.b - c.t
+            cw in (w * 0.09f).toInt()..(w * 0.23f).toInt() &&
+                ch in (h * 0.035f).toInt()..(h * 0.10f).toInt() &&
+                c.area * step * step > 0.42 * cw * ch
+        }.sortedBy { it.l }
+        if (buttons.size != 3) return emptyList()
+        // Same row, similar size, roughly even spacing.
+        val cy = buttons.map { (it.t + it.b) / 2f }
+        if (cy.max() - cy.min() > h * 0.025f) return emptyList()
+        val widths = buttons.map { it.r - it.l }
+        if (widths.max() > widths.min() * 1.45f) return emptyList()
+        val centers = buttons.map { (it.l + it.r) / 2f }
+        val gap1 = centers[1] - centers[0]; val gap2 = centers[2] - centers[1]
+        if (gap1 < w * 0.10f || gap2 < w * 0.10f ||
+            maxOf(gap1, gap2) > minOf(gap1, gap2) * 1.5f) return emptyList()
+        // White icon inside each button (undo arrow / shuffle
+        // arrows / +bottle glyph): a purple blob without a
+        // white glyph is not a booster button.
+        fun whiteFrac(c: Comp): Double {
+            var white = 0; var total = 0
+            var y = c.t + (c.b - c.t) / 5
+            while (y < c.b - (c.b - c.t) / 5) {
+                var x = c.l + (c.r - c.l) / 5
+                while (x < c.r - (c.r - c.l) / 5) {
+                    val col = px(x, y)
+                    val r = (col shr 16) and 0xFF
+                    val g = (col shr 8) and 0xFF; val b = col and 0xFF
+                    if (r > 200 && g > 200 && b > 200) white++
+                    total++; x += 3
+                }
+                y += 3
+            }
+            return if (total == 0) 0.0 else white.toDouble() / total
+        }
+        if (buttons.any { whiteFrac(it) !in 0.015..0.45 }) return emptyList()
+        // Red badge overlapping bottom-right corner.
+        fun badge(c: Comp): Boolean {
+            var red = 0; var total = 0
+            var y = c.b - (h * 0.022f).toInt()
+            while (y < c.b + (h * 0.018f).toInt()) {
+                var x = c.r - (w * 0.045f).toInt()
+                while (x < c.r + (w * 0.035f).toInt()) {
+                    if (x in 0 until w && y in 0 until h) {
+                        val col = px(x, y)
+                        val r = (col shr 16) and 0xFF
+                        val g = (col shr 8) and 0xFF; val b = col and 0xFF
+                        if (r > 140 && g < 90 && b < 110 && r > g + 70) red++
+                        total++
+                    }
+                    x += 3
+                }
+                y += 3
+            }
+            return total > 0 && red.toDouble() / total > 0.10
+        }
+        val kinds = listOf(RescueKind.UNDO, RescueKind.RESHUFFLE,
+            RescueKind.ADD_BOTTLE)
+        return buttons.mapIndexed { i, c ->
+            RescueButton(kinds[i], c.l, c.t, c.r, c.b, badge(c))
+        }
+    }
 
     // ---------- object detection ----------
 
@@ -2239,48 +2423,61 @@ class BoardReader(private val cal: Calibration = Calibration()) {
         var tagVotes = ""
         val onlyColor = if (tagged) {
             val votes = HashMap<Int, Double>()
-            fun vote(r: Int, g: Int, b: Int, weight: Double) {
+            val iconVotes = HashMap<Int, Double>()
+            fun vote(r: Int, g: Int, b: Int, weight: Double,
+                     allowBlue: Boolean = false,
+                     into: HashMap<Int, Double>? = null) {
                 if (Palette.isWoodTan(r, g, b)) return
                 val sat = saturation(r, g, b)
                 if (maxOf(r, g, b) <= 70 || sat <= 0.30f) return
                 val m = Palette.match(r, g, b, 70.0)
                 // Exclude blue + light-blue (neck glass), gold (tag
-                // trim) artifacts. Brown is ALLOWED (v0.8): brown
-                // rope/tag is a real tag color (live fresh board
-                // bottle[4]); v0.6 excluded it as rope/shadow, so the
-                // brown tag read slate from neck-glass votes. Saturation
-                // weighting keeps shadow pixels from outvoting a vivid
-                // icon/rope of another color.
-                if (m.id >= 100 || m.id == 4 || m.id == 8 || m.id == 12) return
+                // trim) artifacts — EXCEPT inside the cream tag
+                // card (v0.31 L193): the tag icon is a mini bottle
+                // filled with the tag color, and blue/light-blue
+                // tags exist. Excluding blue everywhere made a
+                // blue tag UNREADABLE: L193 bottle8 (blue rope,
+                // blue contents) read tag=slate conf0.99 votes119
+                // from neck glass, blocking the blue completion
+                // pour; agent_stuck x2, Sonam poured manually.
+                // Inside the cream card there is no neck glass —
+                // blue pixels there are the swatch. Brown is
+                // ALLOWED (v0.8): brown rope/tag is a real tag
+                // color; saturation weighting keeps shadow from
+                // outvoting a vivid icon/rope.
+                if (m.id >= 100 || m.id == 12) return
+                if (!allowBlue && (m.id == 4 || m.id == 8)) return
                 if (m.score > 70.0) return
                 val w = weight * sat * (1.0 - m.score / 140.0)
                 votes[m.id] = (votes[m.id] ?: 0.0) + w
+                if (into != null) into[m.id] = (into[m.id] ?: 0.0) + w
             }
-            // Icon: around cream centroid, inside/near the cream bbox.
-            val cx = (creamSumX / creamTag).toInt()
-            val cy = (creamSumY / creamTag).toInt()
-            // Tight ellipse on the tag icon only: a broad region lets
-            // the liquid top layer vote (orange/purple tops outvoted
-            // slate/red icons in first v0.6 attempt).
-            val rx = cw * 22 / 100
-            val ry = ch * 55 / 1000
-            var vy = max(c.top, cy - ry)
-            while (vy <= min(c.bottom - 1, cy + ry)) {
-                var vx = max(c.left, cx - rx)
-                while (vx <= min(c.right - 1, cx + rx)) {
+            // Icon swatch (v0.31): vote ONLY inside the cream
+            // card bbox — the mini-bottle liquid swatch is the
+            // tag color signal; rope/frame/glass outside the
+            // card are noise (slate glass outvoted red icon
+            // 64.8 vs 15.5 on L193 bottle1). High weight.
+            var vy = max(c.top, creamMinY + 2)
+            while (vy <= min(c.bottom - 1, creamMaxY - 2)) {
+                var vx = max(c.left, creamMinX + 2)
+                while (vx <= min(c.right - 1, creamMaxX - 2)) {
                     val col = px(vx, vy)
-                    vote((col shr 16) and 0xFF, (col shr 8) and 0xFF, col and 0xFF, 1.0)
+                    vote((col shr 16) and 0xFF, (col shr 8) and 0xFF,
+                        col and 0xFF, 2.2, allowBlue = true, into = iconVotes)
                     vx += 2
                 }
                 vy += 2
             }
-            // Rope: neck band above the liquid (top ~14% of bottle).
+            // Rope: neck band above the liquid (top ~11% of
+            // bottle). Rope color matches the tag, but the band
+            // is mostly neck glass (slate votes) — low weight,
+            // blue still excluded here.
             var ry2 = c.top
             while (ry2 < c.top + ch * 11 / 100) {
                 var rx2 = c.left + cw / 10
                 while (rx2 < c.right - cw / 10) {
                     val col = px(rx2, ry2)
-                    vote((col shr 16) and 0xFF, (col shr 8) and 0xFF, col and 0xFF, 0.45)
+                    vote((col shr 16) and 0xFF, (col shr 8) and 0xFF, col and 0xFF, 0.3)
                     rx2 += 2
                 }
                 ry2 += 2
@@ -2288,7 +2485,10 @@ class BoardReader(private val cal: Calibration = Calibration()) {
             val ranked = votes.entries.sortedByDescending { it.value }
             val total = votes.values.sum()
             tagVotes = ranked.joinToString(",") {
-                "${Palette.name(it.key)}=${"%.1f".format(it.value)}" }
+                "${Palette.name(it.key)}=${"%.1f".format(it.value)}" } +
+                " icon:[" + iconVotes.entries.sortedByDescending { it.value }
+                    .joinToString(",") {
+                        "${Palette.name(it.key)}=${"%.1f".format(it.value)}" } + "]" 
             // Brown dominance rule (v0.9): allowing brown votes (real
             // brown rope/tag, fresh board brown=65.0 vs slate glass
             // noise 65.7, other saturated <=1.1) also let shadow brown

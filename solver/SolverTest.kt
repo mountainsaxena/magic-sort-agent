@@ -1200,6 +1200,96 @@ fun main() {
             "seq=$seq")
     }
 
+
+    // v0.31 Stage192 retrospective (relay 10790, before move25):
+    // no-empty board, unknowns are magenta+slate by color totals
+    // (actual 12=magenta, 6=slate). Agent chose 12->5 LB filling
+    // bottle5 [orange,forest,LB,LB], sealing visible forest+
+    // orange; death move29 game_no_moves. Exhaustive BFS: board
+    // solvable under BOTH assignments; winning class is
+    // consolidating LB onto the NON-FULL bottle6 (5->6 / 12->6),
+    // preserving escape space. Colors: orange0 forest1 purple2
+    // magenta3 brown4 green5 slate6 yellow7 light-blue8 red9
+    // pink10 blue11. Bottle8 = purple clay cap10 x9.
+    run {
+        fun stage192(u6: Int, u12: Int) = Board(listOf(
+            Bottle(listOf(0, 0, 4, 4)), Bottle(listOf(1, 1)),
+            Bottle(listOf(2, 3, 4, 5)), Bottle(listOf(6, 6, 6)),
+            Bottle(listOf(7, 7, 7, 7)), Bottle(listOf(0, 1, 8)),
+            Bottle(listOf(u6, 8)), Bottle(listOf(9, 9, 9, 9)),
+            Bottle(List(9) { 2 }, capacity = 10, onlyColor = 2,
+                sinkOnly = true),
+            Bottle(listOf(11, 11, 11, 11)),
+            Bottle(listOf(10, 10, 10, 10)),
+            Bottle(listOf(0, 5, 5, 5)), Bottle(listOf(u12, 1, 8)),
+            Bottle(listOf(4, 8, 3, 3))))
+        val unknown = stage192(UNKNOWN, UNKNOWN)
+        val pp = Solver.planProgress(unknown,
+            maxDepth = 12, beamWidth = 300, maxMillis = 2000)
+        check("10790 Stage192 unknown: planner does NOT pick 12->5 (mixed seal)",
+            pp != null && !(pp.move.from == 12 && pp.move.to == 5),
+            "move=${pp?.move} alts=${pp?.alternatives?.map { it.move to it.score }}")
+        check("10790 Stage192 unknown: picks 5->6 / 12->6 class (non-full LB)",
+            pp != null && pp.move.to == 6 && pp.move.from in setOf(5, 12),
+            "move=${pp?.move}")
+        val sealAlt = pp?.alternatives?.firstOrNull {
+            it.move.from == 12 && it.move.to == 5 }
+        check("10790 Stage192: 12->5 priced far below chosen (900-coin class)",
+            sealAlt == null || (pp != null && pp.score - sealAlt.score > 900),
+            "chosen=${pp?.score} seal=${sealAlt?.score}")
+        // Transition pricing unit: filling mixed bottle5 vs
+        // consolidating onto non-full bottle6.
+        val adjSeal = Solver.transitionAdjustment(unknown,
+            Move(12, 5, 1, 8), Solver.apply(unknown, Move(12, 5, 1, 8)))
+        val adjKeep = Solver.transitionAdjustment(unknown,
+            Move(12, 6, 1, 8), Solver.apply(unknown, Move(12, 6, 1, 8)))
+        check("10790 transition: mixed-fill seal << non-full consolidation",
+            adjSeal < adjKeep - 1500, "seal=$adjSeal keep=$adjKeep")
+        // Determinized variants: both assignments solvable, and
+        // planner first move keeps the board solvable (exact
+        // solver verifies the post-move board).
+        for ((name, b) in listOf(
+                "actual 6=slate 12=magenta" to stage192(6, 3),
+                "swap 6=magenta 12=slate" to stage192(3, 6))) {
+            val sol = Solver.solve(b, maxMillis = 10000)
+            check("10790 determinized $name: board solvable",
+                sol is SolveResult.Solved &&
+                    Solver.replay(b, sol.moves).isGoal(),
+                "result=$sol")
+            val ppd = Solver.planProgress(b,
+                maxDepth = 12, beamWidth = 300, maxMillis = 2000)
+            val after = ppd?.let { Solver.apply(b, it.move) }
+            val solAfter = after?.let { Solver.solve(it, maxMillis = 10000) }
+            check("10790 determinized $name: planner first move keeps solvable",
+                ppd != null && solAfter is SolveResult.Solved &&
+                    Solver.replay(after, solAfter.moves).isGoal(),
+                "move=${ppd?.move} after=$solAfter")
+        }
+        // Last-empty spend pricing unit (~900 coins): partial
+        // group into the sole empty, no reveal/completion.
+        val spendBoard = boardOf(listOf(0, 1), listOf(1, 1), emptyList())
+        val spendMove = Move(0, 2, 1, 1)
+        val adjSpend = Solver.transitionAdjustment(spendBoard,
+            spendMove, Solver.apply(spendBoard, spendMove))
+        check("v0.31 last-empty spend priced 900-class",
+            adjSpend <= -800, "adj=$adjSpend")
+        // relay12919 death: last empty spent move8 (slate,
+        // warned), death spiral, unsolvable move19. Hard rule:
+        // spending the last empty (no reveal, no completion
+        // chain) loses to ANY safe alternative, however pretty.
+        // Board: 0:[0,1] 1:[1] consolidate 0->1; 2:[2,3,3,3]
+        // slate-class spend 2->3(empty); 4:[4,4,4,4] done.
+        val hardBoard = Board(listOf(
+            Bottle(listOf(0, 1)), Bottle(listOf(1)),
+            Bottle(listOf(2, 3, 3, 3)), Bottle(emptyList()),
+            Bottle(listOf(4, 4, 4, 4)), Bottle(listOf(0, 0, 2))))
+        val ppHard = Solver.planProgress(hardBoard,
+            maxDepth = 12, beamWidth = 300, maxMillis = 2000)
+        check("12919 hard rule: planner does not spend last empty 2->3",
+            ppHard != null && !(ppHard.move.from == 2 && ppHard.move.to == 3),
+            "move=${ppHard?.move} alts=${ppHard?.alternatives?.map { it.move to it.score }}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

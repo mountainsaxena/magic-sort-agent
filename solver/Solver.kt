@@ -257,7 +257,19 @@ object Solver {
         val boardScoreBefore: Double,
         val boardScoreAfter: Double,       // immediate score after move
         val completesBottle: Boolean,
-        val alternatives: List<ScoredMove> // best-first, includes chosen move
+        val alternatives: List<ScoredMove>, // best-first, includes chosen move
+        /** v0.31: every first move was an immediate model dead
+         *  end; chosen move is a dying fallback, not progress.
+         *  Executor extreme-rescue gate reads this. */
+        val allDie: Boolean = false,
+        /** v0.31 proactive rescue: chosen move has NO surviving
+         *  line within the beam horizon (all lines die), even
+         *  if first moves were not immediate dead ends. Bottom
+         *  icons (rollback/shake/add-bottle) are cheaper than
+         *  a purchased bottle after death, so the executor
+         *  rescue gate fires on this BEFORE the dying pours,
+         *  subject to reveal/completion/locked escape checks. */
+        val allLinesDie: Boolean = false
     )
 
     /** Color-count accounting (v0.18, Sonam: probability arms).
@@ -348,6 +360,7 @@ object Solver {
                 if (b.layers[i] == c && b.layers[i - 1] == c) adj++
             score += adj * (if (c in targetColors || c in sackTargets) 14.0 else 7.0)
         }
+        val emptyCount = unlocked.count { it.isEmpty }
         // Strategy heuristics (v0.6, from guides + Sonam's tag rule):
         // finish one color before touching another; keep an empty bottle
         // (or count free layers in half-filled bottles when none);
@@ -453,6 +466,29 @@ object Solver {
                 // that seals to finish a color can still win.
                 if (b.free == 0) score -= unknowns * 220.0
             }
+            // Full MIXED bottle, visible buried colors (v0.31,
+            // Stage192 relay 10790): the sealed-unknown penalty
+            // above never fired when the buried layers were
+            // VISIBLE — 12->5 light-blue filled bottle5
+            // [orange,forest,LB,LB] on a no-empty board, sealing
+            // forest+orange under a full bottle; death by move29
+            // game_no_moves, though 5->6 / 12->6 (consolidate
+            // onto the non-full LB bottle, escape space kept)
+            // kept the board solvable under BOTH unknown
+            // assignments. A full mixed bottle reopens only if
+            // its whole top group fits a matching destination;
+            // with no empty that space may never exist. Price
+            // per buried distinct visible color, worse with no
+            // empty. (Transition penalty in transitionAdjustment
+            // is the heavy first-move pricing; this state term
+            // also rewards lines that OPEN a sealed bottle.)
+            if (b.free == 0 && !b.sinkOnly && b.topGroup in 1 until b.layers.size) {
+                val buried = b.layers.dropLast(b.topGroup)
+                    .filter { it != UNKNOWN }.distinct().size
+                if (buried > 0)
+                    score -= (260.0 + 150.0 * buried) *
+                        if (emptyCount == 0) 1.7 else 1.0
+            }
         }
         val empties = unlocked.count { it.isEmpty }
         val unfinished = unlocked.any { !it.isEmpty && !it.isComplete }
@@ -505,6 +541,31 @@ object Solver {
                 2 -> 130.0 * w
                 3 -> 45.0 * w
                 else -> 0.0
+            }
+            // Top-matching scarcity (v0.31): on a no-empty board
+            // a top color with NO matching-top destination that
+            // can take its whole group is stranded until some
+            // other pour creates the match — each orphan top is
+            // a color that cannot move at all. Price orphans so
+            // lines preserving/creating top matches (and the
+            // escape space in a non-full matching bottle) beat
+            // consolidations that strand tops. Full bottles
+            // count: their top group is equally stranded.
+            if (empties == 0) {
+                val tops = unlocked.filter { !it.isEmpty && !it.isComplete }
+                var orphans = 0
+                for (i in tops.indices) {
+                    val b = tops[i]; val c = b.top ?: continue
+                    if (c == UNKNOWN || b.sinkOnly) continue
+                    val hasMatch = tops.indices.any { j ->
+                        j != i && tops[j].top == c &&
+                            tops[j].free >= b.topGroup &&
+                            (tops[j].onlyColor == null ||
+                                tops[j].onlyColor == c)
+                    }
+                    if (!hasMatch) orphans++
+                }
+                score -= orphans * 85.0
             }
         }
         return score
@@ -587,6 +648,69 @@ object Solver {
             dstBefore.keyLayer < dstBefore.layers.size - dstBefore.topGroup) {
             adj -= if (dstAfter.free == 0 && !completes) 2200.0 else 300.0
         }
+        // Mixed-bottle sealing, VISIBLE buried colors (v0.31,
+        // Stage192 relay 10790; extra bottle ~900 coins, so a
+        // dead board is a ~900-coin event — price it that way).
+        // Filling a mixed bottle full seals every buried color
+        // under the top group; reopening needs a matching
+        // destination with room for the WHOLE group, which a
+        // no-empty board may never offer. The old pricing only
+        // covered buried UNKNOWN layers (seals above) plus a
+        // flat -240 for filling the last partial space, so
+        // 12->5 LB filling [orange,forest,LB,LB] beat 12->6 /
+        // 5->6 onto the non-full LB bottle by ~230 and the
+        // board died at move29. Heavy penalty per buried
+        // distinct visible color, ~1.8x with no empty.
+        // Discounts only for a CLEAN reopen path: the pour
+        // frees the source (new empty takes the top group), or
+        // another same-top bottle can take the whole top group
+        // without itself filling over buried layers (pouring
+        // 5->6 after 12->5 would fill bottle6 over its "?",
+        // transferring the seal — not clean, no discount).
+        // A reveal on the source offsets part, never all.
+        val buriedVisible = if (dstAfter.free == 0 && !completes &&
+                !dstBefore.sinkOnly && dstAfter.topGroup in 1 until dstAfter.layers.size)
+            dstAfter.layers.dropLast(dstAfter.topGroup)
+                .filter { it != UNKNOWN }.distinct().size else 0
+        if (buriedVisible > 0) {
+            var p = 900.0 + 320.0 * buriedVisible
+            if (emptiesBefore == 0) p *= 1.8
+            val cleanReopen = frees || after.bottles.indices.any { i ->
+                val o = after.bottles[i]
+                i != move.to && !o.locked && !o.isComplete &&
+                    o.free >= dstAfter.topGroup &&
+                    (o.isEmpty || (o.top == move.color &&
+                        (o.free > dstAfter.topGroup ||
+                            o.layers.all { it == move.color })))
+            }
+            if (cleanReopen) p *= 0.35
+            if (reveals) p *= 0.6
+            adj -= p
+        } else if (dstAfter.free == 1 && !completes && !dstBefore.sinkOnly &&
+                emptiesBefore == 0 && dstAfter.topGroup in 1 until dstAfter.layers.size) {
+            // Near-seal (v0.31): leaving a mixed bottle one layer
+            // from full on a no-empty board spends its escape
+            // space; the next matching pour seals it. Smaller
+            // than the full seal, still priced.
+            val buried = dstAfter.layers.dropLast(dstAfter.topGroup)
+                .filter { it != UNKNOWN }.distinct().size
+            if (buried > 0) adj -= 240.0 + 110.0 * buried
+        }
+        // Prefer consolidation onto a NON-FULL same-top bottle
+        // (v0.31): when another same-color destination would
+        // fill a mixed bottle, choosing the destination that
+        // stays non-full preserves escape space — bonus so the
+        // class move (5->6 / 12->6 on Stage192) wins outright,
+        // not just by the seal penalty on the alternative.
+        if (emptiesBefore == 0 && !dstBefore.isEmpty &&
+                dstBefore.top == move.color && dstAfter.free >= 1 &&
+                before.bottles.indices.any { i ->
+                    val o = before.bottles[i]
+                    i != move.to && i != move.from && !o.locked &&
+                        !o.isComplete && o.top == move.color &&
+                        o.free == move.amount &&
+                        o.layers.any { it != move.color }
+                }) adj += 260.0
         // v0.23 expected reveal value: probability the revealed
         // color (color-count pool) matches a usable top / anchor
         // with free space, vs strands as a distinct top. Analytic
@@ -620,7 +744,21 @@ object Solver {
         } else {
             if (reveals) adj += 160.0 + 160.0 * hiddenEntropy(before)
             val emptiesAfter = after.bottles.count { !it.locked && it.isEmpty }
-            if (emptiesAfter == 0 && !completes && !reveals) adj -= 180.0
+            // Spending the LAST empty (v0.31, ~900-coin dead-board
+            // pricing): was a flat -180, far below the cost of
+            // the death it risks. Now 900-class, discounted only
+            // when the pour itself completes a bottle (unlock /
+            // space transition) or reveals a hidden top (the
+            // information may reopen the board) — and even then
+            // it is priced, never free. Pouring a whole bottle
+            // into the empty frees the source, so emptiesAfter
+            // stays >=1 and this never fires on a swap.
+            if (emptiesAfter == 0 && !frees)
+                adj -= when {
+                    completes -> 300.0
+                    reveals -> 520.0
+                    else -> 950.0
+                }
         }
         return adj
     }
@@ -671,6 +809,20 @@ object Solver {
             r.add("WARNING: seals $sealedUnknowns hidden layer(s) in full bottle ${move.to}")
         else if (sealedUnknowns > 0)
             r.add("pours onto buried hidden layer(s) in bottle ${move.to}")
+        // v0.31 Stage192: visible buried colors sealed by a
+        // full mixed bottle — same warning class as hidden.
+        if (dstAfter.free == 0 && !dstAfter.isComplete &&
+                dstAfter.topGroup in 1 until dstAfter.layers.size) {
+            val buried = dstAfter.layers.dropLast(dstAfter.topGroup)
+                .filter { it != UNKNOWN }.distinct()
+            if (buried.isNotEmpty())
+                r.add("WARNING: fills MIXED bottle ${move.to} full, sealing " +
+                    "visible color(s) ${buried.joinToString(",")} under the top group")
+        }
+        if (before.bottles[move.to].isEmpty &&
+                before.bottles.count { !it.locked && it.isEmpty } == 1 &&
+                after.bottles.none { !it.locked && it.isEmpty })
+            r.add("WARNING: spends the LAST empty bottle (~900-coin dead-board risk)")
         return r
     }
 
@@ -721,8 +873,12 @@ object Solver {
         // v0.23: plan time was 1-24ms live (verify dominates at
         // 2-3.3s/move) — spend it. Deeper horizon when racks/key
         // transitions are in play, wider beam on small boards.
+        // v0.31: no-empty boards are the ~900-coin death zone —
+        // search them at full depth too, so all-lines-die is
+        // detected earlier/deeper, before the fatal pour.
         val effDepth = minOf(maxDepth,
-            if (racks > 0 || board.bottles.any { it.hasKey }) 12 else 10)
+            if (racks > 0 || board.bottles.any { it.hasKey } ||
+                board.bottles.none { !it.locked && it.isEmpty }) 12 else 10)
         val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 140)
             else minOf(beamWidth, 220)
         // Suspect-source exclusion (v0.20): a source whose pour
@@ -806,6 +962,38 @@ object Solver {
             if (plies <= 0) return true
             return moves.any { survivesPlies(apply(b, it), plies - 1, it) }
         }
+        // Completion chain within N plies (v0.24 exemption,
+        // hoisted v0.31 for the hard last-empty rule below).
+        val completionMemo = HashMap<String, Boolean>()
+        fun completionReachable(start: Board, plies: Int): Boolean {
+            val memoKey = start.canonical() + "|" + plies
+            completionMemo[memoKey]?.let { return it }
+            val base = start.bottles.count { it.isComplete }
+            var frontier = listOf(start)
+            val seen = HashSet<String>()
+            seen.add(start.canonical())
+            var result = false
+            var done = false
+            for (step in 0 until plies) {
+                if (done) break
+                val next = ArrayList<Board>()
+                for (st in frontier) {
+                    if (done) break
+                    for (mm in legalMoves(st, allowSwap)) {
+                        val a = apply(st, mm)
+                        if (a.bottles.count { it.isComplete } > base) {
+                            result = true; done = true; break
+                        }
+                        if (seen.add(a.canonical())) next.add(a)
+                        if (seen.size > 6000) { done = true; break }
+                    }
+                }
+                frontier = next
+                if (frontier.isEmpty()) break
+            }
+            completionMemo[memoKey] = result
+            return result
+        }
         fun mobilitySafe(m: Move): Boolean {
             if (exempt(m)) return true
             val after = apply(board, m)
@@ -822,7 +1010,30 @@ object Solver {
                 !completes(board, m)) return false
             val spendsLastEmpty = board.bottles[m.to].isEmpty &&
                 after.bottles.none { it.isEmpty && !it.locked }
-            if (spendsLastEmpty && legal.size < 2) return false
+            // v0.31 (~900-coin pricing): spending the last empty
+            // needs rich mobility (>=3 known moves), not merely
+            // >=2 — unless it reveals a hidden top (information
+            // may reopen the board; still needs >=2, checked
+            // here before the reveal exemption below).
+            val revealsTop = after.bottles[m.from].top == UNKNOWN &&
+                board.bottles[m.to].layers.none { it == UNKNOWN }
+            if (spendsLastEmpty && legal.size < if (revealsTop) 2 else 3)
+                return false
+            // v0.31 hard rule (relay 12919 death: last empty
+            // spent move8 on slate WITH the planner warning
+            // attached, no-empty consolidation death spiral,
+            // provably unsolvable by move19, zero legal moves;
+            // restart solved in 9): spending the last empty is
+            // mobility-UNSAFE whenever a safe alternative exists,
+            // unless it reveals a hidden top or starts a
+            // completion chain within 5 plies. Pricing alone
+            // (even 900-class) still let the warned spend win
+            // when its line scored prettiest. If every move
+            // spends it, the safe filter yields and the best
+            // spend is still chosen — never a stall.
+            if (spendsLastEmpty && !revealsTop &&
+                    !completionReachable(after, 5))
+                return false
             // v0.23: a transition (key expose/pour, completion)
             // landing on a no-empty board with racks remaining is
             // unsafe unless mobility is rich (>=3 known moves):
@@ -839,7 +1050,10 @@ object Solver {
             val reveals = after.bottles[m.from].top == UNKNOWN &&
                 board.bottles[m.to].layers.none { it == UNKNOWN }
             if (reveals) return true
-            return survivesPlies(after, 2, m)
+            // v0.31: exact survival one ply deeper on no-empty
+            // boards (branching there is small; death is not).
+            val noEmpty = board.bottles.none { !it.locked && it.isEmpty }
+            return survivesPlies(after, if (noEmpty) 3 else 2, m)
         }
         val safeMoves = viable.filter { mobilitySafe(it) }
         if (safeMoves.isNotEmpty()) viable = safeMoves
@@ -1108,7 +1322,7 @@ object Solver {
                 tops.size == tops.distinct().size && tops.isNotEmpty()
             val mobilityPenalty = if (exempt(m)) 0.0 else
                 (if (legalCnt < 2) 2500.0 else 0.0) +
-                (if (distinctNoEmpty) 1200.0 else 0.0)
+                (if (distinctNoEmpty) 1800.0 else 0.0) // v0.31: 900-coin class
             // Reveal-never-seal stays dominant over mobility
             // pricing: filling a bottle over hidden layers buries
             // them permanently (Level 175 fixture regression when
@@ -1132,7 +1346,7 @@ object Solver {
             // how relay 4281 (yellow 3->4) and 4409 (slate 5->3)
             // died — reveal then lands on a no-empty board.
             // Empty-preserving swaps/consolidations must win.
-            val consumesLastEmpty = racks > 0 && !exempt(m) &&
+            val consumesLastEmpty = !exempt(m) &&
                 board.bottles[m.to].isEmpty &&
                 afterM.bottles.none { it.isEmpty && !it.locked }
             // v0.24 exemption (relay 6145-6288): the flat -4000
@@ -1145,29 +1359,19 @@ object Solver {
             // chain is not parking a partial group in it
             // (v0.21 relay 4281/4409: no completion reachable
             // from those spends, penalty stands there).
-            fun completionReachable(start: Board, plies: Int): Boolean {
-                val base = start.bottles.count { it.isComplete }
-                var frontier = listOf(start)
-                val seen = HashSet<String>()
-                seen.add(start.canonical())
-                repeat(plies) {
-                    val next = ArrayList<Board>()
-                    for (s in frontier) for (mm in legalMoves(s, allowSwap)) {
-                        val a = apply(s, mm)
-                        if (a.bottles.count { it.isComplete } > base)
-                            return true
-                        if (seen.add(a.canonical())) next.add(a)
-                        if (seen.size > 6000) return false
-                    }
-                    frontier = next
-                    if (frontier.isEmpty()) return false
-                }
-                return false
-            }
             val emptySpendChain = consumesLastEmpty &&
                 completionReachable(afterM, 5)
-            val racksPenalty = if (consumesLastEmpty && !emptySpendChain)
-                4000.0 else 0.0
+            // v0.31: last-empty spend priced even with no racks
+            // (dead board ~900 coins either way); racks remaining
+            // keeps the full 4000 (reveal lands full bottles),
+            // no-racks spend with thin mobility (<3 legal) 1800.
+            // A completion chain within 5 plies still exempts.
+            val racksPenalty = when {
+                !consumesLastEmpty || emptySpendChain -> 0.0
+                racks > 0 -> 4000.0
+                legalCnt < 3 -> 1800.0
+                else -> 0.0
+            }
             // v0.22: empty-swap = zero canonical progress. Price
             // it below any real consolidation/reveal, hardest in
             // the all-die fallback (relay 4491: swap scored 2314
@@ -1195,8 +1399,11 @@ object Solver {
                 triggersTransition(m) &&
                 afterM.bottles.none { it.isEmpty && !it.locked } &&
                 legalCnt < 3) 2500.0 else 0.0
+            // v0.31: all lines die within horizon = dead board
+            // = ~900 coins; penalty doubled so any surviving
+            // alternative wins by a wide margin.
             val score = (surviving ?:
-                if (completes(board, m)) peak else (peak - 1500.0)) +
+                if (completes(board, m)) peak else (peak - 3000.0)) +
                 (if (allDie) transitionAdjustment(board, m, apply(board, m)) * 2.0
                 else 0.0) - mobilityPenalty - sealPenalty - racksPenalty -
                 swapPenalty + keySeqBonus - transitionPenalty
@@ -1206,7 +1413,9 @@ object Solver {
                         listOf("WARNING: all lines die within horizon")
                     else emptyList()) +
                     (if (racksPenalty > 0)
-                        listOf("WARNING: consumes last empty with racks=$racks remaining")
+                        listOf("WARNING: consumes last empty" +
+                            if (racks > 0) " with racks=$racks remaining"
+                            else " with thin mobility legal=$legalCnt")
                     else emptyList()) +
                     (if (emptySpendChain)
                         listOf("empty spend starts a completion chain (unlock trigger within 5 plies)")
@@ -1233,7 +1442,11 @@ object Solver {
             boardScoreBefore = before,
             boardScoreAfter = boardScore(after, targetColors),
             completesBottle = completes(board, chosen.move),
-            alternatives = alternatives
+            alternatives = alternatives,
+            allDie = allDie,
+            allLinesDie = allDie ||
+                (bestSurvivingByFirst[chosen.move] == null &&
+                    !completes(board, chosen.move))
         )
     }
 
