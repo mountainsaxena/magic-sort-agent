@@ -1463,6 +1463,7 @@ object BoardTotalGuard {
         private var pendingReads = 0
         private var lowerCount = -1
         private var lowerReads = 0
+        private var lowerRacks = -1
         private var racksBeforeIncrease = -1
         private var unexplainedCount = -1
         private var unexplainedReads = 0
@@ -1481,7 +1482,7 @@ object BoardTotalGuard {
         fun reset() {
             knownTotal = -1; knownCompleted = 0; knownRacks = -1
             pendingCount = -1; pendingReads = 0
-            lowerCount = -1; lowerReads = 0
+            lowerCount = -1; lowerReads = 0; lowerRacks = -1
             racksBeforeIncrease = -1
             unexplainedCount = -1; unexplainedReads = 0
             pendingInterleaved = false; lowerInterleaved = false
@@ -1519,21 +1520,44 @@ object BoardTotalGuard {
                 // Heal-down: consistent lower count, racks unchanged
                 // from the accepted state => the raise was phantom
                 // (cabinet/animation split), real total is modal.
+                // New-level heal (v0.56, Level 250 carpet, relay
+                // 38245-38302): transition went sorted board ->
+                // dismissable popup -> next level WITHOUT a HOME
+                // tap, so totalGuard was never reset: known
+                // 17 bottles/13 completed/racks0, new board a
+                // consistent 8/0 completed/racks1 (red carpet
+                // hiding bottles, read as RACK). Racks CHANGED,
+                // so heal-down reset every read and the agent
+                // looped incomplete 8/17 until unreadable stop.
+                // A settled smaller board whose completed count
+                // collapsed to 0 from >=3 is a new level, not an
+                // animation frame (corked bottles never vanish
+                // mid-level): same count+racks for 4 reads heals.
+                val newLevel = knownCompleted >= 3 && completed == 0
                 if (racksRead == knownRacks ||
-                    racksRead == racksBeforeIncrease) {
-                    if (count == lowerCount) lowerReads++
+                    racksRead == racksBeforeIncrease || newLevel) {
+                    if (count == lowerCount && racksRead == lowerRacks)
+                        lowerReads++
                     else { lowerCount = count; lowerReads = 1
+                        lowerRacks = racksRead
                         lowerInterleaved = false }
-                    if (lowerReads >= if (lowerInterleaved) 4 else 3) {
+                    val need = when {
+                        lowerInterleaved -> 4
+                        newLevel && racksRead != knownRacks &&
+                            racksRead != racksBeforeIncrease -> 4
+                        else -> 3
+                    }
+                    if (lowerReads >= need) {
                         knownTotal = count
                         knownRacks = racksRead
                         racksBeforeIncrease = -1
-                        knownCompleted = minOf(knownCompleted, completed)
-                        lowerCount = -1; lowerReads = 0
+                        knownCompleted = if (newLevel) completed
+                            else minOf(knownCompleted, completed)
+                        lowerCount = -1; lowerReads = 0; lowerRacks = -1
                         lowerInterleaved = false
                         return Verdict.HEALED_DOWN
                     }
-                } else { lowerCount = -1; lowerReads = 0 }
+                } else { lowerCount = -1; lowerReads = 0; lowerRacks = -1 }
                 return Verdict.INCOMPLETE_DROP
             }
             if (completed < knownCompleted)
@@ -3174,9 +3198,22 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                             !(frozen && sy >= c.bottom - ch * 22 / 100 &&
                                 IceDetector.isIceMaskPixel(pr, pg, pb)) &&
                             saturation(pr, pg, pb) > 0.40f &&
-                            maxOf(pr, pg, pb) > 70) {
+                            maxOf(pr, pg, pb) > 35) {
                             val m = Palette.match(pr, pg, pb, 75.0)
-                            if (m.id < 100 && m.score <= 75.0) {
+                            // Dark liquid shades (v0.55, Level 249
+                            // relay 37493-37535): forest layer
+                            // rgb ~(11,61,2) fell under the old
+                            // max>70 floor, so the bright blue key
+                            // glyph was the only classified cluster
+                            // and the layer read light-blue, key
+                            // unseen. Admit dark pixels only when
+                            // tightly palette-matched to a dark
+                            // liquid id; dark glass tint matches
+                            // loosely and stays out.
+                            val darkOk = maxOf(pr, pg, pb) > 70 ||
+                                (m.score <= 60.0 &&
+                                    m.id in setOf(0, 4, 5, 11, 17))
+                            if (m.id < 100 && m.score <= 75.0 && darkOk) {
                                 byId.getOrPut(m.id) { ArrayList() }
                                     .add(Triple(pr, pg, pb))
                                 // Edge zones vote liquid; the key
@@ -3217,13 +3254,43 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                         val med = e.value[e.value.size / 2]
                         val centerFrac = (centerCounts[e.key] ?: 0)
                             .toFloat() / maxOf(1, e.value.size)
-                        frac in 0.04f..0.45f && e.value.size >= 15 &&
-                            centerFrac > 0.65f &&
+                        // Same-hue key (v0.55, Level 249): pink
+                        // key in dark magenta liquid and blue
+                        // key in forest share the liquid hue
+                        // family, so hueDiff>25 rejected both
+                        // and the glyph won the row sample.
+                        // A bright saturated center glyph on a
+                        // dark liquid is a key even at matching
+                        // hue; plain shading highlights are pale
+                        // (low saturation, filtered above) or
+                        // sit on bright liquid.
+                        // Glyph area measured 0.46-0.50 of
+                        // classified on Level 249 (dark liquid
+                        // pixels partly filtered, glyph large),
+                        // above the 0.45 hue-path cap.
+                        // Liquid brightness from the EDGE cluster
+                        // (away from the glyph): the full magenta
+                        // cluster median is dragged bright by
+                        // glyph-adjacent shades. Pink key
+                        // saturation measured 0.47, so the floor
+                        // is the classified filter's 0.40.
+                        val edgeDom = edgeRanked[0].value
+                        val edgeMedMax = maxOf(
+                            edgeDom.map { it.first }.sorted()[edgeDom.size / 2],
+                            edgeDom.map { it.second }.sorted()[edgeDom.size / 2],
+                            edgeDom.map { it.third }.sorted()[edgeDom.size / 2])
+                        val brightOnDark =
+                            maxOf(med.first, med.second, med.third) >= 170 &&
+                            edgeMedMax <= 150 &&
+                            saturation(med.first, med.second, med.third) > 0.40f &&
+                            frac in 0.06f..0.55f && centerFrac > 0.55f
+                        frac in 0.04f..0.55f && e.value.size >= 15 &&
                             dom.size.toFloat() / classified > 0.25f &&
                             maxOf(med.first, med.second, med.third) > 110 &&
-                            Palette.hueDiff(
+                            ((centerFrac > 0.65f && Palette.hueDiff(
                                 Palette.hsv(med.first, med.second, med.third).first,
-                                Palette.hsv(liquidR, liquidG, liquidB).first) > 25.0
+                                Palette.hsv(liquidR, liquidG, liquidB).first) > 25.0) ||
+                                brightOnDark)
                     }
                     if (secondary != null) {
                         sampleR = liquidR; sampleG = liquidG; sampleB = liquidB

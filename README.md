@@ -2540,3 +2540,32 @@ fixture PASS. Retest: install `magicsortagent54.apk` over
 v0.53, Start on the same level — agent should dig the key
 (light-blue out of bottle2 first) instead of consolidating
 orange into the empty.
+
+## v0.55 same-hue keys + v0.56 Level 250 carpet (Dec 29)
+
+v0.55 (relay 37493-37535, Level 249): blue key in dark forest
+layer and pink key in dark magenta layer read as plain
+light-blue/pink, no key — same-hue glyphs rejected by the
+hueDiff test and dark liquid filtered by the brightness
+floor. Dark tightly-matched liquid admitted; bright saturated
+center glyph on dark liquid counts as key. Fixture
+board-level249-v54stuck.png.
+
+v0.56 (relay 38245-38302, Level 250 carpet): red carpet
+hides middle bottles (new obstacle at 250; reveals as sorted
+bottles count up). Reader was fine — 8 visible bottles,
+carpet as RACK=1, ad=1, 1 empty. Agent stuck because the
+transition went sorted board -> dismissable popup -> next
+level with no HOME tap, so totalGuard kept known
+17 bottles/13 completed/racks0; heal-down required racks
+unchanged, new board racks=1, so every read reset the streak
+and it looped incomplete 8/17 to unreadable stop. Fix:
+new-level heal in BoardTotalGuard.Tracker — settled smaller
+board with completed collapsed to 0 from >=3, same
+count+racks 4 reads, heals total/completed/racks.
+Mid-level control (completed not collapsed) never heals.
+Fixture board-level250-carpet.png (Sonam screenshot).
+Suites: solver ALL PASS, fixture 386 PASS. Retest: install
+`magicsortagent56.apk`, Start on Level 250 — agent should
+accept the 8-bottle carpet board after ~4 settled reads and
+play, keeping the empty for the carpet reveal.

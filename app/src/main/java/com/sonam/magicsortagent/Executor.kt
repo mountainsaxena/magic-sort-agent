@@ -1915,7 +1915,7 @@ class Executor(private val context: Context) {
                                         "${reading.bottles.size} (confirmed phase increase)")
                                 if (verdict == BoardTotalGuard.Verdict.HEALED_DOWN)
                                     AgentBus.log("Known bottle total healed $prevTotal -> " +
-                                        "${reading.bottles.size} (phantom raise; modal complete count, racks unchanged)")
+                                        "${reading.bottles.size} (phantom raise or new level; modal settled count)")
                                 noteAcceptedReading(full)
                                 return full
                             }

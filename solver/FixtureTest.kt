@@ -1425,6 +1425,33 @@ fun main(args: Array<String>) {
                 o.knownTotal == 15 &&
                 o.assess(14, 0, 1, false) == BoardTotalGuard.Verdict.HEALED_DOWN &&
                 o.knownTotal == 14)
+        // v0.56 Level 250 carpet (relay 38245-38302): known
+        // 17/13 completed/racks0, new level consistent
+        // 8/0/racks1 (carpet=RACK). Racks changed so old
+        // heal-down never fired; 4th consistent read heals.
+        val nl = BoardTotalGuard.Tracker()
+        nl.assess(17, 13, 0, false); nl.assess(17, 13, 0, false)
+        check("v056 new-level setup establish 17/13/racks0",
+            nl.assess(17, 13, 0, false) == BoardTotalGuard.Verdict.ESTABLISH &&
+                nl.knownTotal == 17)
+        check("v056 carpet board 8/0/racks1 heals on 4th read",
+            nl.assess(8, 0, 1, false) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                nl.assess(8, 0, 1, false) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                nl.assess(8, 0, 1, false) == BoardTotalGuard.Verdict.INCOMPLETE_DROP &&
+                nl.knownTotal == 17 &&
+                nl.assess(8, 0, 1, false) == BoardTotalGuard.Verdict.HEALED_DOWN &&
+                nl.knownTotal == 8 && nl.knownCompleted == 0 &&
+                nl.assess(8, 0, 1, false) == BoardTotalGuard.Verdict.FULL)
+        // Mid-level control: completed not collapsed => a
+        // racks-changed drop never heals (animation frame).
+        val mid = BoardTotalGuard.Tracker()
+        mid.assess(17, 2, 0, false); mid.assess(17, 2, 0, false)
+        mid.assess(17, 2, 0, false)
+        check("v056 mid-level racks-changed drop does not heal",
+            (1..5).all {
+                mid.assess(8, 2, 1, false) ==
+                    BoardTotalGuard.Verdict.INCOMPLETE_DROP } &&
+                mid.knownTotal == 17)
         ColorRegistry.reset()
     }
 
@@ -1509,6 +1536,8 @@ fun main(args: Array<String>) {
     fixture199(::check, ::readFixture)
     fixture200(::check, ::readFixture)
     fixture232(::check, ::readFixture)
+    fixture249(::check, ::readFixture)
+    fixture250(::check, ::readFixture)
     fixture209(::check, ::readFixture, dir)
 
     // v0.43 (Sonam Dec 29 2026): extreme rescue REVOKED —
@@ -2032,6 +2061,68 @@ fun fixture200(check: (String, Boolean, String) -> Unit,
     ColorRegistry.reset()
 }
 
+
+fun fixture249(check: (String, Boolean, String) -> Unit,
+               readFixture: (String) -> BoardReading) {
+    // ---- v0.55: Level 249 same-hue keys (relay 37493-37535) ----
+    // Blue key glyph inside a dark forest layer (bottle0 layer1)
+    // and pink key inside a dark magenta layer (bottle2 layer0)
+    // read as plain light-blue / pink with NO key: the key hue
+    // matches the liquid family, so the hueDiff>25 secondary
+    // test rejected both, and the bright glyph won the row
+    // sample over the dark liquid at the edges. Agent sealed
+    // the blue key by completing light-blue in place (2->0),
+    // spent the last empty on forest, stopped proven-dead.
+    ColorRegistry.reset()
+    val r249 = readFixture("board-level249-v54stuck.png")
+    println("249 note: ${r249.note}")
+    r249.bottles.forEachIndexed { i, b ->
+        println("249 bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} " +
+            "keyLayer=${b.bottle?.keyLayer} keyColor=${b.bottle?.keyColor} ${b.note}")
+    }
+    check("249 board detected (8 bottles, racks=3)",
+        r249.screen == ScreenKind.BOARD && r249.bottles.size == 8 &&
+            r249.obstacles.count { it.kind == ObjectKind.RACK } == 3,
+        r249.note)
+    check("249 bottle0 forest layer with blue key, not light-blue complete",
+        r249.bottles.getOrNull(0)?.bottle?.let {
+            it.layers == listOf(8, 17, 8, 8) && it.keyLayer == 1 &&
+                it.keyColor == 4
+        } == true,
+        "bottle0=${r249.bottles.getOrNull(0)?.bottle}")
+    check("249 bottle2 magenta layer with pink key, not pink",
+        r249.bottles.getOrNull(2)?.bottle?.let {
+            it.layers.firstOrNull() == 11 && it.keyLayer == 0 &&
+                it.keyColor == 6
+        } == true,
+        "bottle2=${r249.bottles.getOrNull(2)?.bottle}")
+}
+
+fun fixture250(check: (String, Boolean, String) -> Unit,
+               readFixture: (String) -> BoardReading) {
+    // ---- v0.56: Level 250 carpet (Sonam screenshot Dec 29) ----
+    // Red carpet/screen hides middle bottles; visible board is
+    // 8 bottles + carpet read as RACK (uncertainty: planner must
+    // not prove dead / must keep empty for reveal) + ad bottle.
+    ColorRegistry.reset()
+    val r = readFixture("board-level250-carpet.png")
+    println("250 note: ${r.note}")
+    r.bottles.forEachIndexed { i, b ->
+        println("250 bottle[$i] ${b.kind} layers=${b.bottle?.layers?.map { Palette.name(it) }} ${b.note}")
+    }
+    check("250 board detected (8 bottles, carpet rack=1, ad=1)",
+        r.screen == ScreenKind.BOARD && r.bottles.size == 8 &&
+            r.obstacles.count { it.kind == ObjectKind.RACK } == 1 &&
+            r.obstacles.count { it.kind == ObjectKind.AD_BOTTLE } == 1,
+        r.note)
+    check("250 one empty bottle, no completed",
+        r.bottles.count { it.kind == ObjectKind.EMPTY_BOTTLE } == 1 &&
+            r.board!!.bottles.none { it.isComplete }, r.note)
+    check("250 visible tops readable",
+        r.board!!.bottles.map { it.top } ==
+            listOf(0, 16, 2, 6, 7, null, 3, 0),
+        "tops=${r.board!!.bottles.map { it.top }}")
+}
 
 fun fixture232(check: (String, Boolean, String) -> Unit,
                readFixture: (String) -> BoardReading) {

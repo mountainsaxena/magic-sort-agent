@@ -1990,6 +1990,33 @@ fun main() {
             ppNoRacks != null, "move=${ppNoRacks?.move}")
     }
 
+    run {
+        // v0.55 (relay 37493-37535): Level 249 restart board,
+        // racks=3, targets blue(4)/pink(6). Blue key in bottle0
+        // forest layer1, pink key in bottle2 magenta layer0 —
+        // both keys were misread live (same-hue glyphs), agent
+        // sealed the blue key completing light-blue in place
+        // (2->0) and died. With keys read, planner must dig a
+        // key (0->empty exposes forest key layer, then key pour
+        // 0->5 forest) instead of sealing it.
+        val keyBoard249 = Board(listOf(
+            Bottle(listOf(8, 17, 8), keyLayer = 1, keyColor = 4),
+            Bottle(listOf(11, 6, 6, 1), onlyColor = 11),
+            Bottle(listOf(11, 7, 8), keyLayer = 0, keyColor = 6),
+            Bottle(),
+            Bottle(listOf(3, 4, 4, 4)),
+            Bottle(listOf(16, 7, 17)),
+            Bottle(listOf(4, 127, 5, 5)),
+            Bottle(listOf(6, 16, 2))))
+        val pp249 = Solver.planProgress(keyBoard249, setOf(4, 6),
+            maxDepth = 12, beamWidth = 300, maxMillis = 600, racks = 3)
+        check("v0.55 planner digs key, does not seal it (not 2->0)",
+            pp249 != null &&
+                !(pp249.move.from == 2 && pp249.move.to == 0),
+            "move=${pp249?.move} score=${pp249?.score} " +
+                "alts=${pp249?.alternatives?.take(3)}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }
