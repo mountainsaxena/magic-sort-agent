@@ -85,7 +85,8 @@ def main() -> int:
     base_local = head
     if head:
         known = subprocess.run(["git", "-C", str(ROOT), "merge-base",
-                                "--is-ancestor", head, "HEAD"])
+                                "--is-ancestor", head, "HEAD"],
+                               capture_output=True)
         if known.returncode == 0:
             revs = git("rev-list", "--reverse", f"{head}..HEAD").decode().split()
         else:
