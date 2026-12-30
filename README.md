@@ -2569,3 +2569,30 @@ Suites: solver ALL PASS, fixture 386 PASS. Retest: install
 `magicsortagent56.apk`, Start on Level 250 — agent should
 accept the 8-bottle carpet board after ~4 settled reads and
 play, keeping the empty for the carpet reveal.
+
+## v0.57 Level 254 scroll phantom (Dec 29)
+
+v0.57 (relay 39968-40019, Level 254): tapping a bottom-row
+source under the red scroll rack made the source vanish from
+detection AND a phantom 9-layer bottle appear in the scroll
+column ([?,?,?,?,?,hue336x4], racks 2->3), shifting indices.
+Two multiset changes, so the v0.51 prefix-extension lift
+artifact rule missed it: "board changed" abort +
+pendingReading=phantom oscillated real<->phantom (7->2, 3->2,
+7->2...) into state-loop x4 on a progressing board (level
+before it beaten in 39 moves, relay 39874). Fix in
+Solver.isLiftReadArtifact: planned-vs-frame differing by
+exactly one bottle each side where the vanished bottle is the
+source and the appeared bottle is >=8 layers (observed 9), or
+symmetrically the planned board carries the >=8-layer phantom
+and the source is a real bottle present in both, is a lift
+artifact — proceed to destination. Controls: real pour,
+source swapped for a normal bottle, phantom plus another
+change, phantom as source all still abort. Note SolverTest
+main() is at the JVM 64KB method limit — new tests go in
+helper functions (liftArtifact57Tests). Suites: solver ALL
+PASS (209), fixture PASS (388; one load-nondeterministic
+planner failure on first run, passed on re-run and on HEAD).
+Retest: install `magicsortagent57.apk`, Start on Level 254 —
+bottom-row pours under the scroll should proceed instead of
+oscillating to a loop stop.

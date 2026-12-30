@@ -234,6 +234,37 @@ object Solver {
             return keys.sortedWith(compareBy({ it.size }, { it.joinToString(",") })) ==
                 frameLayers
         }
+        // v0.57 (relay 39968-40019, Dec 29, Level 254): tapping a
+        // bottom-row source under the red scroll rack made the
+        // source vanish from detection AND a phantom 9-layer
+        // bottle appear in the scroll column ([?,?,?,?,?,hue336
+        // x4], racks 2->3), shifting every index after it. That
+        // is two multiset changes, so the v0.51 prefix rule below
+        // missed it: "board changed" abort + pendingReading=
+        // phantom oscillated real<->phantom (7->2, 3->2, 7->2...)
+        // into state-loop x4 on a progressing board. A manual
+        // pour cannot vanish the source and create a >=8-layer (observed 9)
+        // bottle (normal capacity 4; a clay sink that tall would
+        // already be in the planned board), and symmetrically a
+        // planned board carrying such a phantom vs a real frame
+        // (source a real bottle present in both) is the same
+        // artifact read the other way round.
+        fun onlyIn(a: List<List<Int>>, b: List<List<Int>>): List<List<Int>> {
+            val rest = b.toMutableList()
+            val out = mutableListOf<List<Int>>()
+            for (x in a) if (!rest.remove(x)) out.add(x)
+            return out
+        }
+        val plannedLayers = planned.bottles.map { it.layers }
+        val plannedOnly = onlyIn(plannedLayers, frameLayers)
+        val frameOnly = onlyIn(frameLayers, plannedLayers)
+        if (plannedOnly.size == 1 && frameOnly.size == 1) {
+            if (plannedOnly[0] == source.layers &&
+                frameOnly[0].size >= 8) return true
+            if (plannedOnly[0].size >= 8 &&
+                plannedOnly[0] != source.layers &&
+                frameLayers.contains(source.layers)) return true
+        }
         // v0.51 (relay 30853-30917, Dec 29): the lifted source
         // (bottle6 [yellow,red,red,red], bottom row under a rack
         // cabinet) read merged with the cabinet bottle above it:

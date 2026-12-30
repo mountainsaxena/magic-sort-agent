@@ -55,6 +55,69 @@ fun scramble(colors: Int, empties: Int, reverseMoves: Int, seed: Int): Board {
     return Board(bottles.shuffled(rnd))
 }
 
+fun liftArtifact57Tests() {
+    // v0.57 (relay 39968-40019, Dec 29, Level 254): bottom-row
+    // source7 [blue,red,orange,orange] tapped under the red
+    // scroll rack — source vanished AND a phantom 9-layer
+    // bottle [?,?,?,?,?,hue336x4] appeared at index5, shifting
+    // indices. Two multiset changes, so v0.51 missed it and
+    // real<->phantom oscillation hit state-loop x4.
+    // Ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6
+    // green7 light-blue8 magenta11 forest17 hue162 hue336.
+    val planned57 = Board(listOf(
+        Bottle(listOf(2, 5, 5)), Bottle(listOf(11, 11, 11)),
+        Bottle(), Bottle(listOf(1, 17, 5, 4)),
+        Bottle(listOf(7, 7, 7, 7)),
+        Bottle(listOf(UNKNOWN, 162, UNKNOWN, 4)),
+        Bottle(listOf(UNKNOWN, 6, UNKNOWN, 6)),
+        Bottle(listOf(4, 3, 2, 2)), Bottle(listOf(0, 0, 0)),
+        Bottle(listOf(3, 3, 3)), Bottle(listOf(0, 4, 8, 8))))
+    val phantom57 = Board(listOf(
+        planned57.bottles[0], planned57.bottles[1],
+        planned57.bottles[2], planned57.bottles[3],
+        planned57.bottles[4],
+        Bottle(listOf(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN,
+            UNKNOWN, 336, 336, 336, 336), capacity = 9),
+        planned57.bottles[5], planned57.bottles[6],
+        planned57.bottles[8], planned57.bottles[9],
+        planned57.bottles[10]))
+    check("v0.57 source vanished + tall phantom is artifact",
+        Solver.isLiftReadArtifact(planned57, phantom57,
+            planned57.bottles[7]))
+    // Symmetric: phantom became the planned board, next tap
+    // (source bottle3, a real bottle) reads the real board.
+    check("v0.57 phantom planned vs real frame is artifact",
+        Solver.isLiftReadArtifact(phantom57, planned57,
+            phantom57.bottles[3]))
+    // Control: source IS the phantom bottle — never proceed
+    // to a destination tap off a phantom source.
+    check("v0.57 phantom as source is not artifact",
+        !Solver.isLiftReadArtifact(phantom57, planned57,
+            phantom57.bottles[5]))
+    // Control: real manual pour 7->2 orangex2 changes two
+    // bottles, no tall phantom.
+    val poured57 = Board(planned57.bottles.mapIndexed { i, b ->
+        when (i) { 7 -> Bottle(listOf(4, 3))
+            2 -> Bottle(listOf(2, 2)); else -> b } })
+    check("v0.57 real pour is not artifact",
+        !Solver.isLiftReadArtifact(planned57, poured57,
+            planned57.bottles[7]))
+    // Control: source replaced by a normal-height bottle
+    // (rack reveal / manual swap) is not artifact.
+    val swapped57 = Board(planned57.bottles.mapIndexed { i, b ->
+        if (i == 7) Bottle(listOf(6, 6)) else b })
+    check("v0.57 source swapped for normal bottle not artifact",
+        !Solver.isLiftReadArtifact(planned57, swapped57,
+            planned57.bottles[7]))
+    // Control: tall phantom PLUS another bottle changed
+    // (manual move during lift) must still abort.
+    val phantomPlus57 = Board(phantom57.bottles.mapIndexed { i, b ->
+        if (i == 8) Bottle(listOf(0, 0)) else b })
+    check("v0.57 phantom plus other change is not artifact",
+        !Solver.isLiftReadArtifact(planned57, phantomPlus57,
+            planned57.bottles[7]))
+}
+
 fun main() {
     // 1. Trivial
     expectSolved("trivial 3 bottles", boardOf(listOf(0,0,1,1), listOf(1,1,0,0), emptyList()))
@@ -1837,6 +1900,7 @@ fun main() {
         check("v0.51 non-prefix rewrite is not artifact",
             !Solver.isLiftReadArtifact(planned51, rewritten51,
                 planned51.bottles[6]))
+        liftArtifact57Tests()
         // v0.48 (relay 26846): sealing a mixed bottle while
         // freeing the source must price far below consolidating
         // onto a non-full same-top bottle, racks still locked.
