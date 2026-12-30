@@ -2596,3 +2596,18 @@ planner failure on first run, passed on re-run and on HEAD).
 Retest: install `magicsortagent57.apk`, Start on Level 254 —
 bottom-row pours under the scroll should proceed instead of
 oscillating to a loop stop.
+
+## Publishing (Dec 29, 2026)
+
+Public repo: https://github.com/mountainsaxena/magic-sort-agent (master).
+Every iteration is pushed as it is committed — never accumulate local-only
+history. SSH/HTTPS git push is unavailable in the sandbox, so publishing
+goes through the Git Data API:
+
+    python3 push-github.py
+
+It recreates each unpublished local commit on GitHub in order (blobs, tree,
+commit, ref update after every commit), preserving author/committer/dates/
+message/parents, and refuses tracked secret/artifact paths. RelayConfig,
+the relay secret, keystore and APKs stay gitignored and are never published;
+the APK embeds the relay token, so never share APKs publicly either.
