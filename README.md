@@ -2471,3 +2471,42 @@ fixture 374 PASS.
 Retest: install `magicsortagent52.apk` over v0.51, Start —
 agent should Continue past rewards, dismiss ad/sale/spin
 popups via X, tap Level on home, and play the next level.
+
+## v0.53 transition popup misclassification (Dec 29)
+
+Live v0.52 stops, twice in 4 minutes: relay 33712 (sorted
+board -> Boat Rush event popup read as No-Moves,
+contradictory-popup stop) and relay 34016 (win popup ->
+Continue tapped -> home Level 241 read as No-Moves, same
+stop). Root causes:
+
+- Home Level button is GREEN at Level 241 (purple 174, red
+  Super Hard 239, now green): green-left + purple-surround
+  in the lower band matched the No-Moves Play-On signature,
+  and No-Moves was classified first. Win/home now classify
+  before No-Moves; levelButtonTap accepts green behind the
+  purple-nav gate. Genuine No-Moves fixture still stops.
+- Boat Rush popup (blue/gold panel, green Join, red X under
+  the overlay STOP bar): close-X search took only the
+  LARGEST red component — the agent's own STOP bar — and
+  its popup-context check (purple panel or dark>=0.25)
+  rejected the blue panel (panel=0.01, dark=0.20). closeXTap
+  now scans every red component by disc shape/white-X and
+  dark threshold is 0.15 (boards already measure dark>=0.47,
+  home ~0.06; disc shape remains the board guard).
+- Sorted board cleared transition state, double-counting
+  the win (33703 -> 33708) and dropping transition context
+  before the win popup. Only a non-goal board ends the
+  transition now; Start/Restart clear leaked transition
+  state, home Level tap keeps it until the fresh board.
+- Contradictory popup (last board sorted / had legal moves)
+  settle+re-reads up to 8x tapping nothing, so a transition
+  screen can classify as win/home/dismissable; only a
+  persistent popup stops for human choice.
+
+Fixtures: home-level241.png (HOME, Level tap 0.50,0.79),
+popup-boat-rush.png (DISMISSABLE, X tap 0.92,0.18), nomoves
+negative control. Suites: solver ALL PASS, fixture 377 PASS.
+Retest: install `magicsortagent53.apk` over v0.52, Start —
+agent should Continue past rewards, dismiss event/ad
+popups via X, tap Level on home, and play the next level.

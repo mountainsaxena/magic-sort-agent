@@ -1614,10 +1614,13 @@ class BoardReader(private val cal: Calibration = Calibration()) {
 
     /** getPixel returns packed ARGB int. */
     fun read(width: Int, height: Int, getPixel: (Int, Int) -> Int): BoardReading {
-        if (isNoMovesPopup(width, height, getPixel)) {
-            return BoardReading(ScreenKind.POPUP_NO_MOVES, null, emptyList(), emptyList(),
-                "game_no_moves popup (No Available Moves / Play On) — never tap Play On/coins/ad")
-        }
+        // v0.53: win/home are checked BEFORE No-Moves. Relay
+        // 34016: home Level 241 has a huge GREEN Level button;
+        // green-left + purple-background-right in the lower band
+        // matched the No-Moves Play-On signature, so the agent
+        // stopped on the home screen after tapping Continue.
+        // Relay 33712: same stop after a sorted board. Specific
+        // transition screens win; No-Moves is the fallback popup.
         // v0.52 (Sonam Dec 29: transition between levels without
         // interfering; navigate PAST ads/sales/spin): win rewards
         // popup -> tap ONLY the big green Continue (never the
@@ -1636,6 +1639,10 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                     (tap?.let { "(${"%.2f".format(it.first)},${"%.2f".format(it.second)})" }
                         ?: "not located"),
                 transitionTap = tap)
+        }
+        if (isNoMovesPopup(width, height, getPixel)) {
+            return BoardReading(ScreenKind.POPUP_NO_MOVES, null, emptyList(), emptyList(),
+                "game_no_moves popup (No Available Moves / Play On) — never tap Play On/coins/ad")
         }
         // v0.52 dismissable interstitial (ad/sale/spin/reward):
         // a red close-X disc on a popup panel. Tap ONLY the X —
@@ -1710,12 +1717,24 @@ class BoardReader(private val cal: Calibration = Calibration()) {
      *  region; returns bbox fractions + fill ratio, or null. */
     private fun largestComponent(w: Int, h: Int, px: (Int, Int) -> Int,
         x0: Float, x1: Float, y0: Float, y1: Float,
-        pred: (Int, Int, Int) -> Boolean): FloatArray? {
+        pred: (Int, Int, Int) -> Boolean): FloatArray? =
+        components(w, h, px, x0, x1, y0, y1, pred).firstOrNull()
+
+    /** All filled components of [pred] in a fractional region,
+     *  largest first; each is bbox fractions + fill ratio.
+     *  v0.53: close-X must scan every red component — the
+     *  agent's own red STOP overlay bar is the largest red
+     *  component in the upper-right region on live frames, so
+     *  largest-only rejected it and never saw the popup's X
+     *  disc below it (relay 33712 Boat Rush popup). */
+    private fun components(w: Int, h: Int, px: (Int, Int) -> Int,
+        x0: Float, x1: Float, y0: Float, y1: Float,
+        pred: (Int, Int, Int) -> Boolean): List<FloatArray> {
         val step = 4
         val gx0 = (w * x0).toInt() / step; val gx1 = (w * x1).toInt() / step
         val gy0 = (h * y0).toInt() / step; val gy1 = (h * y1).toInt() / step
         val gw = gx1 - gx0; val gh = gy1 - gy0
-        if (gw <= 0 || gh <= 0) return null
+        if (gw <= 0 || gh <= 0) return emptyList()
         val mask = BooleanArray(gw * gh)
         for (gy in 0 until gh) for (gx in 0 until gw) {
             val c = px((gx0 + gx) * step, (gy0 + gy) * step)
@@ -1723,7 +1742,7 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                 (c shr 8) and 0xFF, c and 0xFF)
         }
         val seen = BooleanArray(gw * gh)
-        var best: FloatArray? = null; var bestArea = 0
+        val found = ArrayList<Pair<Int, FloatArray>>()
         val stack = ArrayDeque<Int>()
         for (i in mask.indices) {
             if (!mask[i] || seen[i]) continue
@@ -1741,18 +1760,15 @@ class BoardReader(private val cal: Calibration = Calibration()) {
                     if (mask[ni] && !seen[ni]) { seen[ni] = true; stack.add(ni) }
                 }
             }
-            if (area > bestArea) {
-                bestArea = area
-                val bw = (maxX - minX + 1).toFloat(); val bh = (maxY - minY + 1).toFloat()
-                best = floatArrayOf(
-                    (gx0 + minX) * step / w.toFloat(),
-                    (gy0 + minY) * step / h.toFloat(),
-                    (gx0 + maxX + 1) * step / w.toFloat(),
-                    (gy0 + maxY + 1) * step / h.toFloat(),
-                    area / (bw * bh))
-            }
+            val bw = (maxX - minX + 1).toFloat(); val bh = (maxY - minY + 1).toFloat()
+            found.add(area to floatArrayOf(
+                (gx0 + minX) * step / w.toFloat(),
+                (gy0 + minY) * step / h.toFloat(),
+                (gx0 + maxX + 1) * step / w.toFloat(),
+                (gy0 + maxY + 1) * step / h.toFloat(),
+                area / (bw * bh)))
         }
-        return best
+        return found.sortedByDescending { it.first }.map { it.second }
     }
 
     /** Win/rewards popup (Level 238 fixture): purple panel +
@@ -1790,41 +1806,54 @@ class BoardReader(private val cal: Calibration = Calibration()) {
      *  the agent overlay row (STOP button, y~0.05-0.11h) so
      *  the agent can never tap its own STOP. */
     fun closeXTap(w: Int, h: Int, px: (Int, Int) -> Int): Pair<Float, Float>? {
-        val disc = largestComponent(w, h, px, 0.68f, 1.0f, 0.08f, 0.42f,
-            ::isRedBtnPx) ?: return null
-        val bwPx = (disc[2] - disc[0]) * w; val bhPx = (disc[3] - disc[1]) * h
-        val cx = (disc[0] + disc[2]) / 2; val cy = (disc[1] + disc[3]) / 2
-        if (bwPx !in w * 0.055f..w * 0.20f) return null
-        if (bhPx !in w * 0.055f..w * 0.20f) return null
-        if (bwPx / bhPx !in 0.65f..1.55f || disc[4] < 0.40f) return null
-        if (cy < 0.13f || cx < 0.76f) return null
-        val white = colorFrac(w, h, px, disc[0], disc[2], disc[1], disc[3],
-            ::isWhitePx)
-        if (white !in 0.03f..0.45f) return null
-        // Popup context: purple panel or a dimmed surround —
-        // a red disc alone on a live board is not a close X.
+        // Popup context first: purple panel or a dimmed
+        // surround — a red disc alone on a live board is not
+        // a close X. v0.53: dark threshold 0.25 -> 0.15; the
+        // Boat Rush event popup (blue/gold panel, relay 33712)
+        // measures panel=0.01 dark=0.20. Boards measure
+        // dark>=0.47 already, home screens dark~0.06, so the
+        // disc shape/white-X checks remain the board guard.
         val panel = colorFrac(w, h, px, 0.10f, 0.90f, 0.15f, 0.85f,
             ::isPurplePx)
         val dark = colorFrac(w, h, px, 0.02f, 0.98f, 0.05f, 0.95f) { r, g, b ->
             maxOf(r, g, b) < 70 }
-        if (panel < 0.15f && dark < 0.25f) return null
-        return cx to cy
+        if (panel < 0.15f && dark < 0.15f) return null
+        // Scan EVERY red component (v0.53): the overlay STOP
+        // bar is larger than the X disc on live frames and
+        // must be skipped by shape, not end the search.
+        for (disc in components(w, h, px, 0.68f, 1.0f, 0.08f, 0.42f,
+                ::isRedBtnPx)) {
+            val bwPx = (disc[2] - disc[0]) * w; val bhPx = (disc[3] - disc[1]) * h
+            val cx = (disc[0] + disc[2]) / 2; val cy = (disc[1] + disc[3]) / 2
+            if (bwPx !in w * 0.055f..w * 0.20f) continue
+            if (bhPx !in w * 0.055f..w * 0.20f) continue
+            if (bwPx / bhPx !in 0.65f..1.55f || disc[4] < 0.40f) continue
+            if (cy < 0.13f || cx < 0.76f) continue
+            val white = colorFrac(w, h, px, disc[0], disc[2], disc[1], disc[3],
+                ::isWhitePx)
+            if (white !in 0.03f..0.45f) continue
+            return cx to cy
+        }
+        return null
     }
 
     /** Home: purple bottom nav + big Level button above it.
-     *  Button is purple normally, RED on Super Hard levels
-     *  (Level 239 fixture — old purple-only check missed it). */
+     *  Button is purple, RED on Super Hard levels (Level 239
+     *  fixture), or GREEN (Level 241, relay 34016 — green
+     *  button + purple surround matched No-Moves Play-On). */
     fun isHomeScreen(w: Int, h: Int, px: (Int, Int) -> Int): Boolean {
         val nav = colorFrac(w, h, px, 0.05f, 0.95f, 0.90f, 0.99f, ::isPurplePx)
         if (nav < 0.45f) return false
         return levelButtonTap(w, h, px) != null
     }
 
-    /** Level-button center fractions: largest purple-or-red
+    /** Level-button center fractions: largest purple/red/green
      *  button component above the nav, centered. SALE/SPIN
-     *  side icons are small/off-center and never match. */
+     *  side icons are small/off-center and never match. Only
+     *  called behind the purple-nav gate in isHomeScreen, so
+     *  green liquid on a board can never reach this. */
     fun levelButtonTap(w: Int, h: Int, px: (Int, Int) -> Int): Pair<Float, Float>? {
-        for (pred in listOf(::isPurplePx, ::isRedBtnPx)) {
+        for (pred in listOf(::isPurplePx, ::isRedBtnPx, ::isGreenBtnPx)) {
             val btn = largestComponent(w, h, px, 0.12f, 0.88f, 0.66f, 0.90f,
                 pred) ?: continue
             val bw = btn[2] - btn[0]; val bh = btn[3] - btn[1]

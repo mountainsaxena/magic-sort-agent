@@ -165,6 +165,7 @@ class Executor(private val context: Context) {
     private var homeTapAttempts = 0
     private var dismissAttempts = 0
     private var goalBoardWaits = 0
+    private var contradictoryPopupWaits = 0
 
     val isRunning get() = thread?.isAlive == true && !stopRequested
 
@@ -172,7 +173,19 @@ class Executor(private val context: Context) {
      *  guards, known total, pending reading. ColorRegistry is KEPT
      *  on overlay restart (stable color ids mid-level); only a
      *  fresh Start resets it. */
-    private fun resetRunState() {
+    private fun resetRunState(clearTransition: Boolean = true) {
+        // v0.53: fresh Start/Restart clears transition state
+        // (it leaked across stop/restart, relay 33721); the
+        // home Level tap passes clearTransition=false so an
+        // interstitial on the way into the next level still
+        // gets the transition wait/re-read treatment.
+        if (clearTransition) {
+            transitionPending = false
+            winCounted = false
+            winTapAttempts = 0; homeTapAttempts = 0
+            dismissAttempts = 0; goalBoardWaits = 0
+            contradictoryPopupWaits = 0
+        }
         history.clear()
         recentMoves.clear()
         stateVisits.clear()
@@ -200,6 +213,7 @@ class Executor(private val context: Context) {
         ColorRegistry.reset() // stable color ids for this session
         deadGateStates.clear()
         relaxedTrialRejected.clear() // fresh Start = new attempt
+        levelsCompleted = 0
         resetRunState()
         RelayClient.localStopLatch = false
         AgentBus.log("Capture source: " + (AgentBus.frameSource()?.description
@@ -416,9 +430,25 @@ class Executor(private val context: Context) {
 
     private fun handleNoMoves(where: String): Boolean {
         popupContradictsBoard()?.let { why ->
+            // v0.53 (relay 33712/34016): a contradictory popup
+            // is a transition screen misread (win/home/event
+            // interstitial), not a dead board — settle and
+            // re-read so it can classify as win/home/dismissable
+            // instead of stopping the run. Tapping nothing;
+            // only a popup that persists through 8 re-reads
+            // stops for human choice. Callers treat true as
+            // continue/replan.
+            if (++contradictoryPopupWaits <= 8) {
+                AgentBus.log("Contradictory popup ($where): $why — " +
+                    "likely completion/transition popup, not a dead " +
+                    "board; settle + re-read " +
+                    "$contradictoryPopupWaits/8, tapping nothing")
+                sleep(1500)
+                return true
+            }
             AgentBus.log("Contradictory popup ($where): $why — " +
-                "likely completion/transition popup, not a dead " +
-                "board; stopping for human choice, tapping nothing")
+                "persisted through re-reads; stopping for human " +
+                "choice, tapping nothing")
             RelayClient.event("popup_contradictory",
                 "No-moves popup contradicts board ($where): $why; " +
                     "stopping for human intervention — options: " +
@@ -570,8 +600,12 @@ class Executor(private val context: Context) {
                             return
                         }
                         // Fresh level: reset per-level state; play
-                        // resumes when a BOARD read appears.
-                        resetRunState()
+                        // resumes when a BOARD read appears. Keep
+                        // transition state until that board is a
+                        // non-goal board (v0.53).
+                        resetRunState(clearTransition = false)
+                        winCounted = false
+                        homeTapAttempts = 0
                         movesMade = 0; lastMovesMade = 0
                         sleep(800)
                         continue
@@ -581,14 +615,22 @@ class Executor(private val context: Context) {
                         stop("unknown screen: ${reading.note}"); return
                     }
                     ScreenKind.BOARD -> {
-                        // Board appeared: transition complete.
-                        if (transitionPending)
-                            AgentBus.log("Auto level transition complete — " +
-                                "board detected, resuming play")
-                        transitionPending = false
-                        winCounted = false
-                        winTapAttempts = 0; homeTapAttempts = 0
-                        dismissAttempts = 0
+                        contradictoryPopupWaits = 0
+                        // v0.53: a SORTED board is still mid-
+                        // transition (win popup not yet shown) —
+                        // clearing state here double-counted the
+                        // win (relay 33703->33708) and dropped
+                        // transition context before the popup.
+                        // Only a non-goal board ends transition.
+                        if (!isTrueGoal(reading)) {
+                            if (transitionPending)
+                                AgentBus.log("Auto level transition complete — " +
+                                    "board detected, resuming play")
+                            transitionPending = false
+                            winCounted = false
+                            winTapAttempts = 0; homeTapAttempts = 0
+                            dismissAttempts = 0; goalBoardWaits = 0
+                        }
                     }
                 }
                 val board = reading.board!!

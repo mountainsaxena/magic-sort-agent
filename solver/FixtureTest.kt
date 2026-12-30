@@ -62,6 +62,32 @@ fun main(args: Array<String>) {
             home239.transitionTap!!.first in 0.36f..0.64f &&
             home239.transitionTap!!.second in 0.70f..0.88f,
         "${home239.note} tap=${home239.transitionTap}")
+    // v0.53 (relay 34016): home Level 241 GREEN Level button —
+    // green-left + purple-right matched No-Moves Play-On and
+    // the agent stopped on home after tapping Continue. Home
+    // must win over No-Moves; tap is the green Level button.
+    val home241 = readFixture("home-level241.png")
+    check("v053 home241 green Level button, not no-moves",
+        home241.screen == ScreenKind.HOME &&
+            home241.transitionTap != null &&
+            home241.transitionTap!!.first in 0.36f..0.64f &&
+            home241.transitionTap!!.second in 0.70f..0.88f,
+        "${home241.screen} ${home241.note} tap=${home241.transitionTap}")
+    // v0.53 (relay 33712): Boat Rush event popup over home —
+    // blue/gold panel, green Join, red close X under the
+    // overlay STOP bar. Must classify dismissable with the X
+    // tap (never Join, never the overlay STOP).
+    val boat = readFixture("popup-boat-rush.png")
+    check("v053 boat-rush popup dismissable via close X",
+        boat.screen == ScreenKind.POPUP_DISMISSABLE &&
+            boat.transitionTap != null &&
+            boat.transitionTap!!.first in 0.82f..0.98f &&
+            boat.transitionTap!!.second in 0.13f..0.22f,
+        "${boat.screen} ${boat.note} tap=${boat.transitionTap}")
+    // Genuine No-Moves popup still stops (never Play On).
+    val nomoves = readFixture("board-level174-nomoves.png")
+    check("v053 nomoves popup still POPUP_NO_MOVES",
+        nomoves.screen == ScreenKind.POPUP_NO_MOVES, nomoves.note)
     // No board fixture may classify as win/dismissable (the
     // close-X / Continue taps must never fire mid-level).
     for (f in listOf("board-level174.png", "board-level200.png",
