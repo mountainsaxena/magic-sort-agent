@@ -424,7 +424,10 @@ class Executor(private val context: Context) {
             AgentBus.log("Auto-transition: $label tap refused")
             return false
         }
-        sleep(2000)
+        // v0.54: 900ms is past the 650ms screenshot cache;
+        // the next loop read settles/re-reads if the screen
+        // has not changed yet (attempt caps still guard).
+        sleep(900)
         return true
     }
 
@@ -638,15 +641,15 @@ class Executor(private val context: Context) {
                 sendStateEvent(reading)
                 if (isTrueGoal(reading)) {
                     noteLevelComplete(movesMade, "sorted board")
-                    if (++goalBoardWaits > 8) {
+                    if (++goalBoardWaits > 12) {
                         stopForHumanChoice(
                             "sorted board but no win popup/home appeared",
                             "goal-no-transition")
                         return
                     }
                     AgentBus.log("Sorted — waiting for win popup/home " +
-                        "($goalBoardWaits/8), tapping nothing")
-                    sleep(1500)
+                        "($goalBoardWaits/12), tapping nothing")
+                    sleep(800)
                     continue
                 }
                 goalBoardWaits = 0
@@ -1758,6 +1761,18 @@ class Executor(private val context: Context) {
     ): BoardReading? {
         val first = captureAndReadSingle() ?: return null
         if (paused) return first
+        // v0.54 transition fast-path (relay 37294-37303:
+        // sorted->HOME took ~14s, much of it consensus on
+        // non-board screens): a classified win/home/
+        // dismissable screen with a located tap target is
+        // already gated by BoardReader; consensus frames
+        // only add 650ms sleeps. Single frame suffices —
+        // if the tap does not change the screen, attempt
+        // caps stop the run. Board reads unchanged.
+        if (!forceConsensus && first.screen != ScreenKind.BOARD &&
+            first.screen != ScreenKind.UNKNOWN_SCREEN &&
+            first.screen != ScreenKind.POPUP_NO_MOVES &&
+            first.transitionTap != null) return first
         if (!forceConsensus && first.screen == ScreenKind.BOARD &&
             first.complete && knownBottleTotal > 0 &&
             first.bottles.size == knownBottleTotal &&

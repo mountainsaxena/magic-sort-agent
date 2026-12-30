@@ -1961,6 +1961,35 @@ fun main() {
             "gathered=${Solver.boardScore(gathered)} spread=${Solver.boardScore(spread)}")
     }
 
+    run {
+        // v0.54 (relay 37446-37492): restart board, racks=3,
+        // targets blue(4)/pink(6), blue key in bottle2 layer0.
+        // Orange consolidation 6->3 scored 5914 vs light-blue
+        // 2->3 2735 live, but orange-first has zero key-pour
+        // lines; light-blue pours the key in 2. Planner must
+        // dig the key, not consolidate orange.
+        val keyBoard = Board(listOf(
+            Bottle(listOf(1, 1, 6, 6)),
+            Bottle(listOf(19, 0, 7, 5), onlyColor = 8),
+            Bottle(listOf(0, 0, 8, 8), keyLayer = 0, keyColor = 4),
+            Bottle(), Bottle(),
+            Bottle(listOf(3, 3, 3, 2)),
+            Bottle(listOf(4, 4, 4, 2)),
+            Bottle(listOf(16, 16, 16, 16))))
+        val pp = Solver.planProgress(keyBoard, setOf(4, 6),
+            maxDepth = 12, beamWidth = 300, maxMillis = 600, racks = 3)
+        check("v0.54 planner digs key (2->empty light-blue), not orange",
+            pp?.move?.from == 2 && pp.move.color == 8,
+            "move=${pp?.move} score=${pp?.score} " +
+                "alts=${pp?.alternatives?.take(3)}")
+        // Control: no racks -> no key-kill penalty class; planner
+        // still returns a legal progress move.
+        val ppNoRacks = Solver.planProgress(keyBoard, setOf(4, 6),
+            maxDepth = 12, beamWidth = 300, maxMillis = 600, racks = 0)
+        check("v0.54 control racks=0 still plans",
+            ppNoRacks != null, "move=${ppNoRacks?.move}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

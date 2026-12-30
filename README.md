@@ -2510,3 +2510,33 @@ negative control. Suites: solver ALL PASS, fixture 377 PASS.
 Retest: install `magicsortagent53.apk` over v0.52, Start —
 agent should Continue past rewards, dismiss event/ad
 popups via X, tap Level on home, and play the next level.
+
+## v0.54 key-pour reachability (Dec 29)
+
+Live v0.53 death, relay 37446-37492: restart board (racks=3,
+targets blue/pink, blue key in bottle2 bottom brown layer,
+two empties). Planner chose orange consolidation 6->3 (5914)
+over light-blue 2->3 (2735), then orange 5->3, landing on a
+terminal board (pink pour = zero legal moves) — stopped for
+human choice, no bottom buttons. Exact graph check: visible
+board completes nothing; orange-first has ZERO key-pour lines
+in the full reachable graph, while light-blue 2->empty then
+brown 2->empty pours the blue key in 2 moves (cabinet unlock
+outside the model). The key dig was priced as a plain
+consolidation peak and lost.
+
+Fix in planProgress: with racks remaining and a key buried,
+exact BFS (8 plies, 8000-state cap, cap = unknown = no
+penalty) per first move — a first move that makes the key
+pour unreachable while another keeps it reachable takes a
+6000 penalty and a relay-visible WARNING reason. Beam states
+also track keyPoured: pouring a key layer earns surviving
+credit like the v0.45 sack-target completion.
+
+Regression in SolverTest reproduces the live board/scores
+(light-blue 2734.5 now wins, orange -86 with the WARNING;
+racks=0 control still plans). Suites: solver ALL PASS,
+fixture PASS. Retest: install `magicsortagent54.apk` over
+v0.53, Start on the same level — agent should dig the key
+(light-blue out of bottle2 first) instead of consolidating
+orange into the empty.

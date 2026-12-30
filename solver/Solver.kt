@@ -1287,10 +1287,11 @@ object Solver {
         // free space, the board death-spirals (game_no_moves
         // 4720). Exemption now requires the transition to leave
         // an empty bottle (or free the source).
-        fun poursKey(m: Move): Boolean {
-            val src = board.bottles[m.from]
+        fun poursKeyOn(b: Board, m: Move): Boolean {
+            val src = b.bottles[m.from]
             return src.hasKey && src.keyLayer >= src.layers.size - m.amount
         }
+        fun poursKey(m: Move): Boolean = poursKeyOn(board, m)
         fun exposesKey(m: Move): Boolean {
             val src = board.bottles[m.from]
             val afterSrc = apply(board, m).bottles[m.from]
@@ -1379,6 +1380,42 @@ object Solver {
             }
             completionMemo[memoKey] = result
             return result
+        }
+        // v0.54 (relay 37446-37492): exact key-pour reachability.
+        // BFS from a board: can any legal line pour a key layer
+        // within [plies]? Cap-exceeded = unknown = true (never
+        // penalize on a guess). Memoized per canonical+plies.
+        val keyReachMemo = HashMap<String, Boolean>()
+        fun keyPourReachable(start: Board, plies: Int): Boolean {
+            if (start.bottles.none { it.hasKey && !it.isComplete })
+                return false
+            val memoKey = start.canonical() + "|" + plies
+            keyReachMemo[memoKey]?.let { return it }
+            var frontier = listOf(start)
+            val seen = HashSet<String>()
+            seen.add(start.canonical())
+            var result = false
+            var capped = false
+            for (step in 0 until plies) {
+                if (result || capped) break
+                val next = ArrayList<Board>()
+                for (st in frontier) {
+                    if (result || capped) break
+                    for (mm in legalMoves(st, allowSwap)) {
+                        if (poursKeyOn(st, mm)) {
+                            result = true; break
+                        }
+                        val a = apply(st, mm)
+                        if (seen.add(a.canonical())) next.add(a)
+                        if (seen.size > 8000) { capped = true; break }
+                    }
+                }
+                frontier = next
+                if (frontier.isEmpty()) break
+            }
+            val out = result || capped
+            keyReachMemo[memoKey] = out
+            return out
         }
         fun mobilitySafe(m: Move): Boolean {
             if (exempt(m)) return true
@@ -1571,7 +1608,10 @@ object Solver {
 
         data class State(val board: Board, val first: Move, val depth: Int,
                          val score: Double, val prev: Move?, val key: String,
-                         val moves: List<Move>)
+                         val moves: List<Move>,
+                         // v0.54: line already poured a key layer
+                         // (unlock transition outside the model).
+                         val keyPoured: Boolean = false)
         fun stateScore(b: Board, depth: Int, key: String, transitionBonus: Double,
                        moves: List<Move>): Double {
             // Depth discount (v0.10): completing sooner / preserving
@@ -1595,7 +1635,7 @@ object Solver {
         // zero legal moves is a coin flip on the revealed color,
         // not survival — crediting it let forest->empty (dead unless
         // "?" matched) beat green->empty (known light-blue follow-up).
-        fun survivingTerminal(b: Board): Boolean =
+        fun survivingTerminal(b: Board, keyPoured: Boolean = false): Boolean =
             b.isGoal() || (b.bottles.any { !it.locked && it.top == UNKNOWN } &&
                 legalMoves(b, allowSwap).isNotEmpty()) ||
                 // v0.45: completing a sack-target color unlocks a
@@ -1603,7 +1643,12 @@ object Solver {
                 // survives the transition even if the visible board
                 // momentarily has no legal move (relay 24783-24805:
                 // pink completion was scored as death).
-                sackCompletedIn(b)
+                sackCompletedIn(b) ||
+                // v0.54: pouring a key layer is the same class of
+                // unlock transition (padlocked cabinet opens
+                // outside the model) — surviving credit, relay
+                // 37446-37492.
+                keyPoured
         val bestPeakByFirst = HashMap<Move, Double>()
         val bestSurvivingByFirst = HashMap<Move, Double>()
         // v0.49 robustness: best surviving line alone treats a
@@ -1631,11 +1676,11 @@ object Solver {
             val moves = legalMoves(after, allowSwap)
             State(after, m, 1,
                 stateScore(after, 1, key, transitionAdjustment(board, m, after), moves),
-                m, key, moves)
+                m, key, moves, keyPoured = poursKey(m))
         }
         for (s in frontier) {
             transitionBonus[s] = transitionAdjustment(board, s.first, s.board)
-            record(s, survivingTerminal(s.board) || effDepth <= 1)
+            record(s, survivingTerminal(s.board, s.keyPoured) || effDepth <= 1)
         }
         var depth = 1
         while (depth < effDepth && frontier.isNotEmpty() &&
@@ -1660,12 +1705,15 @@ object Solver {
                         if (adj > 0) adj / (depth + 1) else adj
                     val child = State(after, s.first, depth + 1,
                         stateScore(after, depth + 1, key, bonus, childMoves),
-                        m, key, childMoves)
+                        m, key, childMoves,
+                        keyPoured = s.keyPoured || poursKeyOn(s.board, m))
                     transitionBonus[child] = bonus
                     next.add(child)
-                    record(child, survivingTerminal(after) || depth + 1 >= effDepth)
+                    record(child, survivingTerminal(after, child.keyPoured) ||
+                        depth + 1 >= effDepth)
                 }
-                if (!expanded && survivingTerminal(s.board)) record(s, true)
+                if (!expanded && survivingTerminal(s.board, s.keyPoured))
+                    record(s, true)
                 // !expanded && !survivingTerminal: line died inside
                 // the horizon — peak stands, no surviving credit.
             }
@@ -1704,13 +1752,31 @@ object Solver {
         // proven dead: surviving credit at its (discounted) score.
         if (depth >= effDepth || System.currentTimeMillis() - t0 >= maxMillis) {
             for (s in frontier) {
-                if (survivingTerminal(s.board) || s.moves.isNotEmpty())
+                if (survivingTerminal(s.board, s.keyPoured) ||
+                    s.moves.isNotEmpty())
                     record(s, true)
             }
         }
         // v0.41: structural death (unknowns/sacks unreachable in
         // every line) proves all-lines-die like canProveDead.
         val structuralDead by lazy { isStructurallyDead(board, racks) }
+        // v0.54 (relay 37446-37492): with racks remaining and a
+        // key still buried, a first move that makes the key pour
+        // UNREACHABLE (exact BFS, 8 plies) while another first
+        // move keeps it reachable is a board-killing pick, however
+        // pretty its consolidation peak: orange 6->3 (5914) beat
+        // light-blue 2->3 (2735) on the restart board, orange-first
+        // has ZERO key-pour lines in the full graph, light-blue
+        // pours the blue key in 2 — agent died terminal 2 moves
+        // later. Price key-killing first moves below any
+        // key-keeping alternative. No penalty when no first move
+        // reaches the key (nothing to preserve) or racks are gone.
+        val keyPendingBoard = racks > 0 &&
+            board.bottles.any { it.hasKey && !it.isComplete }
+        val keyReachByFirst: Map<Move, Boolean> = if (!keyPendingBoard)
+            emptyMap() else viable.associateWith { m ->
+                poursKey(m) || keyPourReachable(apply(board, m), 7) }
+        val anyKeyReach = keyReachByFirst.values.any { it }
         val alternatives = viable.map { m ->
             val peak = bestPeakByFirst[m] ?: run {
                 val after = apply(board, m)
@@ -1816,6 +1882,9 @@ object Solver {
                     afterM.bottles.none { it.isEmpty && !it.locked })
                     900.0 else 0.0)
             } else 0.0
+            // v0.54: key-killing first move (see keyReachByFirst).
+            val keyKillPenalty = if (anyKeyReach &&
+                keyReachByFirst[m] == false) 6000.0 else 0.0
             // v0.23 transition-into-no-empty penalty (see exempt):
             val transitionPenalty = if (racks > 0 &&
                 triggersTransition(m) &&
@@ -1887,15 +1956,16 @@ object Solver {
                 // peak scales (L209 lime line survives).
                 -100000.0 + rackUncertaintyAdj + peak * 0.05 -
                     mobilityPenalty - sealPenalty - racksPenalty -
-                    swapPenalty + keySeqBonus - transitionPenalty
+                    swapPenalty + keySeqBonus - transitionPenalty -
+                    keyKillPenalty
             else (surviving ?:
                 if (completes(board, m)) peak else (peak - 3000.0)) +
                 // v0.49 surviving-breadth bonus (capped).
                 minOf(survivingKeysByFirst[m]?.size ?: 0, 24) * 6.0 +
                 (if (allDie) transitionAdjustment(board, m, apply(board, m)) * 2.0
                 else 0.0) - mobilityPenalty - sealPenalty - racksPenalty -
-                swapPenalty + keySeqBonus - transitionPenalty +
-                rackUncertaintyAdj
+                swapPenalty + keySeqBonus - transitionPenalty -
+                keyKillPenalty + rackUncertaintyAdj
             ScoredMove(m, score,
                 moveReasons(board, m, apply(board, m), targetColors) +
                     (if (surviving == null && !completes(board, m))
@@ -1905,6 +1975,10 @@ object Solver {
                             else "visible all lines die within " +
                                 "horizon but racks/unknowns remain " +
                                 "— death unproven, progress pour")
+                    else emptyList()) +
+                    (if (keyKillPenalty > 0)
+                        listOf("WARNING: kills key-pour path " +
+                            "(another first move keeps it reachable, v0.54)")
                     else emptyList()) +
                     (if (sealedTargets.isNotEmpty())
                         listOf("WARNING: seals cabinet target " +
