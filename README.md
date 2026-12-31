@@ -2597,6 +2597,34 @@ Retest: install `magicsortagent57.apk`, Start on Level 254 —
 bottom-row pours under the scroll should proceed instead of
 oscillating to a loop stop.
 
+## v0.64 overlay lifecycle (Dec 30)
+
+Sonam: overlay "refuses to die" after exiting the game and
+stopping. Root cause: v0.62 made STOP keep the overlay,
+`Overlay.hide()` had no callers, `wantShown` stayed true
+forever, the v0.61 watchdog re-added unconditionally, and the
+accessibility config only listened to the game package — so
+leaving the game was never observed. Now the overlay is
+visible only while Magic Sort is foreground (15s grace after
+Start to switch apps; 1.2s debounce, SystemUI shade exempt),
+tracked via `TYPE_WINDOW_STATE_CHANGED`/`TYPE_WINDOWS_CHANGED`
++ `rootInActiveWindow` package (config package filter removed;
+only the active package name is read, taps still game-gated)
+with the 2s watchdog polling as fallback. Gestures: ✕
+dismisses the overlay only (`reason=user_dismiss_x`; returns
+on next game-foreground if the agent is still running, else
+Start brings it back); long-press STOP stops + dismisses
+(`reason=longpress_stop`); MainActivity Stop stops + hides
+(`reason=mainactivity_stop`); game exit/background hides
+(`reason=game_background`). Short-tap overlay STOP still stops
+in place with START relabel, but only while the game stays
+foreground — after exit it does not resurrect until Start.
+Watchdog respects dismissed/background/disarmed state.
+Tap-through (v0.63) and the tap guard are unchanged; bottom
+buttons/Play On/ads still never tapped, transitions
+Continue/Level/close-X only. Every hide relay-logs
+`overlay_hidden reason=<...>`. Install `magicsortagent64.apk`.
+
 ## Publishing (Dec 29, 2026)
 
 Public repo: https://github.com/mountainsaxena/magic-sort-agent (master).

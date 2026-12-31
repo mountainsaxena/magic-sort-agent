@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Limited to the game package only: the service receives no events from
-     any other app, and tap dispatch additionally checks the foreground
-     package before every gesture. -->
+<!-- v0.64: no packageNames restriction — window-state/windows-changed
+     events from all packages are needed to notice Magic Sort leaving
+     the foreground so the overlay hides. Only the active window's
+     package name is read; tap dispatch still re-checks that the game
+     is foreground before every gesture. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagReportViewIds"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
     android:canPerformGestures="true"
     android:canTakeScreenshot="true"
     android:canRetrieveWindowContent="true"
-    android:notificationTimeout="100"
-    android:packageNames="com.grandgames.magicsort" />
+    android:notificationTimeout="100" />

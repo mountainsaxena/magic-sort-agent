@@ -111,6 +111,39 @@ fun main(args: Array<String>) {
                 exec.contains("auto level transition"))
     }
 
+    // v0.64 overlay lifecycle source guard: hide on game
+    // background / ✕ / long-press STOP / MainActivity Stop,
+    // watchdog respects dismissed+background, tap-through kept.
+    run {
+        val base = "app/src/main/java/com/sonam/magicsortagent/"
+        val overlay = java.io.File(base + "Overlay.kt").readText()
+        val main = java.io.File(base + "MainActivity.kt").readText()
+        val svc = java.io.File(base + "AgentAccessibilityService.kt").readText()
+        val cfg = java.io.File(
+            "app/src/main/res/xml/accessibility_config.xml").readText()
+        check("v064 overlay hide reasons wired",
+            overlay.contains("game_background") &&
+                overlay.contains("user_dismiss_x") &&
+                main.contains("mainactivity_stop") &&
+                main.contains("longpress_stop"))
+        check("v064 overlay dismiss + long-press STOP",
+            overlay.contains("setOnLongClickListener") &&
+                overlay.contains("onStopLongPress") &&
+                overlay.contains("dismissed"))
+        check("v064 watchdog respects dismissed/background",
+            overlay.contains("shouldBeVisible") &&
+                overlay.contains("canResurrect") &&
+                overlay.contains("evaluateForeground"))
+        check("v064 tap-through + tap guard kept",
+            overlay.contains("FLAG_NOT_TOUCHABLE") &&
+                overlay.contains("containsTap"))
+        check("v064 a11y foreground tracking, no package filter",
+            svc.contains("TYPE_WINDOW_STATE_CHANGED") &&
+                svc.contains("TYPE_WINDOWS_CHANGED") &&
+                svc.contains("foregroundPackage") &&
+                !cfg.contains("android:packageNames"))
+    }
+
     val r = readFixture("board-level174.png")
     println("note: ${r.note}")
     r.bottles.forEachIndexed { i, b ->

@@ -85,7 +85,7 @@ class MainActivity : Activity() {
             refreshStatus()
         })
         root.addView(button("▶ Start solving") { startAgent() })
-        root.addView(button("■ Stop") { stopAgent() })
+        root.addView(button("■ Stop (also hides overlay)") { stopAgent("mainactivity_stop") })
 
         logView = TextView(this).apply { textSize = 13f; text = AgentBus.recentLog() }
         val scroll = ScrollView(this)
@@ -183,7 +183,7 @@ class MainActivity : Activity() {
         val exec = Executor(applicationContext)
         executor = exec
         showOverlay()
-        AgentBus.log("Starting — switch to Magic Sort, open a level. Overlay: PAUSE/RESUME, RESTART, STOP (kill switch).")
+        AgentBus.log("Starting — switch to Magic Sort, open a level. Overlay: PAUSE/RESUME, RESTART, STOP (tap=stop in game, long-press=stop+dismiss), ✕ dismiss. Overlay auto-hides when the game leaves the foreground.")
         // Give Sonam a few seconds to switch to the game before first capture.
         Thread {
             Thread.sleep(4000)
@@ -195,7 +195,8 @@ class MainActivity : Activity() {
     private fun showOverlay() {
         AgentBus.pausedListener = { p -> runOnUiThread { Overlay.setPaused(p) } }
         Overlay.show(applicationContext,
-            onStop = { stopAgent() },
+            onStop = { stopAgent("overlay_stop") },
+            onStopLongPress = { stopAgent("longpress_stop") },
             onPauseToggle = { executor?.togglePause("overlay") },
             onRestart = {
                 // v0.62: after STOP the button reads START and
@@ -206,11 +207,17 @@ class MainActivity : Activity() {
             })
     }
 
-    private fun stopAgent() {
+    /** v0.64: short-tap overlay STOP stops in place (START
+     *  relabel, visible only while the game is foreground).
+     *  Long-press STOP and MainActivity Stop also dismiss +
+     *  disarm the overlay — no watchdog resurrection until
+     *  Start. Relay-logged hide reasons: longpress_stop /
+     *  mainactivity_stop. */
+    private fun stopAgent(source: String) {
         executor?.localStop()
-        // v0.62: do NOT hide — hiding on STOP was the
-        // "UX layer disappears" bug (relay 45802).
         Overlay.setStopped(true)
+        if (source == "longpress_stop" || source == "mainactivity_stop")
+            Overlay.dismiss(source, disarm = true)
         refreshStatus()
     }
 
