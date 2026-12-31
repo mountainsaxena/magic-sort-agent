@@ -623,7 +623,10 @@ object Solver {
         val frozenBottles = unlocked.filter { it.frozen && !it.isComplete }
         if (frozenBottles.isNotEmpty()) {
             val bestClose = frozenBottles.maxOf { frozenSolveCloseness(it) }
-            score += bestClose * bestClose * 900.0
+            // v0.61: 900 let slate->empty beat slate->iced-partial
+            // on the L200 board (test red on v0.60 HEAD) — thawing
+            // unlocks the whole cluster, price it like a completion.
+            score += bestClose * bestClose * 3000.0
             score += frozenBottles.sumOf {
                 val c = frozenSolveCloseness(it); c * c * 120.0 }
             score -= frozenBottles.size * 60.0
@@ -936,7 +939,7 @@ object Solver {
             else {
                 val gain = frozenSolveCloseness(dstAfter.copy(frozen = true)) -
                     frozenSolveCloseness(dstBefore)
-                adj += 500.0 * gain + 60.0 * move.amount
+                adj += 2000.0 * gain + 60.0 * move.amount // v0.61: was 500, slate->empty beat slate->iced (timing-flaky)
             }
         }
         // Key progress (v0.16): pouring the key layer itself, or
@@ -1666,9 +1669,22 @@ object Solver {
         // zero legal moves is a coin flip on the revealed color,
         // not survival — crediting it let forest->empty (dead unless
         // "?" matched) beat green->empty (known light-blue follow-up).
+        // v0.61 (relay 45083-45093, Dec 30): reveal-pending credit
+        // also requires a legal move that does not seal a hidden
+        // layer in a full mixed bottle. That board's sole move
+        // (blue 2->9) filled bottle 9 over its "?" bottom layer —
+        // credited "surviving", executor then correctly stopped
+        // on the terminal pour. A sealing-only move is a dying
+        // line, not survival; ranking it as surviving masks
+        // all-lines-die one ply earlier, where alternatives exist.
         fun survivingTerminal(b: Board, keyPoured: Boolean = false): Boolean =
             b.isGoal() || (b.bottles.any { !it.locked && it.top == UNKNOWN } &&
-                legalMoves(b, allowSwap).isNotEmpty()) ||
+                legalMoves(b, allowSwap).any { m ->
+                    val after = apply(b, m)
+                    val dst = after.bottles[m.to]
+                    completes(b, m) || dst.free > 0 ||
+                        dst.layers.none { it == UNKNOWN }
+                }) ||
                 // v0.45: completing a sack-target color unlocks a
                 // covered bottle outside the model — the line
                 // survives the transition even if the visible board

@@ -2081,6 +2081,22 @@ fun main() {
                 "alts=${pp249?.alternatives?.take(3)}")
     }
 
+    run {
+        // v0.61 (relay 45083-45093): unknown top + sole legal move
+        // sealing a hidden layer in a full mixed bottle is NOT
+        // surviving. Bottle0 top "?", bottle1 [?,blue,blue],
+        // bottle2 top blue: only move 2->1 fills bottle1 over
+        // its hidden bottom layer.
+        val sealBoard = boardOf(
+            listOf(11, UNKNOWN), listOf(UNKNOWN, 4, 4),
+            listOf(3, 3, 3, 4), listOf(6, 6, 6, 6))
+        val pp = Solver.planProgress(sealBoard, emptySet(),
+            maxDepth = 12, beamWidth = 300, maxMillis = 600, racks = 0)
+        check("v0.61 sealing-only reveal board all-lines-die",
+            pp != null && pp.allLinesDie,
+            "move=${pp?.move} allLinesDie=${pp?.allLinesDie}")
+    }
+
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)
 }

@@ -3,7 +3,10 @@ package com.sonam.magicsortagent
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
@@ -13,14 +16,65 @@ import android.widget.LinearLayout
  * button also in the overlay"): PAUSE/RESUME toggle + RESTART +
  * STOP kill switch, one compact row top-right — clear of the
  * bottle grid and the booster bar at the bottom.
+ *
+ * v0.61 (Dec 30, Sonam: "the UX layer over the game disappears"):
+ * executor/relay stayed alive while the overlay vanished. Root
+ * cause: show() early-returned whenever container != null and
+ * never checked attachment — once the system/game detached the
+ * window (new game activity after solve, window churn), the
+ * stale non-null container meant it was never re-added, and
+ * nothing logged the loss. Fix: OnAttachStateChangeListener
+ * logging + a 2s watchdog that re-adds the overlay while it is
+ * supposed to be shown, with every add/remove/detach/re-add
+ * mirrored to the relay as overlay_* events.
  */
 object Overlay {
     private var container: LinearLayout? = null
     private var pauseButton: Button? = null
+    private var appContext: Context? = null
+    private var callbacks: Triple<() -> Unit, () -> Unit, () -> Unit>? = null
+    @Volatile private var wantShown = false
+    private val handler = Handler(Looper.getMainLooper())
+    private var watchdogRunning = false
+
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (!wantShown) { watchdogRunning = false; return }
+            val row = container
+            if (row == null || !row.isAttachedToWindow) {
+                AgentBus.log("Overlay watchdog: container=" +
+                    (if (row == null) "null" else "detached") +
+                    " while wantShown — re-adding")
+                RelayClient.event("overlay_readd",
+                    "watchdog re-adding detached overlay")
+                container = null; pauseButton = null
+                val ctx = appContext; val cb = callbacks
+                if (ctx != null && cb != null)
+                    showInternal(ctx, cb.first, cb.second, cb.third)
+            }
+            handler.postDelayed(this, 2000)
+        }
+    }
 
     fun show(context: Context, onStop: () -> Unit,
              onPauseToggle: () -> Unit = {}, onRestart: () -> Unit = {}) {
-        if (container != null) return
+        appContext = context.applicationContext
+        callbacks = Triple(onStop, onPauseToggle, onRestart)
+        wantShown = true
+        // v0.61: attached check, not just non-null — a detached
+        // stale container must not block re-adding.
+        if (container?.isAttachedToWindow == true) return
+        container = null; pauseButton = null
+        showInternal(context, onStop, onPauseToggle, onRestart)
+        if (!watchdogRunning) {
+            watchdogRunning = true
+            handler.postDelayed(watchdog, 2000)
+        }
+    }
+
+    private fun showInternal(context: Context, onStop: () -> Unit,
+                             onPauseToggle: () -> Unit,
+                             onRestart: () -> Unit) {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         fun btn(label: String, bg: Int, onClick: () -> Unit) = Button(context).apply {
             text = label
@@ -38,6 +92,18 @@ object Overlay {
             addView(pause)
             addView(btn("↻ RESTART", Color.argb(220, 40, 130, 70)) { onRestart() })
             addView(btn("■ STOP", Color.argb(220, 180, 30, 30)) { onStop() })
+            addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    AgentBus.log("Overlay attached to window")
+                    RelayClient.event("overlay_attached", "overlay attached")
+                }
+                override fun onViewDetachedFromWindow(v: View) {
+                    AgentBus.log("Overlay DETACHED from window " +
+                        "(wantShown=$wantShown)")
+                    RelayClient.event("overlay_detached",
+                        "overlay detached wantShown=$wantShown")
+                }
+            })
         }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -46,9 +112,17 @@ object Overlay {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.END; x = 16; y = 110 }
-        wm.addView(row, params)
-        container = row
-        pauseButton = pause
+        try {
+            wm.addView(row, params)
+            container = row
+            pauseButton = pause
+            AgentBus.log("Overlay shown (addView ok)")
+            RelayClient.event("overlay_shown", "overlay addView ok")
+        } catch (e: Throwable) {
+            // Watchdog retries in 2s while wantShown.
+            AgentBus.log("Overlay addView FAILED: $e — watchdog will retry")
+            RelayClient.event("overlay_add_failed", "$e")
+        }
     }
 
     /** Reflect executor pause state on the toggle label. */
@@ -57,10 +131,13 @@ object Overlay {
     }
 
     fun hide(context: Context) {
+        wantShown = false
         val row = container ?: return
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         try { wm.removeView(row) } catch (e: Exception) { /* already gone */ }
         container = null
         pauseButton = null
+        AgentBus.log("Overlay hidden (explicit hide)")
+        RelayClient.event("overlay_hidden", "explicit hide")
     }
 }
