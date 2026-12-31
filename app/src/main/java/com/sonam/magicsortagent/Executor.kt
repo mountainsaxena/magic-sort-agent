@@ -437,7 +437,7 @@ class Executor(private val context: Context) {
         // v0.54: 900ms is past the 650ms screenshot cache;
         // the next loop read settles/re-reads if the screen
         // has not changed yet (attempt caps still guard).
-        sleep(900)
+        sleep(450) // v0.65: fresh grab next read, no cache to outlast
         RelayClient.event("transition_heartbeat",
             "tapTransition done: $label")
         return true
@@ -1229,7 +1229,7 @@ class Executor(private val context: Context) {
                     var poll = 0
                     while (poll < 6 && !stopRequested && !paused) {
                         poll++
-                        sleep(if (poll == 1) 450 else 650)
+                        sleep(if (poll == 1) 450 else 250) // v0.65 fresh grab
                         val candidate = captureAndReadSingle(
                             acceptCountJump = acceptJump)
                         if (candidate == null) continue
@@ -1800,7 +1800,7 @@ class Executor(private val context: Context) {
             first.complete && knownBottleTotal > 0 &&
             first.bottles.size == knownBottleTotal &&
             readQuality(first) >= 0.70) return first
-        sleep(650)
+        sleep(120) // v0.65 fresh-frame grab
         val second = captureAndReadSingle() ?: return first.also { noteAcceptedReading(it) }
         fun key(r: BoardReading) = r.screen to r.board?.canonical()
         if (key(first) == key(second) && first.complete == second.complete)
@@ -1808,7 +1808,7 @@ class Executor(private val context: Context) {
                 .also { noteAcceptedReading(it) }
         if (paused) return BoardConsensus.merge(listOf(first, second))
             .also { noteAcceptedReading(it) }
-        sleep(650)
+        sleep(120) // v0.65 fresh-frame grab
         val third = captureAndReadSingle()
             ?: return BoardConsensus.merge(listOf(first, second))
                 .also { noteAcceptedReading(it) }
@@ -1896,7 +1896,7 @@ class Executor(private val context: Context) {
             if (paused) return bestIncomplete ?: lastUnknown ?:
                 BoardReading(ScreenKind.UNKNOWN_SCREEN, null,
                     emptyList(), emptyList(), "paused", complete = false)
-            val frame = capture.grabFrame()
+            val frame = capture.grabFrame(fresh = true) // v0.65
             if (frame != null) {
                 val reading = reader.read(frame)
                 // v0.60: no full-size PNG debug dumps on known
@@ -1963,7 +1963,7 @@ class Executor(private val context: Context) {
                     ScreenKind.UNKNOWN_SCREEN -> lastUnknown = reading
                 }
             }
-            if (attempt < 6) sleep(700)
+            if (attempt < 6) sleep(120) // v0.65: fresh grab waits exact rate-limit remainder; 700 was cache-outlasting
         }
         // Timeout: best full read is kept in lastFullReading for
         // logging; return the flagged incomplete read so callers

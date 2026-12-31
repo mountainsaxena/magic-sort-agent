@@ -92,7 +92,7 @@ class CaptureService : Service(), FrameSource {
     }
 
     /** Latest frame copy, or null if none yet. Caller may keep/mutate it. */
-    override fun grabFrame(): Bitmap? = latestFrame?.copy(Bitmap.Config.ARGB_8888, false)
+    override fun grabFrame(fresh: Boolean): Bitmap? = latestFrame?.copy(Bitmap.Config.ARGB_8888, false)
 
     /** Wait until a frame newer than [afterSeq] arrives (or timeout).
      *  Returns true if a fresh frame arrived. Static screens may not

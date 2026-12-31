@@ -25,7 +25,7 @@ import java.util.concurrent.TimeUnit
  * game is foreground — never of other apps.
  */
 interface FrameSource {
-    fun grabFrame(): Bitmap?
+    fun grabFrame(fresh: Boolean = false): Bitmap?
     val frameSeq: Long
     fun waitForNewFrame(afterSeq: Long, timeoutMs: Long): Boolean
     val description: String
@@ -48,7 +48,7 @@ class AccessibilityScreenshotSource(
                 else "accessibility screenshot (persistent grant, no consent prompt)"
 
     @Synchronized
-    override fun grabFrame(): Bitmap? {
+    override fun grabFrame(fresh: Boolean): Bitmap? {
         if (failed) return null
         if (Build.VERSION.SDK_INT < 30) {
             failed = true
@@ -59,8 +59,13 @@ class AccessibilityScreenshotSource(
         if (!service.gameInForeground()) return null // never screenshot other apps
         val now = System.currentTimeMillis()
         val waitMs = MIN_INTERVAL_MS - (now - lastShotMs)
-        if (waitMs > 0 && latest != null) {
+        if (waitMs > 0 && latest != null && !fresh) {
             // Rate-limit guard: serve cached frame inside the interval.
+            // v0.65: fresh=true waits out the remainder instead — a
+            // cached frame after a tap is the pre-tap board, and the
+            // old fixed 700ms settle sleeps existed only to outlast
+            // this cache. Waiting the exact remainder (usually ~0,
+            // board reading already took >650ms) is strictly faster.
             return latest?.copy(Bitmap.Config.ARGB_8888, false)
         }
         if (waitMs > 0) Thread.sleep(waitMs)
