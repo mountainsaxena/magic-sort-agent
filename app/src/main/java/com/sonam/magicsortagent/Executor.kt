@@ -221,6 +221,8 @@ class Executor(private val context: Context) {
         AgentBus.running = true
         AgentBus.executor = this
         RelayClient.start()
+        RelayClient.event("agent_started",
+            "executor started, Magic Sort Agent v${RelayClient.appVersion}")
         thread = Thread({ runLoop() }, "magic-sort-executor").apply { start() }
     }
 
@@ -420,7 +422,9 @@ class Executor(private val context: Context) {
             "(${"%.2f".format(tap.first)},${"%.2f".format(tap.second)})")
         RelayClient.event("level_transition",
             "tapping $label (auto level transition)")
-        if (!tapAndWait(tap.first * frame.width, tap.second * frame.height)) {
+        val fw = frame.width; val fh = frame.height
+        frame.recycle()
+        if (!tapAndWait(tap.first * fw, tap.second * fh)) {
             AgentBus.log("Auto-transition: $label tap refused")
             return false
         }
@@ -1881,6 +1885,7 @@ class Executor(private val context: Context) {
                 val reading = reader.read(frame)
                 if (reading.screen != ScreenKind.BOARD ||
                     readQuality(reading) < 0.6) saveDebug(frame, reading, reader)
+                frame.recycle() // v0.59: ~10MB copy, was leaked per read
                 when (reading.screen) {
                     ScreenKind.HOME, ScreenKind.POPUP_NO_MOVES,
                     ScreenKind.POPUP_WIN, ScreenKind.POPUP_DISMISSABLE ->

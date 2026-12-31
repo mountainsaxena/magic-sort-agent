@@ -1264,7 +1264,7 @@ object Solver {
             if (racks > 0 || board.bottles.any { it.hasKey } ||
                 board.bottles.any { it.frozen && !it.isComplete } ||
                 board.bottles.none { !it.locked && it.isEmpty }) 12 else 10)
-        val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 140)
+        val effBeam = if (board.bottles.size > 10) minOf(beamWidth, 100) // v0.59 memory cap
             else minOf(beamWidth, 220)
         // Suspect-source exclusion (v0.20): a source whose pour
         // had no effect twice (wood remnant/unreadable) is

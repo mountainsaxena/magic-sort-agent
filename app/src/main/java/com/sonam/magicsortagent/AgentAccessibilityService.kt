@@ -20,6 +20,11 @@ class AgentAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         CrashLog.install(applicationContext)
+        RelayClient.appVersion = try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+        } catch (_: Exception) { "?" }
+        RelayClient.start()
         AgentBus.accessibility = this
         AgentBus.log("Accessibility service connected")
     }

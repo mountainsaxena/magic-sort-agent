@@ -150,6 +150,7 @@ class AccessibilityScreenshotSource(
         while (System.currentTimeMillis() < deadline) {
             if (frameSeq > afterSeq) return true
             val f = grabFrame()
+            f?.recycle() // v0.59: discarded ~10MB copy every 150ms poll
             if (f != null && frameSeq > afterSeq) return true
             Thread.sleep(150)
         }

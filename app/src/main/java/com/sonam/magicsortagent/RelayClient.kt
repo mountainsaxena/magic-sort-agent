@@ -43,6 +43,10 @@ object RelayClient {
     private val lastCommandId = AtomicLong(0)
     @Volatile private var started = false
     @Volatile private var lastFrameSentMs = 0L
+    /** Set from MainActivity/service so every event stream proves
+     *  which build is actually running (v0.59: Dec 30 crash had no
+     *  version event, so installed-build was unknowable). */
+    @Volatile var appVersion: String = "?"
 
     val enabled get() = RelayConfig.URL.isNotBlank() && RelayConfig.TOKEN.isNotBlank()
 
@@ -52,6 +56,8 @@ object RelayClient {
         Thread({ eventLoop() }, "relay-events").apply { isDaemon = true; start() }
         Thread({ pollLoop() }, "relay-commands").apply { isDaemon = true; start() }
         Log.i("MagicSortRelay", "relay client started -> ${RelayConfig.URL}")
+        event("agent_version", "Magic Sort Agent v$appVersion relay started")
+        Thread({ heartbeatLoop() }, "relay-heartbeat").apply { isDaemon = true; start() }
     }
 
     /** Queue a telemetry event (log line / state / status / stop reason). */
@@ -67,11 +73,13 @@ object RelayClient {
 
     /** Send a downscaled JPEG frame, throttled unless [force]. Caller must
      *  ensure agent running + game foreground. Cap ~400KB on the wire. */
+    /** Takes ownership of [frame]: recycled here on every path
+     *  (v0.59 — grabFrame copies are ~10MB and were leaked to GC). */
     fun sendFrame(frame: Bitmap, reason: String, force: Boolean = false) {
-        if (!enabled) return
+        if (!enabled) { frame.recycle(); return }
         val now = System.currentTimeMillis()
         val minGap = if (force) 1500L else LiveCalibration.frameEverySec * 1000
-        if (now - lastFrameSentMs < minGap) return
+        if (now - lastFrameSentMs < minGap) { frame.recycle(); return }
         lastFrameSentMs = now
         Thread({
             try {
@@ -87,8 +95,10 @@ object RelayClient {
                 }
                 postBytes("/frame", bytes, "image/jpeg",
                     mapOf("X-Frame-Reason" to reason.take(80)))
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 noteError("frame: ${e.message}")
+            } finally {
+                frame.recycle()
             }
         }, "relay-frame").apply { isDaemon = true; start() }
     }
@@ -117,6 +127,24 @@ object RelayClient {
     }
 
     // ---------- internals ----------
+
+    /** v0.59: 30s heartbeat with heap telemetry. A silent death
+     *  (LMK/native kill, no crash handler) now leaves a last-known
+     *  heap reading instead of nothing. */
+    private fun heartbeatLoop() {
+        while (true) {
+            try {
+                val rt = Runtime.getRuntime()
+                val usedMb = (rt.totalMemory() - rt.freeMemory()) / 1048576
+                val maxMb = rt.maxMemory() / 1048576
+                event("heartbeat",
+                    "v$appVersion heap=${usedMb}MB/${maxMb}MB " +
+                    "threads=${Thread.activeCount()} queue=${eventQueue.size} " +
+                    "running=${AgentBus.running}")
+            } catch (_: Throwable) { }
+            Thread.sleep(30000)
+        }
+    }
 
     private fun noteError(e: String) {
         connected = false; lastError = e
