@@ -118,6 +118,58 @@ fun liftArtifact57Tests() {
             planned57.bottles[7]))
 }
 
+fun liftArtifact67Tests() {
+    // v0.67 (relay 51240-51315, Dec 31): bottle10
+    // [slate,magenta,red,red] key@layer1(pink) intermittently
+    // read [slate,pink,red,red] with no key — key glyph color
+    // bled into the layer read. Every pour aborted as "board
+    // changed (manual intervention?)", replans flipped back and
+    // forth, state-loop x4 stopped a progressing board.
+    // Ids: brown0 yellow1 orange2 red3 blue4 purple5 pink6
+    // green7 light-blue8 magenta11 slate16 forest17 hue162.
+    val planned67 = Board(listOf(
+        Bottle(listOf(1, 17, 17), keyLayer = 0, keyColor = 4),
+        Bottle(), Bottle(listOf(16, 1, 3)), Bottle(listOf(7, 7)),
+        Bottle(listOf(162, 162, 162, 162)),
+        Bottle(listOf(2, 2, 2, 2)), Bottle(listOf(8, 8, 8, 8)),
+        Bottle(listOf(5, 5, 5, 5), keyLayer = 3, keyColor = 6),
+        Bottle(listOf(4, 4, 4, 4)), Bottle(listOf(0, 0, 0, 0)),
+        Bottle(listOf(16, 11, 3, 3), keyLayer = 1, keyColor = 6),
+        Bottle(listOf(6, 6, 6, 6)), Bottle(listOf(16, 1, 11, 11))))
+    val flipped67 = Board(planned67.bottles.mapIndexed { i, b ->
+        if (i == 10) Bottle(listOf(16, 6, 3, 3)) else b })
+    check("v0.67 key-layer flip to key color is artifact",
+        Solver.isLiftReadArtifact(planned67, flipped67,
+            planned67.bottles[10]))
+    check("v0.67 flipped planned vs keyed frame is artifact",
+        Solver.isLiftReadArtifact(flipped67, planned67,
+            flipped67.bottles[10]))
+    // Relay 51252-51257: planned board carried the flip, source
+    // bottle2 read with a phantom duplicate top AND bottle10
+    // flipped back in the same lift frame.
+    val combined67 = Board(planned67.bottles.mapIndexed { i, b ->
+        if (i == 2) Bottle(listOf(16, 1, 3, 3)) else b })
+    check("v0.67 key flip plus duplicate top is artifact",
+        Solver.isLiftReadArtifact(flipped67, combined67,
+            flipped67.bottles[2]))
+    check("v0.67 identical keyed frame is not artifact",
+        !Solver.isLiftReadArtifact(planned67, planned67,
+            planned67.bottles[10]))
+    // Control: recolor to a non-key color is not artifact.
+    val recolor67 = Board(planned67.bottles.mapIndexed { i, b ->
+        if (i == 10) Bottle(listOf(16, 7, 3, 3)) else b })
+    check("v0.67 non-key recolor is not artifact",
+        !Solver.isLiftReadArtifact(planned67, recolor67,
+            planned67.bottles[10]))
+    // Control: key flip PLUS a real manual pour 2->1 red.
+    val flipPour67 = Board(flipped67.bottles.mapIndexed { i, b ->
+        when (i) { 2 -> Bottle(listOf(16, 1))
+            1 -> Bottle(listOf(3)); else -> b } })
+    check("v0.67 key flip plus real pour is not artifact",
+        !Solver.isLiftReadArtifact(planned67, flipPour67,
+            planned67.bottles[2]))
+}
+
 fun pipelineTests() {
 run {
     // v0.66 pipelined pours: eligibility is deterministic-only.
@@ -1953,6 +2005,7 @@ fun main() {
             !Solver.isLiftReadArtifact(planned51, rewritten51,
                 planned51.bottles[6]))
         liftArtifact57Tests()
+        liftArtifact67Tests()
         // v0.48 (relay 26846): sealing a mixed bottle while
         // freeing the source must price far below consolidating
         // onto a non-full same-top bottle, racks still locked.

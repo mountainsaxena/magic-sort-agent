@@ -274,10 +274,44 @@ object Solver {
      *  [source] is the planned source bottle. */
     fun isLiftReadArtifact(planned: Board, frame: Board, source: Bottle): Boolean {
         if (planned.bottles.size != frame.bottles.size) return false
-        val frameLayers = frame.bottles.map { it.layers }
+        // v0.67 (relay 51240-51315, Dec 31): bottle10
+        // [slate,magenta,red,red] with a pink key glyph on the
+        // magenta layer intermittently read as [slate,pink,red,red]
+        // with NO key — the key glyph's color bled into the layer
+        // classification and key detection dropped with it.
+        // ensureSourceLifted aborted every pour as "board changed
+        // (manual intervention?)", replanned on the flipped read,
+        // flipped back on the next lift frame, and state-loop x4
+        // stopped a progressing board (move 26 done, pink+blue
+        // targets complete). A layer recoloring to exactly its own
+        // key glyph color while the key vanishes (or the reverse)
+        // cannot be a pour — pours conserve layers across two
+        // bottles. Normalize every key bottle's key layer to its
+        // keyColor before comparing, so a key flip alone — or a
+        // key flip combined with the v0.42 duplicate-top artifact
+        // on the source (relay 51252-51257: both at once) — reads
+        // as the artifact it is. A recolor anywhere else, or to
+        // any other color, still aborts.
+        fun norm(b: Bottle): List<Int> =
+            if (b.hasKey && b.keyColor != null)
+                b.layers.mapIndexed { i, c ->
+                    if (i == b.keyLayer) b.keyColor else c }
+            else b.layers
+        val normSource = norm(source)
+        val plannedNorm = planned.bottles.map { norm(it) }
+        val frameLayers = frame.bottles.map { norm(it) }
             .sortedWith(compareBy({ it.size }, { it.joinToString(",") }))
+        // Key flip(s) only: normalized boards identical while the
+        // raw layer multisets differ. (Truly identical boards stay
+        // non-artifact, v0.42 control.)
+        val sortLayers = compareBy<List<Int>>(
+            { it.size }, { it.joinToString(",") })
+        if (plannedNorm.sortedWith(sortLayers) == frameLayers &&
+            planned.bottles.map { it.layers }.sortedWith(sortLayers) !=
+                frame.bottles.map { it.layers }.sortedWith(sortLayers))
+            return true
         fun matches(plannedBottle: List<Int>, replacement: List<Int>): Boolean {
-            val keys = planned.bottles.map { it.layers }.toMutableList()
+            val keys = plannedNorm.toMutableList()
             if (!keys.remove(plannedBottle)) return false
             keys.add(replacement)
             return keys.sortedWith(compareBy({ it.size }, { it.joinToString(",") })) ==
@@ -304,15 +338,15 @@ object Solver {
             for (x in a) if (!rest.remove(x)) out.add(x)
             return out
         }
-        val plannedLayers = planned.bottles.map { it.layers }
+        val plannedLayers = plannedNorm
         val plannedOnly = onlyIn(plannedLayers, frameLayers)
         val frameOnly = onlyIn(frameLayers, plannedLayers)
         if (plannedOnly.size == 1 && frameOnly.size == 1) {
-            if (plannedOnly[0] == source.layers &&
+            if (plannedOnly[0] == normSource &&
                 frameOnly[0].size >= 8) return true
             if (plannedOnly[0].size >= 8 &&
-                plannedOnly[0] != source.layers &&
-                frameLayers.contains(source.layers)) return true
+                plannedOnly[0] != normSource &&
+                frameLayers.contains(normSource)) return true
         }
         // v0.51 (relay 30853-30917, Dec 29): the lifted source
         // (bottle6 [yellow,red,red,red], bottom row under a rack
@@ -330,8 +364,8 @@ object Solver {
         // (bottle count would change) — it is a merged-column read
         // artifact, whichever bottle it lands on. The >=2 floor
         // keeps the v0.42 wrong-color single-layer control strict.
-        for (p in planned.bottles.map { it.layers }.distinct()) {
-            for (f in frame.bottles.map { it.layers }.distinct()) {
+        for (p in plannedNorm.distinct()) {
+            for (f in frameLayers.distinct()) {
                 if (kotlin.math.abs(f.size - p.size) < 2) continue
                 val prefix = if (f.size > p.size)
                     f.subList(0, p.size) == p
@@ -343,9 +377,9 @@ object Solver {
         if (top == UNKNOWN) return false
         // Phantom extra layer on the lifted bottle, or the planned
         // board itself carried the phantom and the frame reads real.
-        return matches(source.layers, source.layers + top) ||
+        return matches(normSource, normSource + top) ||
             (source.topGroup >= 2 &&
-                matches(source.layers, source.layers.dropLast(1)))
+                matches(normSource, normSource.dropLast(1)))
     }
 
     /** v0.47 (relay 27512-27517, 27596-27605, 27648-27657,
