@@ -2133,16 +2133,31 @@ class Executor(private val context: Context) {
     private fun tapAndWait(x: Float, y: Float): Boolean {
         // v0.62: never tap our own overlay (a transition
         // close-X tap landing on STOP hid the UX layer).
-        if (Overlay.containsTap(x, y)) {
-            AgentBus.log("Tap refused: (${x.toInt()},${y.toInt()}) is on agent overlay")
-            RelayClient.event("tap_refused_overlay", "tap (${x.toInt()},${y.toInt()}) on overlay")
+        // v0.63: but refusing stranded the run when the target
+        // legitimately sits under the overlay (relay 46081:
+        // popup close X at (988,412) under the top-right
+        // overlay). Instead the overlay window goes
+        // FLAG_NOT_TOUCHABLE for this one gesture, so the tap
+        // reaches the game and still cannot hit STOP.
+        val svc = AgentBus.accessibility ?: run { AgentBus.log("No accessibility service"); return false }
+        if (Overlay.containsTap(x, y))
+            AgentBus.log("Tap target (${x.toInt()},${y.toInt()}) under " +
+                "agent overlay — tapping through (overlay " +
+                "non-touchable for this gesture)")
+        val result = Overlay.withTapThrough(x, y) {
+            val latch = CountDownLatch(1)
+            var ok = false
+            svc.tap(x, y) { r -> ok = r; latch.countDown() }
+            latch.await(3, TimeUnit.SECONDS)
+            ok
+        }
+        if (result == null) {
+            AgentBus.log("Tap refused: (${x.toInt()},${y.toInt()}) on " +
+                "agent overlay and tap-through unavailable")
+            RelayClient.event("tap_refused_overlay",
+                "tap (${x.toInt()},${y.toInt()}) on overlay, tap-through failed")
             return false
         }
-        val svc = AgentBus.accessibility ?: run { AgentBus.log("No accessibility service"); return false }
-        val latch = CountDownLatch(1)
-        var result = false
-        svc.tap(x, y) { ok -> result = ok; latch.countDown() }
-        latch.await(3, TimeUnit.SECONDS)
         return result
     }
 
