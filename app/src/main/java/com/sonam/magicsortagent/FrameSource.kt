@@ -83,6 +83,7 @@ class AccessibilityScreenshotSource(
                             val hw = Bitmap.wrapHardwareBuffer(
                                 screenshot.hardwareBuffer, screenshot.colorSpace)
                             result = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                            hw?.recycle()
                         } catch (e: Exception) {
                             AgentBus.log("Screenshot convert error: ${e.message}")
                         } finally {
@@ -126,6 +127,7 @@ class AccessibilityScreenshotSource(
                 RelayClient.event("agent_stuck",
                     "accessibility screenshots black x$blackStreak; fallback capture consent needed")
             }
+            bmp.recycle()
             return null
         }
         blackStreak = 0
@@ -134,7 +136,9 @@ class AccessibilityScreenshotSource(
             AgentBus.log("Capture source active: accessibility screenshot " +
                 "(persistent grant, no consent prompt)")
         }
+        val old = latest
         latest = bmp
+        if (old != null && old !== bmp) old.recycle()
         frameSeq++
         return bmp.copy(Bitmap.Config.ARGB_8888, false)
     }

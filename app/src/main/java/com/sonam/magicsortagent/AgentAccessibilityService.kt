@@ -19,6 +19,7 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     override fun onServiceConnected() {
+        CrashLog.install(applicationContext)
         AgentBus.accessibility = this
         AgentBus.log("Accessibility service connected")
     }

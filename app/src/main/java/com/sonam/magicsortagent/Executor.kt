@@ -1463,9 +1463,12 @@ class Executor(private val context: Context) {
                 // outcome verified/unlock/identity -> loop replans from fresh read
             }
             // Loop exits only via stop/return paths above.
-        } catch (e: Exception) {
-            AgentBus.log("Executor error: ${e.message}")
-            RelayClient.event("agent_stuck", "executor error: ${e.message}")
+        } catch (e: Throwable) {
+            // v0.58: was Exception-only — OOM/StackOverflow (Error)
+            // killed the thread silently, app idle, no relay trace.
+            val stack = e.stackTraceToString().take(3000)
+            AgentBus.log("Executor error: ${e.javaClass.simpleName}: ${e.message}\n$stack")
+            RelayClient.event("agent_crash", "executor ${e.javaClass.simpleName}: ${e.message}\n$stack")
         } finally {
             AgentBus.running = false
         }

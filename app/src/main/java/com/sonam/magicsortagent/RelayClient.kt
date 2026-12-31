@@ -80,6 +80,7 @@ object RelayClient {
                     frame, 472, (frame.height * scale).toInt(), true) else frame
                 val baos = ByteArrayOutputStream()
                 small.compress(Bitmap.CompressFormat.JPEG, 68, baos)
+                if (small !== frame) small.recycle()
                 val bytes = baos.toByteArray()
                 if (bytes.size > 400_000) {
                     Log.w("MagicSortRelay", "frame too large ${bytes.size}, skipped"); return@Thread
@@ -96,6 +97,23 @@ object RelayClient {
         !enabled -> "Relay: not configured in this build"
         connected -> "Relay: connected ✓ (HAL can watch/command)"
         else -> "Relay: connecting… ${lastError.take(60)}"
+    }
+
+    /** Synchronous best-effort crash report (process is dying; the
+     *  async queue would never flush). Short timeouts, never throws. */
+    fun postCrashSync(message: String) {
+        if (!enabled) return
+        try {
+            val conn = open("/event", "POST")
+            conn.connectTimeout = 3000; conn.readTimeout = 3000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            val obj = JSONObject().put("type", "agent_crash")
+                .put("ts", System.currentTimeMillis())
+                .put("message", message.take(4000))
+            conn.outputStream.use { it.write(obj.toString().toByteArray(Charsets.UTF_8)) }
+            conn.responseCode
+        } catch (_: Throwable) { }
     }
 
     // ---------- internals ----------
@@ -118,7 +136,7 @@ object RelayClient {
                 while (attempts < 3) {
                     try {
                         postJson("/event", obj); noteOk(); break
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         attempts++; noteError("event: ${e.message}")
                         Thread.sleep(2000L * attempts)
                     }
@@ -143,7 +161,7 @@ object RelayClient {
                         handle(cmd)
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 noteError("poll: ${e.message}")
             }
             Thread.sleep(2000)

@@ -30,12 +30,16 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(applicationContext)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 64, 48, 48)
         }
         root.addView(TextView(this).apply {
-            text = "Magic Sort Agent v0.15"
+            text = "Magic Sort Agent v" + try {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+            } catch (_: Exception) { "?" }
             textSize = 26f
         })
         statusView = TextView(this).apply { textSize = 16f }
@@ -88,7 +92,17 @@ class MainActivity : Activity() {
 
         AgentBus.logListener = { msg ->
             runOnUiThread {
+                // v0.58 crash fix: cap the log view. It previously
+                // appended forever — over a long session the TextView
+                // held megabytes, layout went O(n^2), and the process
+                // died (OOM/ANR) with no relay trace. Keep last ~8k.
                 logView.append("\n$msg")
+                val len = logView.length()
+                if (len > 12000) {
+                    val tail = logView.text.subSequence(len - 8000, len)
+                    val nl = tail.indexOf('\n')
+                    logView.text = if (nl >= 0) tail.subSequence(nl + 1, tail.length) else tail
+                }
                 refreshStatus()
             }
         }
