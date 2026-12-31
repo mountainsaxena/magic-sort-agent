@@ -197,12 +197,20 @@ class MainActivity : Activity() {
         Overlay.show(applicationContext,
             onStop = { stopAgent() },
             onPauseToggle = { executor?.togglePause("overlay") },
-            onRestart = { executor?.restart("overlay") })
+            onRestart = {
+                // v0.62: after STOP the button reads START and
+                // re-arms in place (overlay never disappears).
+                if (RelayClient.localStopLatch) {
+                    Overlay.setStopped(false); executor?.start()
+                } else executor?.restart("overlay")
+            })
     }
 
     private fun stopAgent() {
         executor?.localStop()
-        Overlay.hide(applicationContext)
+        // v0.62: do NOT hide — hiding on STOP was the
+        // "UX layer disappears" bug (relay 45802).
+        Overlay.setStopped(true)
         refreshStatus()
     }
 

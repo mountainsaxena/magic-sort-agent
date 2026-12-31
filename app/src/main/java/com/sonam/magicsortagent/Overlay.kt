@@ -31,6 +31,10 @@ import android.widget.LinearLayout
 object Overlay {
     private var container: LinearLayout? = null
     private var pauseButton: Button? = null
+    private var restartButton: Button? = null
+    private var windowManager: WindowManager? = null
+    @Volatile private var stopped = false
+    private var lastWatchdogState = ""
     private var appContext: Context? = null
     private var callbacks: Triple<() -> Unit, () -> Unit, () -> Unit>? = null
     @Volatile private var wantShown = false
@@ -41,13 +45,27 @@ object Overlay {
         override fun run() {
             if (!wantShown) { watchdogRunning = false; return }
             val row = container
-            if (row == null || !row.isAttachedToWindow) {
+            val loc = IntArray(2); row?.getLocationOnScreen(loc)
+            val state = "attached=${row?.isAttachedToWindow} vis=${row?.visibility} " +
+                "alpha=${row?.alpha} pos=${loc[0]},${loc[1]} size=${row?.width}x${row?.height} stopped=$stopped"
+            if (state != lastWatchdogState) {
+                lastWatchdogState = state
+                RelayClient.event("overlay_watchdog", state)
+            }
+            if (row != null && row.isAttachedToWindow &&
+                (row.visibility != View.VISIBLE || row.alpha < 0.99f)) {
+                row.visibility = View.VISIBLE; row.alpha = 1f
+                RelayClient.event("overlay_repaired", "visibility/alpha restored: $state")
+            }
+            val offscreen = row != null && row.isAttachedToWindow &&
+                (row.width == 0 || row.height == 0 || loc[0] < -row.width || loc[1] < 0)
+            if (row == null || !row.isAttachedToWindow || offscreen) {
                 AgentBus.log("Overlay watchdog: container=" +
                     (if (row == null) "null" else "detached") +
                     " while wantShown — re-adding")
                 RelayClient.event("overlay_readd",
                     "watchdog re-adding detached overlay")
-                container = null; pauseButton = null
+                container = null; pauseButton = null; restartButton = null
                 val ctx = appContext; val cb = callbacks
                 if (ctx != null && cb != null)
                     showInternal(ctx, cb.first, cb.second, cb.third)
@@ -64,7 +82,7 @@ object Overlay {
         // v0.61: attached check, not just non-null — a detached
         // stale container must not block re-adding.
         if (container?.isAttachedToWindow == true) return
-        container = null; pauseButton = null
+        container = null; pauseButton = null; restartButton = null
         showInternal(context, onStop, onPauseToggle, onRestart)
         if (!watchdogRunning) {
             watchdogRunning = true
@@ -75,8 +93,14 @@ object Overlay {
     private fun showInternal(context: Context, onStop: () -> Unit,
                              onPauseToggle: () -> Unit,
                              onRestart: () -> Unit) {
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        fun btn(label: String, bg: Int, onClick: () -> Unit) = Button(context).apply {
+        // v0.62: TYPE_ACCESSIBILITY_OVERLAY (via the service
+        // context) sits above app windows incl. game popups;
+        // TYPE_APPLICATION_OVERLAY can be buried by them.
+        val svcCtx: Context? = AgentBus.accessibility
+        val winCtx = svcCtx ?: context
+        val wm = winCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        windowManager = wm
+        fun btn(label: String, bg: Int, onClick: () -> Unit) = Button(winCtx).apply {
             text = label
             textSize = 13f
             setTextColor(Color.WHITE)
@@ -87,10 +111,12 @@ object Overlay {
             setOnClickListener { onClick() }
         }
         val pause = btn("⏸ PAUSE", Color.argb(220, 40, 90, 160)) { onPauseToggle() }
-        val row = LinearLayout(context).apply {
+        val restartBtn = btn(if (stopped) "▶ START" else "↻ RESTART",
+            Color.argb(220, 40, 130, 70)) { onRestart() }
+        val row = LinearLayout(winCtx).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(pause)
-            addView(btn("↻ RESTART", Color.argb(220, 40, 130, 70)) { onRestart() })
+            addView(restartBtn)
             addView(btn("■ STOP", Color.argb(220, 180, 30, 30)) { onStop() })
             addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) {
@@ -108,7 +134,9 @@ object Overlay {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            if (svcCtx != null)
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            else WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.END; x = 16; y = 110 }
@@ -116,7 +144,9 @@ object Overlay {
             wm.addView(row, params)
             container = row
             pauseButton = pause
-            AgentBus.log("Overlay shown (addView ok)")
+            restartButton = restartBtn
+            AgentBus.log("Overlay shown (addView ok, type=" +
+                (if (svcCtx != null) "ACCESSIBILITY" else "APPLICATION") + ")")
             RelayClient.event("overlay_shown", "overlay addView ok")
         } catch (e: Throwable) {
             // Watchdog retries in 2s while wantShown.
@@ -130,13 +160,37 @@ object Overlay {
         pauseButton?.text = if (paused) "▶ RESUME" else "⏸ PAUSE"
     }
 
+    /** v0.62: STOP keeps the overlay visible (relay 45802:
+     *  explicit hide on user stop = "UX layer disappears").
+     *  RESTART relabels to START, which re-arms the agent. */
+    fun setStopped(v: Boolean) {
+        stopped = v
+        handler.post {
+            restartButton?.text = if (v) "▶ START" else "↻ RESTART"
+            if (v) pauseButton?.text = "⏸ PAUSE"
+        }
+        RelayClient.event("overlay_state", "stopped=$v (overlay kept visible)")
+    }
+
+    /** Overlay bounds in screen px, padded — tap guard so the
+     *  agent can never tap its own STOP/PAUSE/RESTART. */
+    fun containsTap(x: Float, y: Float): Boolean {
+        val row = container ?: return false
+        if (!row.isAttachedToWindow) return false
+        val loc = IntArray(2); row.getLocationOnScreen(loc)
+        val pad = 12
+        return x >= loc[0] - pad && x <= loc[0] + row.width + pad &&
+            y >= loc[1] - pad && y <= loc[1] + row.height + pad
+    }
+
     fun hide(context: Context) {
         wantShown = false
         val row = container ?: return
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val wm = windowManager ?: context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         try { wm.removeView(row) } catch (e: Exception) { /* already gone */ }
         container = null
         pauseButton = null
+        restartButton = null
         AgentBus.log("Overlay hidden (explicit hide)")
         RelayClient.event("overlay_hidden", "explicit hide")
     }

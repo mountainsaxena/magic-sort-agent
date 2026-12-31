@@ -2131,6 +2131,13 @@ class Executor(private val context: Context) {
     }
 
     private fun tapAndWait(x: Float, y: Float): Boolean {
+        // v0.62: never tap our own overlay (a transition
+        // close-X tap landing on STOP hid the UX layer).
+        if (Overlay.containsTap(x, y)) {
+            AgentBus.log("Tap refused: (${x.toInt()},${y.toInt()}) is on agent overlay")
+            RelayClient.event("tap_refused_overlay", "tap (${x.toInt()},${y.toInt()}) on overlay")
+            return false
+        }
         val svc = AgentBus.accessibility ?: run { AgentBus.log("No accessibility service"); return false }
         val latch = CountDownLatch(1)
         var result = false
