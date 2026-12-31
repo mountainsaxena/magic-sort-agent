@@ -118,6 +118,58 @@ fun liftArtifact57Tests() {
             planned57.bottles[7]))
 }
 
+fun pipelineTests() {
+run {
+    // v0.66 pipelined pours: eligibility is deterministic-only.
+    // Board: 0:[1,2] 1:[3,2] 2:[4,5] 3:[6,5] 4:[] ...
+    val b = boardOf(
+        listOf(1, 2), listOf(3, 2), listOf(4, 5),
+        listOf(6, 5), emptyList(), listOf(7, 7, 7, 7))
+    check("v0.66 pipeline disjoint certain pours eligible",
+        Solver.pipelineEligible(b, Move(0, 1, 1, 2), Move(2, 3, 1, 5)))
+    check("v0.66 pipeline overlapping bottles rejected",
+        !Solver.pipelineEligible(b, Move(0, 1, 1, 2), Move(1, 0, 2, 2)))
+    check("v0.66 pipeline racks rejected",
+        !Solver.pipelineEligible(b, Move(0, 1, 1, 2),
+            Move(2, 3, 1, 5), racks = 1))
+    check("v0.66 pipeline empty destination rejected (lift-check)",
+        !Solver.pipelineEligible(b, Move(0, 4, 1, 2), Move(2, 3, 1, 5)))
+    // Reveal: source remainder hides a "?" layer.
+    val reveal = boardOf(
+        listOf(UNKNOWN, 2), listOf(3, 2), listOf(4, 5),
+        listOf(6, 5), emptyList())
+    check("v0.66 pipeline reveal rejected",
+        !Solver.pipelineEligible(reveal, Move(0, 1, 1, 2),
+            Move(2, 3, 1, 5)))
+    // Completion: destination completes -> unlock/transition.
+    val completing = boardOf(
+        listOf(1, 2, 2), listOf(2, 2), listOf(4, 5),
+        listOf(6, 5), emptyList())
+    check("v0.66 pipeline completing pour rejected",
+        !Solver.pipelineEligible(completing, Move(0, 1, 2, 2),
+            Move(2, 3, 1, 5)))
+    // Key in source.
+    val key = Board(listOf(
+        Bottle(listOf(1, 2), keyLayer = 0), Bottle(listOf(3, 2)),
+        Bottle(listOf(4, 5)), Bottle(listOf(6, 5)), Bottle()))
+    check("v0.66 pipeline key bottle rejected",
+        !Solver.pipelineEligible(key, Move(0, 1, 1, 2),
+            Move(2, 3, 1, 5)))
+    // Frozen cluster present.
+    val ice = Board(listOf(
+        Bottle(listOf(1, 2)), Bottle(listOf(3, 2)),
+        Bottle(listOf(4, 5)), Bottle(listOf(6, 5)),
+        Bottle(listOf(7, 7), frozen = true)))
+    check("v0.66 pipeline frozen cluster rejected",
+        !Solver.pipelineEligible(ice, Move(0, 1, 1, 2),
+            Move(2, 3, 1, 5)))
+    // Illegal second move (wrong amount).
+    check("v0.66 pipeline illegal m2 rejected",
+        !Solver.pipelineEligible(b, Move(0, 1, 1, 2), Move(2, 3, 2, 5)))
+}
+
+}
+
 fun main() {
     // 1. Trivial
     expectSolved("trivial 3 bottles", boardOf(listOf(0,0,1,1), listOf(1,1,0,0), emptyList()))
@@ -2096,6 +2148,8 @@ fun main() {
             pp != null && pp.allLinesDie,
             "move=${pp?.move} allLinesDie=${pp?.allLinesDie}")
     }
+
+    pipelineTests()
 
     println(if (failures == 0) "\nALL TESTS PASSED" else "\n$failures FAILURE(S)")
     if (failures > 0) exitProcess(1)

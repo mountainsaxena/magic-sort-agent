@@ -1024,6 +1024,67 @@ class Executor(private val context: Context) {
                         else -> ""
                     })
 
+                // v0.66 pipelined pours (Sonam Dec 30: the game
+                // queues a second pour while the first animates).
+                // When move 2 is deterministic from this read
+                // (Solver.pipelineEligible: disjoint bottles, no
+                // reveal/key/completion/rack/ice/sack), tap both
+                // pairs back-to-back and verify ONCE against the
+                // combined prediction — saving a full verify
+                // (~1.9s post-v0.65) per queued pair. Any
+                // uncertainty falls back to single-move verify.
+                var queuedMove: Move? = null
+                var queuedExpected: Board? = null
+                if (override == null && trialMove == null &&
+                    rackCount == 0 && coveredNow == 0 &&
+                    !transitionPending && reading.confidence >= 0.75 &&
+                    !expectedDst.isEmpty &&
+                    expectedSrc.layers.none { it == magicsort.solver.UNKNOWN } &&
+                    expectedDst.layers.none { it == magicsort.solver.UNKNOWN } &&
+                    !expectedSrc.hasKey && !expectedDst.hasKey &&
+                    !expectedSrc.sinkOnly && !expectedDst.sinkOnly &&
+                    !expectedAfter.bottles[move.to].isComplete) {
+                    val candidate = plan!!.getOrNull(1) ?: run {
+                        // Partial plan returns one move; derive
+                        // move 2 by planning on the predicted
+                        // board (plan ~60ms vs verify ~1.9s).
+                        val pp2 = Solver.planProgress(expectedAfter,
+                            effectiveTargets(reading),
+                            history + expectedAfter.canonical(),
+                            maxDepth = 8, beamWidth = 200,
+                            maxMillis = 250, racks = 0,
+                            lastMove = move)
+                        if (pp2 == null || pp2.allDie ||
+                            pp2.allLinesDie ||
+                            Solver.spendsLastEmptyNonCompleting(
+                                expectedAfter, pp2.move) ||
+                            Solver.isTerminalPour(expectedAfter, pp2.move))
+                            null else pp2.move
+                    }
+                    if (candidate != null &&
+                        Solver.pipelineEligible(planBoard, move,
+                            candidate, rackCount) &&
+                        reading.bottles.getOrNull(candidate.from)
+                            ?.tappable == true &&
+                        reading.bottles.getOrNull(candidate.to)
+                            ?.tappable == true &&
+                        (reading.bottles[candidate.to].bottle
+                            ?.onlyColor == null ||
+                            reading.bottles[candidate.to].bottle
+                                ?.onlyColor == candidate.color)) {
+                        queuedMove = candidate
+                        queuedExpected =
+                            Solver.apply(expectedAfter, candidate)
+                        AgentBus.log("Queued pour eligible: " +
+                            "${move.from}->${move.to} then " +
+                            "${candidate.from}->${candidate.to} " +
+                            "${Palette.name(candidate.color)}" +
+                            "x${candidate.amount} — tapping both, " +
+                            "verifying combined prediction once")
+                    }
+                }
+                var queuedExecuted = false
+
                 // Attempt the pour; retry if board unchanged (tap didn't
                 // register / stale frame), escalating waits each attempt.
                 var outcome: String? = null // verified | unlock | divergence | identity
@@ -1211,6 +1272,41 @@ class Executor(private val context: Context) {
                     if (!tapAndWait(dstObj.centerX, dstTapY)) {
                         stop("tap refused (game not foreground?)"); return
                     }
+                    // v0.66: queue move 2 while move 1 animates.
+                    // Attempt 1 only; positions from the same
+                    // verified reading (layout does not move
+                    // during pours). No lift-check read — that is
+                    // why empty destinations are ineligible.
+                    val qm = queuedMove
+                    if (qm != null && attempt == 1 && !paused &&
+                        !stopRequested) {
+                        val qSrc = reading.bottles[qm.from]
+                        val qDst = reading.bottles[qm.to]
+                        sleep(200)
+                        AgentBus.log("Queued pour: source ${qm.from} " +
+                            "at (${qSrc.centerX.toInt()}," +
+                            "${qSrc.centerY.toInt()})")
+                        if (!tapAndWait(qSrc.centerX, qSrc.centerY)) {
+                            stop("tap refused (game not foreground?)")
+                            return
+                        }
+                        sleep(maxOf(interTap, 300L))
+                        if (!paused && !stopRequested) {
+                            AgentBus.log("Queued pour: destination " +
+                                "${qm.to} at (${qDst.centerX.toInt()}," +
+                                "${qDst.centerY.toInt()})")
+                            if (!tapAndWait(qDst.centerX, qDst.centerY)) {
+                                stop("tap refused (game not foreground?)")
+                                return
+                            }
+                            queuedExecuted = true
+                            RelayClient.event("queued_pour",
+                                "queued ${qm.from}->${qm.to} " +
+                                    "${Palette.name(qm.color)}" +
+                                    "x${qm.amount} after " +
+                                    "${move.from}->${move.to}")
+                        }
+                    }
                     val tapMs = System.currentTimeMillis() - tapT0
                     // Post-pour poll (v0.12): instead of a fixed
                     // 1400ms animation sleep + consensus, poll at
@@ -1221,8 +1317,15 @@ class Executor(private val context: Context) {
                     // Divergence/refinement/low-quality escalates to
                     // consensus before accepting (tolerant reading).
                     val verifyT0 = System.currentTimeMillis()
-                    val acceptJump = expectedAfter.bottles[move.to].isComplete ||
-                        move.color in effectiveTargets(reading)
+                    // v0.66: queued pair verifies against the
+                    // combined prediction, assessed as move 2
+                    // (disjoint bottles keep pour physics exact).
+                    val effExpected = if (queuedExecuted)
+                        queuedExpected!! else expectedAfter
+                    val effMove = if (queuedExecuted)
+                        queuedMove!! else move
+                    val acceptJump = effExpected.bottles[effMove.to].isComplete ||
+                        effMove.color in effectiveTargets(reading)
                     var after: BoardReading? = null
                     var decision: BoardMatching.AfterPour? = null
                     var reason = ""
@@ -1253,8 +1356,27 @@ class Executor(private val context: Context) {
                             after = candidate
                             continue
                         }
+                        // v0.66 partial queue: settled read equals
+                        // the move-1-only prediction — queued pour
+                        // did not take. Accept move 1 as verified
+                        // and replan; never re-tap blind.
+                        if (queuedExecuted && poll >= 3 &&
+                            BoardMatching.boardsMatchRefined(
+                                expectedAfter, candidate.board)) {
+                            AgentBus.log("Queued pour did not take — " +
+                                "move 1 verified alone, replanning")
+                            RelayClient.event("queued_pour",
+                                "queued pour did not take; " +
+                                    "move 1 verified alone")
+                            queuedExecuted = false
+                            after = candidate
+                            decision = BoardMatching.AfterPour.VERIFIED
+                            reason = "move 1 verified; queued pour " +
+                                "did not take"
+                            break
+                        }
                         val (d, why) = BoardMatching.assessAfterPour(
-                            planBoard, expectedAfter, candidate.board, move,
+                            planBoard, effExpected, candidate.board, effMove,
                             reading.obstacles.count { it.kind == ObjectKind.RACK },
                             candidate.obstacles.count { it.kind == ObjectKind.RACK })
                         after = candidate; decision = d; reason = why
@@ -1268,7 +1390,7 @@ class Executor(private val context: Context) {
                                     forceConsensus = true)
                                 if (conf?.board != null && conf.complete) {
                                     val (d2, why2) = BoardMatching.assessAfterPour(
-                                        planBoard, expectedAfter, conf.board, move,
+                                        planBoard, effExpected, conf.board, effMove,
                                         reading.obstacles.count { it.kind == ObjectKind.RACK },
                                         conf.obstacles.count { it.kind == ObjectKind.RACK })
                                     after = conf; decision = d2; reason = why2
@@ -1286,7 +1408,7 @@ class Executor(private val context: Context) {
                                         forceConsensus = true)
                                 if (conf?.board != null && conf.complete) {
                                     val (d2, why2) = BoardMatching.assessAfterPour(
-                                        planBoard, expectedAfter, conf.board, move,
+                                        planBoard, effExpected, conf.board, effMove,
                                         reading.obstacles.count { it.kind == ObjectKind.RACK },
                                         conf.obstacles.count { it.kind == ObjectKind.RACK })
                                     after = conf; decision = d2; reason = why2
@@ -1328,7 +1450,7 @@ class Executor(private val context: Context) {
                         // v0.52: winning pour landed on the rewards
                         // popup (or an interstitial) — main loop
                         // taps Continue / close X, never Get/ad.
-                        movesMade++; lastMovesMade = movesMade
+                        movesMade += if (queuedExecuted) 2 else 1; lastMovesMade = movesMade
                         if (after.screen == ScreenKind.POPUP_WIN)
                             noteLevelComplete(movesMade, "win rewards popup")
                         transitionPending = true
@@ -1343,7 +1465,7 @@ class Executor(private val context: Context) {
                             it.isEmpty || it.isComplete } &&
                             expectedAfter.bottles.count {
                                 it.isComplete } >= 3
-                        movesMade++; lastMovesMade = movesMade
+                        movesMade += if (queuedExecuted) 2 else 1; lastMovesMade = movesMade
                         if (sorted || homeIsWin())
                             noteLevelComplete(movesMade,
                                 "home-screen transition")
@@ -1372,9 +1494,11 @@ class Executor(private val context: Context) {
                     when (decision ?: BoardMatching.AfterPour.STOP_UNREADABLE) {
                         BoardMatching.AfterPour.VERIFIED,
                         BoardMatching.AfterPour.REFINEMENT -> {
-                            movesMade++; lastMovesMade = movesMade
+                            movesMade += if (queuedExecuted) 2 else 1; lastMovesMade = movesMade
                             recentMoves.add(Triple(move.from, move.to, move.color))
-                            if (recentMoves.size > 24) recentMoves.removeAt(0)
+                            if (queuedExecuted) queuedMove?.let {
+                                recentMoves.add(Triple(it.from, it.to, it.color)) }
+                            while (recentMoves.size > 24) recentMoves.removeAt(0)
                             // Refinement boards count toward loop
                             // detection exactly like verified ones.
                             history.add(after.board.canonical())
@@ -1390,6 +1514,11 @@ class Executor(private val context: Context) {
                             pendingReadingMs = System.currentTimeMillis()
                             logMoveTiming(move, movesMade, attempt,
                                 tapMs, verifyMs, poll)
+                            if (queuedExecuted) RelayClient.event(
+                                "queued_pour",
+                                "queued pair verified together " +
+                                    "tapMs=$tapMs verifyMs=$verifyMs " +
+                                    "polls=$poll")
                             if (isTrueGoal(after)) {
                                 noteLevelComplete(movesMade, "sorted board")
                                 pendingReading = null
@@ -1406,6 +1535,13 @@ class Executor(private val context: Context) {
                             outcome = "identity"
                         }
                         BoardMatching.AfterPour.RETRY_NO_CHANGE -> {
+                            if (queuedExecuted) {
+                                AgentBus.log("No change after queued " +
+                                    "pair $move + $queuedMove: $reason " +
+                                    "— replanning from fresh read, " +
+                                    "no re-tap")
+                                outcome = "identity"; break
+                            }
                             AgentBus.log("No change after $move (attempt $attempt/3): $reason — " +
                                 "tap may not have registered; retrying with longer waits")
                             logMoveTiming(move, movesMade + 1, attempt,

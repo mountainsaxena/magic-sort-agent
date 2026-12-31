@@ -207,6 +207,55 @@ object Solver {
 
     fun replay(board: Board, moves: List<Move>): Board = moves.fold(board) { b, m -> apply(b, m) }
 
+    /** v0.66 pipelined pours (Sonam Dec 30: the game queues a
+     *  second pour while the first animates). Two consecutive
+     *  moves may be tapped back-to-back, verifying once against
+     *  the combined prediction, ONLY when the outcome is fully
+     *  deterministic from the current read:
+     *  - disjoint source/destination bottles (no interaction);
+     *  - no racks/cabinets, locked/covered, frozen, or clay-sink
+     *    bottles anywhere involved (unlock/thaw/capacity-jitter
+     *    transitions stay single-verified);
+     *  - neither pour reveals a hidden layer (source remainder
+     *    and destination contain no UNKNOWN), pours/exposes a
+     *    key, or completes a bottle (completion may unlock a
+     *    sack/rack or end the level — transition territory);
+     *  - destinations non-empty (empty-destination pours keep
+     *    the lift-check read, which cannot run mid-queue);
+     *  - both moves exactly legal (amount/color) in sequence.
+     *  Anything else falls back to single-move verify. */
+    fun pipelineEligible(board: Board, m1: Move, m2: Move,
+                         racks: Int = 0): Boolean {
+        if (racks > 0) return false
+        if (setOf(m1.from, m1.to, m2.from, m2.to).size != 4) return false
+        if (board.bottles.any { it.locked || (it.frozen && !it.isComplete) })
+            return false
+        fun moveOk(b: Board, m: Move): Boolean {
+            if (m.from !in b.bottles.indices || m.to !in b.bottles.indices)
+                return false
+            val src = b.bottles[m.from]; val dst = b.bottles[m.to]
+            if (src.sinkOnly || dst.sinkOnly || src.frozen || dst.frozen)
+                return false
+            if (dst.isEmpty) return false // lift-check path stays single
+            if (src.layers.any { it == UNKNOWN } ||
+                dst.layers.any { it == UNKNOWN }) return false
+            if (src.hasKey || dst.hasKey) return false
+            // Exactly the legal move the planner would emit.
+            if (legalMoves(b).none {
+                    it.from == m.from && it.to == m.to &&
+                    it.amount == m.amount && it.color == m.color })
+                return false
+            val after = apply(b, m)
+            if (after.bottles[m.to].isComplete) return false
+            if (after.isGoal()) return false
+            return true
+        }
+        if (!moveOk(board, m1)) return false
+        val after1 = apply(board, m1)
+        if (!moveOk(after1, m2)) return false
+        return true
+    }
+
     /** v0.42 (relay 20089-20128, Dec 29): the lift-check frame
      *  after tapping the source sometimes reads the LIFTED bottle
      *  with one phantom extra top layer duplicating its top color
