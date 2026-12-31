@@ -410,6 +410,12 @@ class Executor(private val context: Context) {
      *  loop read: if the same screen persists, attempt caps
      *  stop the run instead of tapping forever. */
     private fun tapTransition(reading: BoardReading, label: String): Boolean {
+      // v0.60: transition must never kill the process (Sonam:
+      // crashes after solving). Any Throwable -> relay log +
+      // false -> caller safe-stops for human choice.
+      try {
+        RelayClient.event("transition_heartbeat",
+            "tapTransition start: $label screen=${reading.screen}")
         val tap = reading.transitionTap ?: run {
             AgentBus.log("Auto-transition: $label target not located — not tapping blind")
             return false
@@ -432,7 +438,17 @@ class Executor(private val context: Context) {
         // the next loop read settles/re-reads if the screen
         // has not changed yet (attempt caps still guard).
         sleep(900)
+        RelayClient.event("transition_heartbeat",
+            "tapTransition done: $label")
         return true
+      } catch (e: Throwable) {
+        val stack = e.stackTraceToString().take(2000)
+        AgentBus.log("Transition error ($label): " +
+            "${e.javaClass.simpleName}: ${e.message}\n$stack")
+        RelayClient.event("agent_crash",
+            "transition $label ${e.javaClass.simpleName}: ${e.message}\n$stack")
+        return false
+      }
     }
 
     private fun handleNoMoves(where: String): Boolean {
@@ -1883,8 +1899,13 @@ class Executor(private val context: Context) {
             val frame = capture.grabFrame()
             if (frame != null) {
                 val reading = reader.read(frame)
-                if (reading.screen != ScreenKind.BOARD ||
-                    readQuality(reading) < 0.6) saveDebug(frame, reading, reader)
+                // v0.60: no full-size PNG debug dumps on known
+                // transition screens (win/home/dismissable) —
+                // heavy compress+copy exactly at level-complete.
+                if ((reading.screen == ScreenKind.UNKNOWN_SCREEN ||
+                    reading.screen == ScreenKind.POPUP_NO_MOVES) ||
+                    (reading.screen == ScreenKind.BOARD &&
+                    readQuality(reading) < 0.6)) saveDebug(frame, reading, reader)
                 frame.recycle() // v0.59: ~10MB copy, was leaked per read
                 when (reading.screen) {
                     ScreenKind.HOME, ScreenKind.POPUP_NO_MOVES,
@@ -1961,9 +1982,12 @@ class Executor(private val context: Context) {
         try {
             val dir = File(context.getExternalFilesDir(null), "debug").apply { mkdirs() }
             val stamp = System.currentTimeMillis()
-            FileOutputStream(File(dir, "frame-$stamp.png")).use {
-                reader.debugOverlay(frame, reading).compress(Bitmap.CompressFormat.PNG, 100, it)
-            }
+            val overlay = reader.debugOverlay(frame, reading)
+            try {
+                FileOutputStream(File(dir, "frame-$stamp.png")).use {
+                    overlay.compress(Bitmap.CompressFormat.PNG, 100, it)
+                }
+            } finally { overlay.recycle() }
             FileOutputStream(File(dir, "raw-$stamp.png")).use {
                 frame.compress(Bitmap.CompressFormat.PNG, 100, it)
             }
@@ -1986,7 +2010,7 @@ class Executor(private val context: Context) {
             File(dir, "state-$stamp.txt").writeText(sb.toString())
             // Keep last ~20 dumps (3 files each).
             dir.listFiles()?.sortedBy { it.lastModified() }?.dropLast(60)?.forEach { it.delete() }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             AgentBus.log("Debug save failed: ${e.message}")
         }
     }

@@ -37,7 +37,7 @@ object AgentBus {
             logBuffer.addLast(msg)
             while (logBuffer.size > 200) logBuffer.removeFirst()
         }
-        logListener?.invoke(msg)
+        try { logListener?.invoke(msg) } catch (_: Throwable) { } // v0.60: UI listener must never kill executor
         // Mirror to relay so HAL sees the same log in near real time.
         RelayClient.event("log", msg)
     }
