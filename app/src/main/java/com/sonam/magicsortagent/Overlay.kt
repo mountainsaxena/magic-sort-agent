@@ -79,6 +79,9 @@ object Overlay {
      *  yet; don't background-hide during the switch-over. */
     @Volatile private var graceUntilMs = 0L
     @Volatile private var notGameSinceMs = 0L
+    /** v0.68: window intentionally removed for a tap-through
+     *  gesture; watchdog must not re-add until it finishes. */
+    @Volatile private var tapThroughInProgress = false
     private var debouncePending = false
     private val handler = Handler(Looper.getMainLooper())
     private var watchdogRunning = false
@@ -120,7 +123,7 @@ object Overlay {
                     (row.width == 0 || row.height == 0 ||
                         loc[0] < -row.width || loc[1] < 0)
                 if ((row == null || !row.isAttachedToWindow || offscreen) &&
-                    canResurrect()) {
+                    canResurrect() && !tapThroughInProgress) {
                     AgentBus.log("Overlay watchdog: container=" +
                         (if (row == null) "null" else "detached") +
                         " while game foreground/armed — re-adding")
@@ -352,39 +355,45 @@ object Overlay {
         val row = container ?: return block()
         val params = layoutParams ?: return null
         val wm = windowManager ?: return null
-        fun setTouchable(touchable: Boolean): Boolean {
+        // v0.68 (relay 58273-58372, Jan 1): FLAG_NOT_TOUCHABLE
+        // alone did NOT stop the accessibility gesture hitting
+        // STOP — close-X at (910,352) sits on the STOP button,
+        // and every start was followed ~1s later by the user-
+        // stop latch. Remove the window entirely for the one
+        // gesture, then re-add it. No window = no self-tap.
+        fun setAttached(attach: Boolean): Boolean {
             val latch = CountDownLatch(1)
             var ok = false
             handler.post {
                 try {
-                    if (touchable)
-                        params.flags = params.flags and
-                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                    else
-                        params.flags = params.flags or
-                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                    if (container === row && row.isAttachedToWindow)
-                        wm.updateViewLayout(row, params)
+                    if (attach) {
+                        if (container === row && !row.isAttachedToWindow)
+                            wm.addView(row, params)
+                    } else {
+                        if (row.isAttachedToWindow) wm.removeView(row)
+                    }
                     ok = true
                 } catch (e: Throwable) {
-                    AgentBus.log("Overlay tap-through flag update failed: $e")
+                    AgentBus.log("Overlay tap-through attach=$attach failed: $e")
                 }
                 latch.countDown()
             }
             latch.await(1, TimeUnit.SECONDS)
             return ok
         }
-        if (!setTouchable(false)) return null
+        tapThroughInProgress = true
+        if (!setAttached(false)) { tapThroughInProgress = false; return null }
         RelayClient.event("overlay_tap_through",
             "tap (${x.toInt()},${y.toInt()}) under overlay — " +
-                "window non-touchable for this gesture")
+                "window removed for this gesture (v0.68)")
         try {
-            // Let the window manager apply the flag before the
-            // gesture is dispatched.
-            Thread.sleep(120)
+            Thread.sleep(200)
             return block()
         } finally {
-            setTouchable(true)
+            // Re-add unless dismissed/hidden meanwhile.
+            if (container === row && wantShown && !dismissed)
+                setAttached(true)
+            tapThroughInProgress = false
         }
     }
 
